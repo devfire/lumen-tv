@@ -5,7 +5,8 @@
 //! never leaks implementation detail.
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use thiserror::Error;
@@ -41,6 +42,18 @@ pub enum AppError {
     #[error("account needs relink")]
     NeedsRelink,
 
+    #[error("pairing code has expired")]
+    PairingExpired,
+
+    #[error("pairing code locked after too many attempts")]
+    PairingLocked,
+
+    #[error("pairing code has already been approved")]
+    PairingAlreadyApproved,
+
+    #[error("too many requests; slow down")]
+    RateLimited { retry_after_secs: u64 },
+
     #[error("upstream error: {0}")]
     Upstream(String),
 
@@ -64,6 +77,10 @@ impl AppError {
             Self::Unauthorized => "unauthorized",
             Self::NotFound => "not_found",
             Self::NeedsRelink => "needs_relink",
+            Self::PairingExpired => "pairing_expired",
+            Self::PairingLocked => "pairing_locked",
+            Self::PairingAlreadyApproved => "pairing_already_approved",
+            Self::RateLimited { .. } => "rate_limited",
             Self::Upstream(_) => "upstream_error",
             Self::Internal(_) => "internal_error",
         }
@@ -74,7 +91,9 @@ impl AppError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::NotFound => StatusCode::NOT_FOUND,
-            Self::NeedsRelink => StatusCode::CONFLICT,
+            Self::NeedsRelink | Self::PairingAlreadyApproved => StatusCode::CONFLICT,
+            Self::PairingExpired | Self::PairingLocked => StatusCode::GONE,
+            Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Upstream(_) => StatusCode::BAD_GATEWAY,
             Self::Config(_)
             | Self::Db(_)
@@ -113,13 +132,23 @@ impl IntoResponse for AppError {
         if status.is_server_error() {
             tracing::error!(code = self.code(), error = %self, "request failed");
         }
+        let retry_after = match self {
+            Self::RateLimited { retry_after_secs } => Some(retry_after_secs.max(1)),
+            _ => None,
+        };
         let body = ErrorEnvelope {
             error: ErrorBody {
                 code: self.code(),
                 message: self.public_message(),
             },
         };
-        (status, Json(body)).into_response()
+        let mut resp = (status, Json(body)).into_response();
+        if let Some(secs) = retry_after
+            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut().insert(RETRY_AFTER, val);
+        }
+        resp
     }
 }
 

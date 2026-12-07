@@ -7,3 +7,4 @@ pub mod db;
 pub mod error;
 pub mod http;
 pub mod providers;
+pub mod slideshow;

@@ -16,6 +16,7 @@ use crate::error::AppResult;
 
 pub mod accounts;
 pub mod cache;
+pub mod devices;
 pub mod media;
 pub mod sync;
 #[derive(Clone)]

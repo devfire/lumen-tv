@@ -1,0 +1,803 @@
+//! End-to-end HTTP integration tests for Step 5:
+//! - Device-code pairing (`POST /v1/pair`, `POST /v1/pair/poll`, rate limit,
+//!   expiry, single-use, brute-force lockout)
+//! - Device authentication & account scoping
+//! - `GET /v1/me`
+//! - Deterministic slideshow (`next`, `prev`, `peek`, dedup, deleted-item skip,
+//!   wrap-around, size-independence, background prefetch, image MISS then HIT).
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, RETRY_AFTER};
+use axum::http::{Request, StatusCode};
+use lumen_tv::cache::{Clock, PassThroughCache};
+use lumen_tv::config::CacheConfig;
+use lumen_tv::db::Db;
+use lumen_tv::db::accounts::AccountStatus;
+use lumen_tv::db::devices::{PAIRING_MAX_ATTEMPTS, PAIRING_TTL_SECS};
+use lumen_tv::http::{AppState, router};
+use lumen_tv::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
+use serde_json::{Value, json};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tower::ServiceExt;
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).expect("rng");
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("lumen-tv-api-test-{label}-{hex}"));
+        std::fs::create_dir_all(&path).expect("mkdir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ManualClock(AtomicI64);
+
+impl ManualClock {
+    fn new(start_ms: i64) -> Self {
+        Self(AtomicI64::new(start_ms))
+    }
+
+    fn advance_secs(&self, secs: i64) {
+        self.0.fetch_add(secs * 1000, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Deterministic origin that returns `"img:<provider_key>:<bucket>"` for any item.
+struct EchoOrigin {
+    calls: AtomicUsize,
+    fetched: Mutex<Vec<(String, SizeBucket)>>,
+}
+
+impl EchoOrigin {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            fetched: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ImageOrigin for EchoOrigin {
+    async fn fetch_image(
+        &self,
+        item: &MediaRef,
+        size: SizeBucket,
+        _max_bytes: u64,
+        out: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<FetchMeta, OriginError> {
+        let payload = format!("img:{}:{}", item.provider_key, size.as_str()).into_bytes();
+        out.write_all(&payload)
+            .await
+            .map_err(|e| OriginError::Upstream(e.to_string()))?;
+        self.fetched
+            .lock()
+            .expect("lock")
+            .push((item.provider_key.clone(), size));
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(FetchMeta {
+            content_type: "image/jpeg".to_string(),
+            bytes: u64::try_from(payload.len()).expect("len"),
+        })
+    }
+}
+
+fn test_cache_config() -> CacheConfig {
+    CacheConfig {
+        ttl_secs: 300,
+        grace_secs: 600,
+        neg_ttl_secs: 30,
+        max_bytes: 1024 * 1024,
+        max_object_bytes: 64 * 1024,
+    }
+}
+
+async fn body_bytes(resp: axum::response::Response) -> Vec<u8> {
+    axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("read body")
+        .to_vec()
+}
+
+async fn body_json(resp: axum::response::Response) -> Value {
+    let bytes = body_bytes(resp).await;
+    serde_json::from_slice(&bytes).expect("valid json")
+}
+
+async fn insert_account(db: &Db, email: &str) -> i64 {
+    sqlx::query("INSERT INTO accounts (provider, email, created_at) VALUES ('google', ?, 0)")
+        .bind(email)
+        .execute(db.pool())
+        .await
+        .expect("acct")
+        .last_insert_rowid()
+}
+
+async fn insert_photo(
+    db: &Db,
+    account_id: i64,
+    key: &str,
+    dedup: &str,
+    taken_at: i64,
+    location: Option<&str>,
+) -> i64 {
+    sqlx::query(
+        "INSERT INTO media_items \
+         (account_id, provider, provider_key, dedup_key, kind, width, height, \
+          taken_at, tz_offset, content_version, location_name) \
+         VALUES (?, 'google', ?, ?, 'photo', 4000, 3000, ?, -18000000, 1, ?)",
+    )
+    .bind(account_id)
+    .bind(key)
+    .bind(dedup)
+    .bind(taken_at)
+    .bind(location)
+    .execute(db.pool())
+    .await
+    .expect("photo")
+    .last_insert_rowid()
+}
+
+fn make_state(
+    db: Db,
+    dir: &TestDir,
+    clock: Arc<ManualClock>,
+    origin: Arc<EchoOrigin>,
+) -> AppState {
+    let cache = PassThroughCache::with_clock(
+        db.clone(),
+        origin,
+        dir.path().to_path_buf(),
+        test_cache_config(),
+        clock,
+    );
+    AppState::new(db, cache)
+}
+
+#[tokio::test]
+async fn pairing_end_to_end_rate_limit_single_use_and_device_token_auth() {
+    let db = Db::open_in_memory().await.expect("db");
+    db.migrate().await.expect("migrate");
+    let acct = insert_account(&db, "family@example.com").await;
+    let photo_id = insert_photo(&db, acct, "MK1", "D1", 1_700_000_000_000, Some("Kyoto")).await;
+
+    let dir = TestDir::new("pair-e2e");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(EchoOrigin::new());
+    let state = make_state(db.clone(), &dir, clock.clone(), origin);
+
+    // 1. TV starts pairing with empty body (like `curl -X POST :8080/v1/pair`).
+    let res = router(state.clone())
+        .oneshot(
+            Request::post("/v1/pair")
+                .header(HOST, "192.168.1.42:8080")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("pair start");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[CACHE_CONTROL], "no-store");
+    let started = body_json(res).await;
+    let device_code = started["device_code"].as_str().expect("device_code").to_string();
+    let user_code = started["user_code"].as_str().expect("user_code").to_string();
+    assert_eq!(device_code.len(), 43);
+    assert_eq!(user_code.len(), 9);
+    assert_eq!(started["verify_url"], "http://192.168.1.42:8080/pair");
+    assert_eq!(started["expires_in"], PAIRING_TTL_SECS);
+    assert_eq!(started["interval"], 5);
+
+    // 2. First poll before approval -> 200 pending.
+    let poll_body = json!({ "device_code": device_code }).to_string();
+    let res = router(state.clone())
+        .oneshot(
+            Request::post("/v1/pair/poll")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(poll_body.clone()))
+                .expect("req"),
+        )
+        .await
+        .expect("poll 1");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[CACHE_CONTROL], "no-store");
+    assert_eq!(body_json(res).await["status"], "pending");
+
+    // 3. Immediate second poll hits rate limit -> 429 + Retry-After.
+    let res = router(state.clone())
+        .oneshot(
+            Request::post("/v1/pair/poll")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(poll_body.clone()))
+                .expect("req"),
+        )
+        .await
+        .expect("poll fast");
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(res.headers().contains_key(RETRY_AFTER));
+    assert_eq!(body_json(res).await["error"]["code"], "rate_limited");
+
+    // 4. User approves pairing; advance clock past poll interval.
+    clock.advance_secs(5);
+    db.approve_pairing(&user_code, "Living Room TV", &[acct], clock.now_ms())
+        .await
+        .expect("approve");
+
+    // 5. Next poll returns the opaque device token.
+    let res = router(state.clone())
+        .oneshot(
+            Request::post("/v1/pair/poll")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(poll_body.clone()))
+                .expect("req"),
+        )
+        .await
+        .expect("poll approved");
+    assert_eq!(res.status(), StatusCode::OK);
+    let approved = body_json(res).await;
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(approved["device_name"], "Living Room TV");
+    let token = approved["device_token"]
+        .as_str()
+        .expect("device_token")
+        .to_string();
+    assert_eq!(token.len(), 43);
+
+    // 6. Replaying poll with the same device_code fails (single-use claim).
+    clock.advance_secs(10);
+    let res = router(state.clone())
+        .oneshot(
+            Request::post("/v1/pair/poll")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(poll_body))
+                .expect("req"),
+        )
+        .await
+        .expect("poll replay");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(res).await["error"]["code"], "not_found");
+
+    // 7. Token authenticates `/v1/me` and image fetch.
+    let auth_header = format!("Bearer {token}");
+    let res = router(state.clone())
+        .oneshot(
+            Request::get("/v1/me")
+                .header(AUTHORIZATION, &auth_header)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("me");
+    assert_eq!(res.status(), StatusCode::OK);
+    let me = body_json(res).await;
+    assert_eq!(me["device_name"], "Living Room TV");
+    assert_eq!(me["item_count"], 1);
+    assert_eq!(me["accounts"][0]["email"], "family@example.com");
+    assert_eq!(me["accounts"][0]["status"], "ok");
+
+    // Fetch slide -> follow image_url -> MISS then HIT.
+    let res = router(state.clone())
+        .oneshot(
+            Request::get("/v1/slideshow/next?size=1080p")
+                .header(AUTHORIZATION, &auth_header)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("next");
+    assert_eq!(res.status(), StatusCode::OK);
+    let slide = body_json(res).await;
+    assert_eq!(slide["position"], 0);
+    assert_eq!(slide["item"]["id"], photo_id);
+    assert_eq!(slide["item"]["location"], "Kyoto");
+    let image_url = slide["item"]["image_url"]
+        .as_str()
+        .expect("image_url")
+        .to_string();
+    assert_eq!(image_url, format!("/v1/media/{photo_id}/image?size=1080p"));
+
+    let img1 = router(state.clone())
+        .oneshot(
+            Request::get(&image_url)
+                .header(AUTHORIZATION, &auth_header)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("img1");
+    assert_eq!(img1.status(), StatusCode::OK);
+    assert_eq!(img1.headers()["x-cache"], "MISS");
+    assert_eq!(body_bytes(img1).await, b"img:MK1:1080p");
+
+    let img2 = router(state)
+        .oneshot(
+            Request::get(&image_url)
+                .header(AUTHORIZATION, &auth_header)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("img2");
+    assert_eq!(img2.status(), StatusCode::OK);
+    assert_eq!(img2.headers()["x-cache"], "HIT");
+    assert_eq!(body_bytes(img2).await, b"img:MK1:1080p");
+}
+
+#[tokio::test]
+async fn pairing_expiry_brute_force_and_malformed_requests_are_rejected() {
+    let db = Db::open_in_memory().await.expect("db");
+    db.migrate().await.expect("migrate");
+    let acct = insert_account(&db, "a@example.com").await;
+
+    let dir = TestDir::new("pair-errors");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(EchoOrigin::new());
+    let state = make_state(db.clone(), &dir, clock.clone(), origin);
+
+    // Unknown field in POST /v1/pair rejected.
+    let res = router(state.clone())
+        .oneshot(
+            Request::post("/v1/pair")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"evil":true}"#))
+                .expect("req"),
+        )
+        .await
+        .expect("bad pair body");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(res).await["error"]["code"], "bad_request");
+
+    // 1. Expiry over HTTP.
+    let res = router(state.clone())
+        .oneshot(Request::post("/v1/pair").body(Body::empty()).expect("req"))
+        .await
+        .expect("start 1");
+    let p1 = body_json(res).await;
+    let dc1 = p1["device_code"].as_str().expect("dc1").to_string();
+    clock.advance_secs(i64::try_from(PAIRING_TTL_SECS).unwrap() + 1);
+    let res = router(state.clone())
+        .oneshot(
+            Request::post("/v1/pair/poll")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "device_code": dc1 }).to_string()))
+                .expect("req"),
+        )
+        .await
+        .expect("poll expired");
+    assert_eq!(res.status(), StatusCode::GONE);
+    assert_eq!(body_json(res).await["error"]["code"], "pairing_expired");
+
+    // 2. Brute-force 5 bad user_code guesses lock out the active pairing over HTTP poll.
+    let res = router(state.clone())
+        .oneshot(Request::post("/v1/pair").body(Body::empty()).expect("req"))
+        .await
+        .expect("start 2");
+    let p2 = body_json(res).await;
+    let dc2 = p2["device_code"].as_str().expect("dc2").to_string();
+    for _ in 0..PAIRING_MAX_ATTEMPTS {
+        let _ = db
+            .approve_pairing("WWWW-WWWW", "Attacker", &[acct], clock.now_ms())
+            .await;
+    }
+    let res = router(state)
+        .oneshot(
+            Request::post("/v1/pair/poll")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "device_code": dc2 }).to_string()))
+                .expect("req"),
+        )
+        .await
+        .expect("poll locked");
+    assert_eq!(res.status(), StatusCode::GONE);
+    assert_eq!(body_json(res).await["error"]["code"], "pairing_locked");
+}
+
+#[tokio::test]
+async fn unauthorized_and_cross_account_requests_are_rejected() {
+    let db = Db::open_in_memory().await.expect("db");
+    db.migrate().await.expect("migrate");
+    let acct1 = insert_account(&db, "one@example.com").await;
+    let acct2 = insert_account(&db, "two@example.com").await;
+    let photo1 = insert_photo(&db, acct1, "K1", "D1", 100, None).await;
+    let photo2 = insert_photo(&db, acct2, "K2", "D2", 200, None).await;
+
+    let (_dev1, tok1) = db
+        .create_device_direct("TV One", &[acct1], 0)
+        .await
+        .expect("dev1");
+    let auth1 = format!("Bearer {}", tok1.expose());
+
+    let dir = TestDir::new("auth-scope");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(EchoOrigin::new());
+    let state = make_state(db.clone(), &dir, clock, origin.clone());
+
+    // Missing or invalid Bearer token rejected with 401 on every protected route.
+    for uri in [
+        "/v1/me",
+        "/v1/slideshow/next",
+        "/v1/slideshow/prev",
+        "/v1/slideshow/peek",
+        &format!("/v1/media/{photo1}/image"),
+    ] {
+        let res = router(state.clone())
+            .oneshot(Request::get(uri).body(Body::empty()).expect("req"))
+            .await
+            .expect("no auth");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "uri={uri}");
+        assert_eq!(body_json(res).await["error"]["code"], "unauthorized");
+
+        let res = router(state.clone())
+            .oneshot(
+                Request::get(uri)
+                    .header(AUTHORIZATION, "Bearer bogus-token-not-in-db")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("bad auth");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "uri={uri}");
+    }
+
+    // Device 1 cannot fetch photo2 (belongs to unlinked account 2) -> 404, origin untouched.
+    let res = router(state.clone())
+        .oneshot(
+            Request::get(format!("/v1/media/{photo2}/image"))
+                .header(AUTHORIZATION, &auth1)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("cross acct");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(origin.calls(), 0);
+
+    // Account status change (`needs_relink`) is surfaced in `/v1/me`.
+    db.set_account_status(acct1, AccountStatus::NeedsRelink)
+        .await
+        .expect("status");
+    let res = router(state)
+        .oneshot(
+            Request::get("/v1/me")
+                .header(AUTHORIZATION, &auth1)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("me");
+    assert_eq!(res.status(), StatusCode::OK);
+    let me = body_json(res).await;
+    assert_eq!(me["accounts"][0]["status"], "needs_relink");
+    assert_eq!(me["item_count"], 1);
+}
+
+#[tokio::test]
+async fn slideshow_next_prev_peek_wrap_dedup_deleted_skip_and_prefetch() {
+    let db = Db::open_in_memory().await.expect("db");
+    db.migrate().await.expect("migrate");
+    let acct = insert_account(&db, "slides@example.com").await;
+
+    // Insert 5 unique photos + 1 duplicate copy (same dedup_key) + 1 trashed photo.
+    let mut unique_ids = Vec::new();
+    for i in 0..5 {
+        let id = insert_photo(
+            &db,
+            acct,
+            &format!("MK_{i}"),
+            &format!("DEDUP_{i}"),
+            1_700_000_000_000 + i * 1000,
+            None,
+        )
+        .await;
+        unique_ids.push(id);
+    }
+    // Duplicate of MK_0 with lower id? No, higher id and same content_version/res -> loses to MK_0.
+    let _dup = insert_photo(&db, acct, "MK_0_DUP", "DEDUP_0", 1_700_000_000_000, None).await;
+    // Trashed item must never appear.
+    sqlx::query(
+        "INSERT INTO media_items \
+         (account_id, provider, provider_key, dedup_key, kind, is_trashed) \
+         VALUES (?, 'google', 'MK_TRASH', 'DEDUP_TRASH', 'photo', 1)",
+    )
+    .bind(acct)
+    .execute(db.pool())
+    .await
+    .expect("trash");
+
+    let (_dev, tok) = db
+        .create_device_direct("Den TV", &[acct], 0)
+        .await
+        .expect("dev");
+    let auth = format!("Bearer {}", tok.expose());
+
+    let dir = TestDir::new("slideshow");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(EchoOrigin::new());
+    let state = make_state(db.clone(), &dir, clock, origin.clone());
+
+    // 1. Walk a full cycle via `next`: visits all 5 unique photos once, then wraps to pos 0.
+    let mut cycle_ids = Vec::new();
+    let mut pos: Option<u64> = None;
+    for expected_pos in 0..5u64 {
+        let uri = match pos {
+            None => "/v1/slideshow/next?size=720p".to_string(),
+            Some(p) => format!("/v1/slideshow/next?position={p}&size=720p"),
+        };
+        let res = router(state.clone())
+            .oneshot(
+                Request::get(&uri)
+                    .header(AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("next");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["position"], expected_pos);
+        assert_eq!(body["total"], 5);
+        let id = body["item"]["id"].as_i64().expect("id");
+        assert_eq!(
+            body["item"]["image_url"],
+            format!("/v1/media/{id}/image?size=720p")
+        );
+        cycle_ids.push(id);
+        pos = Some(expected_pos);
+    }
+    let unique_set: HashSet<i64> = unique_ids.iter().copied().collect();
+    let visited_set: HashSet<i64> = cycle_ids.iter().copied().collect();
+    assert_eq!(visited_set, unique_set, "must visit every eligible photo once");
+
+    // Wrap from position 4 -> position 0 with the exact same item as first slide.
+    let res = router(state.clone())
+        .oneshot(
+            Request::get("/v1/slideshow/next?position=4&size=4k")
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("wrap");
+    let wrapped = body_json(res).await;
+    assert_eq!(wrapped["position"], 0);
+    assert_eq!(wrapped["item"]["id"], cycle_ids[0]);
+    // Size parameter only changes image_url, never ordering.
+    assert_eq!(
+        wrapped["item"]["image_url"],
+        format!("/v1/media/{}/image?size=4k", cycle_ids[0])
+    );
+
+    // 2. Drain all background prefetches spawned by `next?size=720p`, then
+    //    confirm the upcoming slide is already cached (X-Cache: HIT).
+    state.cache.drain_prefetches().await;
+    let prefetched_uri = format!("/v1/media/{}/image?size=720p", cycle_ids[1]);
+    let res = router(state.clone())
+        .oneshot(
+            Request::get(&prefetched_uri)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("prefetched");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-cache"], "HIT");
+
+    // 3. `prev` steps backwards and wraps 0 -> 4.
+    let res = router(state.clone())
+        .oneshot(
+            Request::get("/v1/slideshow/prev?position=2")
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("prev 2");
+    let prev1 = body_json(res).await;
+    assert_eq!(prev1["position"], 1);
+    assert_eq!(prev1["item"]["id"], cycle_ids[1]);
+
+    let res = router(state.clone())
+        .oneshot(
+            Request::get("/v1/slideshow/prev?position=0")
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("prev 0");
+    let prev_wrap = body_json(res).await;
+    assert_eq!(prev_wrap["position"], 4);
+    assert_eq!(prev_wrap["item"]["id"], cycle_ids[4]);
+
+    // 4. `peek` wraps around end of library and caps `n` server-side at 8 (and <= total).
+    let res = router(state.clone())
+        .oneshot(
+            Request::get("/v1/slideshow/peek?position=3&n=3&size=1080p")
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("peek wrap");
+    let peek = body_json(res).await;
+    assert_eq!(peek["total"], 5);
+    let peek_items = peek["items"].as_array().expect("items");
+    assert_eq!(peek_items.len(), 3);
+    assert_eq!(peek_items[0]["position"], 4);
+    assert_eq!(peek_items[0]["item"]["id"], cycle_ids[4]);
+    assert_eq!(peek_items[1]["position"], 0);
+    assert_eq!(peek_items[1]["item"]["id"], cycle_ids[0]);
+    assert_eq!(peek_items[2]["position"], 1);
+    assert_eq!(peek_items[2]["item"]["id"], cycle_ids[1]);
+
+    // 5. Delete (trash) the photo at position 2; it vanishes naturally and total shrinks to 4.
+    let deleted_id = cycle_ids[2];
+    sqlx::query("UPDATE media_items SET is_trashed = 1 WHERE id = ?")
+        .bind(deleted_id)
+        .execute(db.pool())
+        .await
+        .expect("trash item");
+
+    let res = router(state.clone())
+        .oneshot(
+            Request::get("/v1/slideshow/peek?position=0&n=100")
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("peek after delete");
+    let after_del = body_json(res).await;
+    assert_eq!(after_del["total"], 4);
+    let remaining: Vec<i64> = after_del["items"]
+        .as_array()
+        .expect("arr")
+        .iter()
+        .map(|e| e["item"]["id"].as_i64().expect("id"))
+        .collect();
+    assert_eq!(remaining.len(), 4);
+    assert!(!remaining.contains(&deleted_id));
+
+    // Stale high position wraps cleanly to 0 on next.
+    let res = router(state.clone())
+        .oneshot(
+            Request::get("/v1/slideshow/next?position=99")
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("stale pos");
+    let stale = body_json(res).await;
+    assert_eq!(stale["position"], 0);
+    assert_eq!(stale["total"], 4);
+
+    // Negative position and unknown query parameter rejected with 400.
+    let res = router(state.clone())
+        .oneshot(
+            Request::get("/v1/slideshow/next?position=-1")
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("neg pos");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(res).await["error"]["code"], "bad_request");
+
+    let res = router(state)
+        .oneshot(
+            Request::get("/v1/slideshow/peek?foo=bar")
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("unknown query");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(res).await["error"]["code"], "bad_request");
+}
+
+#[tokio::test]
+async fn slideshow_peek_caps_n_at_8_and_handles_empty_library() {
+    let db = Db::open_in_memory().await.expect("db");
+    db.migrate().await.expect("migrate");
+    let acct = insert_account(&db, "many@example.com").await;
+    let (_dev, tok) = db
+        .create_device_direct("Big TV", &[acct], 0)
+        .await
+        .expect("dev");
+    let auth = format!("Bearer {}", tok.expose());
+
+    let dir = TestDir::new("peek-cap");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(EchoOrigin::new());
+    let state = make_state(db.clone(), &dir, clock, origin);
+
+    // Empty library: next/prev -> 404, peek -> 200 with empty items.
+    let res = router(state.clone())
+        .oneshot(
+            Request::get("/v1/slideshow/next")
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("empty next");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(res).await["error"]["code"], "not_found");
+
+    let res = router(state.clone())
+        .oneshot(
+            Request::get("/v1/slideshow/prev")
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("empty prev");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    let res = router(state.clone())
+        .oneshot(
+            Request::get("/v1/slideshow/peek?n=5")
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("empty peek");
+    assert_eq!(res.status(), StatusCode::OK);
+    let empty_peek = body_json(res).await;
+    assert_eq!(empty_peek["total"], 0);
+    assert_eq!(empty_peek["items"].as_array().expect("items").len(), 0);
+
+    // Populate 12 photos -> peek?n=50 must cap at 8.
+    for i in 0..12 {
+        insert_photo(&db, acct, &format!("K_{i}"), &format!("D_{i}"), i * 1000, None).await;
+    }
+    let res = router(state)
+        .oneshot(
+            Request::get("/v1/slideshow/peek?n=50")
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("capped peek");
+    assert_eq!(res.status(), StatusCode::OK);
+    let capped = body_json(res).await;
+    assert_eq!(capped["total"], 12);
+    assert_eq!(capped["items"].as_array().expect("items").len(), 8);
+}

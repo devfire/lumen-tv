@@ -281,6 +281,10 @@ impl PassThroughCache {
         &self.inner.config
     }
 
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.inner.clock)
+    }
+
     /// Return a committed file on disk for `(item, bucket)`, fetching through
     /// the origin on MISS or TTL expiry with single-flight coalescing and
     /// stale-if-error grace fallback.
@@ -480,6 +484,15 @@ impl PassThroughCache {
                     );
                 }
             });
+        }
+    }
+
+    /// Wait until all currently spawned background prefetch tasks have finished.
+    /// Useful for graceful shutdown and deterministic tests.
+    pub async fn drain_prefetches(&self) {
+        let count = u32::try_from(PREFETCH_CONCURRENCY).unwrap_or(1);
+        if let Ok(permits) = self.inner.prefetch_sem.acquire_many(count).await {
+            drop(permits);
         }
     }
 

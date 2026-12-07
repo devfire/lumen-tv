@@ -1,19 +1,22 @@
 //! Lumen TV backend CLI.
 //!
-//! `init` (create data dir, config, secret key, database), `doctor` (load
-//! config, open DB, report counts), `google link` (Step 2), `google sync`
-//! (Step 3), and `cache gc` (Step 4) are live; `serve` arrives in Step 5-6.
+//! Commands: `init`, `doctor`, `google link`, `google sync`, `cache gc`,
+//! `pair approve`, and `serve`. Step 6 attaches the admin web UI and
+//! periodic background sync worker onto `serve`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use lumen_tv::cache::{SystemClock, gc_offline};
+use lumen_tv::cache::{Clock, PassThroughCache, SystemClock, gc_offline};
 use lumen_tv::config::Config;
 use lumen_tv::crypto::MasterKey;
 use lumen_tv::db::Db;
 use lumen_tv::db::accounts::AccountStatus;
 use lumen_tv::error::AppError;
+use lumen_tv::http::{AppState, router};
+use lumen_tv::providers::google::GoogleImageOrigin;
 use lumen_tv::providers::google::api::GoogleApi;
 use lumen_tv::providers::google::auth::{AccountAuth, GoogleAuth, generate_android_id};
 use lumen_tv::providers::google::sync::{GoogleLibrary, sync_account};
@@ -35,6 +38,13 @@ enum Command {
     Init,
     /// Verify configuration and database, then print row counts.
     Doctor,
+    /// Run the HTTP server (TV API, pairing, image proxy, health probes).
+    Serve,
+    /// TV device pairing commands.
+    Pair {
+        #[command(subcommand)]
+        action: PairCommand,
+    },
     /// Google Photos account commands.
     Google {
         #[command(subcommand)]
@@ -44,6 +54,21 @@ enum Command {
     Cache {
         #[command(subcommand)]
         action: CacheCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PairCommand {
+    /// Approve a pending TV pairing code and link it to household accounts.
+    Approve {
+        /// The 8-character user code displayed on the TV (e.g. ABCD-EFGH).
+        user_code: String,
+        /// Friendly name for the TV device.
+        #[arg(long, default_value = "Lumen TV")]
+        name: String,
+        /// Account id(s) to link (default: all linked accounts).
+        #[arg(long = "account-id")]
+        account_ids: Vec<i64>,
     },
 }
 
@@ -140,6 +165,67 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             );
             Ok(())
         }
+        Command::Serve => {
+            let cfg = Config::load(&config_path)?;
+            cfg.validate()?;
+            let db = Db::open(&cfg.db_path()).await?;
+            db.migrate().await?;
+            let key = Arc::new(MasterKey::load_or_create(
+                cfg.secret_key.as_ref(),
+                &cfg.secret_key_path(),
+            )?);
+            let auth = GoogleAuth::new()?;
+            let api = GoogleApi::new()?;
+            let origin = Arc::new(GoogleImageOrigin::new(db.clone(), key, auth, api));
+            let cache = PassThroughCache::new(db.clone(), origin, cfg.cache_dir(), cfg.cache);
+            let state = AppState::new(db, cache);
+
+            let listener = tokio::net::TcpListener::bind(cfg.server.bind).await?;
+            let local_addr = listener.local_addr()?;
+            tracing::info!(bind = %local_addr, "lumen HTTP server listening");
+
+            let shutdown_state = state.clone();
+            axum::serve(listener, router(state))
+                .with_graceful_shutdown(async move {
+                    shutdown_signal().await;
+                    tracing::info!("shutdown signal received; flipping readiness and draining");
+                    shutdown_state.set_draining(true);
+                })
+                .await?;
+            tracing::info!("lumen HTTP server stopped cleanly");
+            Ok(())
+        }
+        Command::Pair { action } => match action {
+            PairCommand::Approve {
+                user_code,
+                name,
+                account_ids,
+            } => {
+                let cfg = Config::load(&config_path)?;
+                cfg.validate()?;
+                let db = Db::open(&cfg.db_path()).await?;
+                db.migrate().await?;
+                let target_accounts = if account_ids.is_empty() {
+                    db.list_accounts()
+                        .await?
+                        .into_iter()
+                        .map(|a| a.id)
+                        .collect()
+                } else {
+                    account_ids
+                };
+                let device = db
+                    .approve_pairing(&user_code, &name, &target_accounts, SystemClock.now_ms())
+                    .await?;
+                println!(
+                    "approved device {:?} (id {}, linked_accounts={})",
+                    device.name,
+                    device.id,
+                    target_accounts.len()
+                );
+                Ok(())
+            }
+        },
         Command::Google { action } => match action {
             GoogleCommand::Link { oauth_token } => {
                 let oauth_token = oauth_token.ok_or_else(|| {
@@ -282,6 +368,35 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 Ok(())
             }
         },
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!(error = %err, "failed to install Ctrl-C signal handler");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                let _ = sig.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to install SIGTERM signal handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
     }
 }
 

@@ -1,13 +1,14 @@
-//! TV API endpoints.
+//! TV API endpoints (all authenticated via [`DeviceAuth`]).
 //!
-//! Step 4 provides `GET /v1/media/{id}/image` backed by [`PassThroughCache`]
-//! with full HTTP cache semantics (`ETag`, `Cache-Control`, `Age`, `X-Cache`,
-//! `If-None-Match` -> `304 Not Modified`, `X-Content-Type-Options: nosniff`).
-//! Step 5 layers `DeviceAuth` + account scoping and adds `/v1/me` and
-//! `/v1/slideshow/*`.
+//! - `GET /v1/me` — device identity, linked accounts + status, eligible photo count
+//! - `GET /v1/slideshow/next?position=N&size=1080p` — deterministic next slide + bounded background prefetch
+//! - `GET /v1/slideshow/prev?position=N&size=1080p` — deterministic previous slide
+//! - `GET /v1/slideshow/peek?position=N&n=3&size=1080p` — look ahead up to 8 slides
+//! - `GET /v1/media/{id}/image?size=720p|1080p|4k` — account-scoped cached image bytes
 
 use std::io;
 
+use axum::Json;
 use axum::body::Body;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
@@ -16,15 +17,17 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use tokio_util::io::ReaderStream;
 
 use crate::cache::CacheHit;
+use crate::db::media::MediaRecord;
 use crate::error::{AppError, AppResult};
 use crate::providers::{MediaRef, SizeBucket};
+use crate::slideshow::{self, SlideEntry};
 
-use super::AppState;
+use super::{AppState, DeviceAuth};
 
 static X_CACHE_HEADER: HeaderName = HeaderName::from_static("x-cache");
 
@@ -35,24 +38,213 @@ pub struct ImageQuery {
     pub size: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlideQuery {
+    /// Current slideshow position (optional: omitted starts from beginning/end).
+    pub position: Option<u64>,
+    /// Fixed size bucket (`720p`, `1080p`, or `4k`). Defaults to `1080p`.
+    pub size: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeekQuery {
+    pub position: Option<u64>,
+    /// Number of upcoming slides to return (default 3, server-capped at 8).
+    pub n: Option<usize>,
+    pub size: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MeResponse {
+    pub device_id: i64,
+    pub device_name: String,
+    pub accounts: Vec<MeAccount>,
+    pub item_count: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MeAccount {
+    pub id: i64,
+    pub provider: &'static str,
+    pub email: Option<String>,
+    pub status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SlideItemDto {
+    pub id: i64,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub taken_at: i64,
+    pub tz_offset: i64,
+    pub location: Option<String>,
+    pub image_url: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SlideResponse {
+    pub position: u64,
+    pub total: u64,
+    pub item: SlideItemDto,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PeekEntryDto {
+    pub position: u64,
+    pub item: SlideItemDto,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PeekResponse {
+    pub total: u64,
+    pub items: Vec<PeekEntryDto>,
+}
+
+fn parse_bucket(raw: Option<&str>) -> AppResult<SizeBucket> {
+    match raw {
+        None => Ok(SizeBucket::P1080),
+        Some(s) => SizeBucket::parse(s).ok_or_else(|| {
+            AppError::BadRequest(format!(
+                "invalid size bucket {s:?}; expected 720p, 1080p, or 4k"
+            ))
+        }),
+    }
+}
+
+fn slide_item_dto(rec: &MediaRecord, bucket: SizeBucket) -> SlideItemDto {
+    SlideItemDto {
+        id: rec.id,
+        width: rec.width,
+        height: rec.height,
+        taken_at: rec.taken_at,
+        tz_offset: rec.tz_offset,
+        location: rec.location_name.clone(),
+        image_url: format!("/v1/media/{}/image?size={}", rec.id, bucket.as_str()),
+    }
+}
+
+fn slide_entry_to_peek(entry: &SlideEntry, bucket: SizeBucket) -> PeekEntryDto {
+    PeekEntryDto {
+        position: entry.position,
+        item: slide_item_dto(&entry.item, bucket),
+    }
+}
+
+/// `GET /v1/me` — authenticated device info, linked accounts, and photo count.
+pub async fn get_me(
+    State(state): State<AppState>,
+    DeviceAuth(device): DeviceAuth,
+) -> AppResult<Json<MeResponse>> {
+    let accounts = state.db.device_accounts(device.id).await?;
+    let item_count = state.db.count_eligible_photos(device.id).await?;
+    let accounts = accounts
+        .into_iter()
+        .map(|a| MeAccount {
+            id: a.id,
+            provider: a.provider.as_str(),
+            email: a.email,
+            status: a.status.as_str(),
+        })
+        .collect();
+    Ok(Json(MeResponse {
+        device_id: device.id,
+        device_name: device.name,
+        accounts,
+        item_count,
+    }))
+}
+
+/// `GET /v1/slideshow/next?position=N&size=1080p`
+pub async fn get_slideshow_next(
+    State(state): State<AppState>,
+    DeviceAuth(device): DeviceAuth,
+    query: Result<Query<SlideQuery>, QueryRejection>,
+) -> AppResult<Json<SlideResponse>> {
+    let Query(query) = query.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let bucket = parse_bucket(query.size.as_deref())?;
+
+    let next = slideshow::next_slide(
+        &state.db,
+        &device,
+        query.position,
+        slideshow::PREFETCH_LOOKAHEAD,
+    )
+    .await?
+    .ok_or(AppError::NotFound)?;
+
+    // Fire-and-forget bounded prefetch for the upcoming items at the same
+    // bucket; never blocks the HTTP response.
+    let prefetch_items: Vec<(MediaRef, SizeBucket)> = next
+        .prefetch
+        .iter()
+        .filter_map(|rec| MediaRef::try_from(rec).ok().map(|m| (m, bucket)))
+        .collect();
+    if !prefetch_items.is_empty() {
+        state.cache.prefetch(prefetch_items);
+    }
+
+    Ok(Json(SlideResponse {
+        position: next.current.position,
+        total: next.total,
+        item: slide_item_dto(&next.current.item, bucket),
+    }))
+}
+
+/// `GET /v1/slideshow/prev?position=N&size=1080p`
+pub async fn get_slideshow_prev(
+    State(state): State<AppState>,
+    DeviceAuth(device): DeviceAuth,
+    query: Result<Query<SlideQuery>, QueryRejection>,
+) -> AppResult<Json<SlideResponse>> {
+    let Query(query) = query.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let bucket = parse_bucket(query.size.as_deref())?;
+
+    let (entry, total) = slideshow::prev_slide(&state.db, &device, query.position)
+        .await?
+        .ok_or(AppError::NotFound)?;
+
+    Ok(Json(SlideResponse {
+        position: entry.position,
+        total,
+        item: slide_item_dto(&entry.item, bucket),
+    }))
+}
+
+/// `GET /v1/slideshow/peek?position=N&n=3&size=1080p` (`n` capped `<= 8` server-side)
+pub async fn get_slideshow_peek(
+    State(state): State<AppState>,
+    DeviceAuth(device): DeviceAuth,
+    query: Result<Query<PeekQuery>, QueryRejection>,
+) -> AppResult<Json<PeekResponse>> {
+    let Query(query) = query.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let bucket = parse_bucket(query.size.as_deref())?;
+    let n = query
+        .n
+        .unwrap_or(slideshow::DEFAULT_PEEK)
+        .min(slideshow::MAX_PEEK);
+
+    let (entries, total) = slideshow::peek_slides(&state.db, &device, query.position, n).await?;
+    let items = entries
+        .iter()
+        .map(|entry| slide_entry_to_peek(entry, bucket))
+        .collect();
+
+    Ok(Json(PeekResponse { total, items }))
+}
+
 /// `GET /v1/media/{id}/image?size=720p|1080p|4k`
 pub async fn get_media_image(
     State(state): State<AppState>,
+    DeviceAuth(device): DeviceAuth,
     path: Result<Path<i64>, PathRejection>,
     query: Result<Query<ImageQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let Path(media_id) = path.map_err(|e| AppError::BadRequest(e.body_text()))?;
     let Query(query) = query.map_err(|e| AppError::BadRequest(e.body_text()))?;
-
-    let bucket = match query.size.as_deref() {
-        None => SizeBucket::P1080,
-        Some(raw) => SizeBucket::parse(raw).ok_or_else(|| {
-            AppError::BadRequest(format!(
-                "invalid size bucket {raw:?}; expected 720p, 1080p, or 4k"
-            ))
-        })?,
-    };
+    let bucket = parse_bucket(query.size.as_deref())?;
 
     let record = state
         .db
@@ -60,6 +252,13 @@ pub async fn get_media_image(
         .await?
         .ok_or(AppError::NotFound)?;
     if record.is_locked {
+        return Err(AppError::NotFound);
+    }
+    if !state
+        .db
+        .device_can_access_account(device.id, record.account_id)
+        .await?
+    {
         return Err(AppError::NotFound);
     }
     let media_ref = MediaRef::try_from(&record)?;

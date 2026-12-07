@@ -14,7 +14,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::header::{
-    AGE, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH, X_CONTENT_TYPE_OPTIONS,
+    AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{Request, StatusCode};
 use lumen_tv::cache::{Clock, PassThroughCache};
@@ -134,7 +135,7 @@ impl ImageOrigin for FakeOrigin {
     }
 }
 
-async fn seed_db_with_photo(is_locked: bool) -> (Db, i64, i64) {
+async fn seed_db_with_photo(is_locked: bool) -> (Db, i64, i64, String) {
     let db = Db::open_in_memory().await.expect("db");
     db.migrate().await.expect("migrate");
     let account_id = sqlx::query(
@@ -155,7 +156,11 @@ async fn seed_db_with_photo(is_locked: bool) -> (Db, i64, i64) {
     .await
     .expect("media")
     .last_insert_rowid();
-    (db, account_id, media_id)
+    let (_device, token) = db
+        .create_device_direct("Test TV", &[account_id], 0)
+        .await
+        .expect("device");
+    (db, account_id, media_id, format!("Bearer {}", token.expose()))
 }
 
 fn test_cache_config() -> CacheConfig {
@@ -182,7 +187,7 @@ async fn body_json(resp: axum::response::Response) -> Value {
 
 #[tokio::test]
 async fn healthz_and_readyz_reflect_draining_state() {
-    let (db, _acct, _media_id) = seed_db_with_photo(false).await;
+    let (db, _acct, _media_id, _auth) = seed_db_with_photo(false).await;
     let dir = TestDir::new("health");
     let origin = Arc::new(FakeOrigin::new(vec![]));
     let cache = PassThroughCache::new(
@@ -225,7 +230,7 @@ async fn healthz_and_readyz_reflect_draining_state() {
 
 #[tokio::test]
 async fn image_miss_then_hit_sets_headers_and_supports_if_none_match_304() {
-    let (db, _acct, media_id) = seed_db_with_photo(false).await;
+    let (db, _acct, media_id, auth) = seed_db_with_photo(false).await;
     let dir = TestDir::new("miss-hit-304");
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let jpeg = b"\xff\xd8\xff\xe0hello-jpeg-world".to_vec();
@@ -245,7 +250,12 @@ async fn image_miss_then_hit_sets_headers_and_supports_if_none_match_304() {
     // 1. First request -> MISS
     let uri = format!("/v1/media/{media_id}/image?size=1080p");
     let res1 = router(state.clone())
-        .oneshot(Request::get(&uri).body(Body::empty()).expect("req"))
+        .oneshot(
+            Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
         .await
         .expect("resp");
     assert_eq!(res1.status(), StatusCode::OK);
@@ -263,7 +273,12 @@ async fn image_miss_then_hit_sets_headers_and_supports_if_none_match_304() {
     // 2. Second request after 12s -> HIT
     clock.advance_secs(12);
     let res2 = router(state.clone())
-        .oneshot(Request::get(&uri).body(Body::empty()).expect("req"))
+        .oneshot(
+            Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
         .await
         .expect("resp");
     assert_eq!(res2.status(), StatusCode::OK);
@@ -277,6 +292,7 @@ async fn image_miss_then_hit_sets_headers_and_supports_if_none_match_304() {
     let res3 = router(state.clone())
         .oneshot(
             Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
                 .header(IF_NONE_MATCH, &etag)
                 .body(Body::empty())
                 .expect("req"),
@@ -293,6 +309,7 @@ async fn image_miss_then_hit_sets_headers_and_supports_if_none_match_304() {
     let res4 = router(state.clone())
         .oneshot(
             Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
                 .header(IF_NONE_MATCH, weak)
                 .body(Body::empty())
                 .expect("req"),
@@ -305,6 +322,7 @@ async fn image_miss_then_hit_sets_headers_and_supports_if_none_match_304() {
     let res5 = router(state)
         .oneshot(
             Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
                 .header(IF_NONE_MATCH, "\"different\"")
                 .body(Body::empty())
                 .expect("req"),
@@ -318,7 +336,7 @@ async fn image_miss_then_hit_sets_headers_and_supports_if_none_match_304() {
 
 #[tokio::test]
 async fn ttl_expiry_and_grace_stale_if_error_over_http() {
-    let (db, _acct, media_id) = seed_db_with_photo(false).await;
+    let (db, _acct, media_id, auth) = seed_db_with_photo(false).await;
     let dir = TestDir::new("http-grace");
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let origin = Arc::new(FakeOrigin::new(vec![
@@ -344,7 +362,12 @@ async fn ttl_expiry_and_grace_stale_if_error_over_http() {
 
     // Seed cache.
     let res = router(state.clone())
-        .oneshot(Request::get(&uri).body(Body::empty()).expect("req"))
+        .oneshot(
+            Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
         .await
         .expect("resp");
     assert_eq!(res.status(), StatusCode::OK);
@@ -354,7 +377,12 @@ async fn ttl_expiry_and_grace_stale_if_error_over_http() {
     // Advance past TTL (60s) into grace; origin fails -> served STALE.
     clock.advance_secs(90);
     let res = router(state.clone())
-        .oneshot(Request::get(&uri).body(Body::empty()).expect("req"))
+        .oneshot(
+            Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
         .await
         .expect("resp");
     assert_eq!(res.status(), StatusCode::OK);
@@ -364,7 +392,12 @@ async fn ttl_expiry_and_grace_stale_if_error_over_http() {
 
     // Origin recovers -> refetch succeeds with MISS and fresh bytes.
     let res = router(state)
-        .oneshot(Request::get(&uri).body(Body::empty()).expect("req"))
+        .oneshot(
+            Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
         .await
         .expect("resp");
     assert_eq!(res.status(), StatusCode::OK);
@@ -376,7 +409,7 @@ async fn ttl_expiry_and_grace_stale_if_error_over_http() {
 
 #[tokio::test]
 async fn error_envelopes_buckets_unknown_query_and_locked_item() {
-    let (db, _acct, media_id) = seed_db_with_photo(false).await;
+    let (db, _acct, media_id, auth) = seed_db_with_photo(false).await;
     let dir = TestDir::new("http-errors");
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let origin = Arc::new(FakeOrigin::new(vec![
@@ -403,6 +436,7 @@ async fn error_envelopes_buckets_unknown_query_and_locked_item() {
     let res = router(state.clone())
         .oneshot(
             Request::get(format!("/v1/media/{media_id}/image?size=720p"))
+                .header(AUTHORIZATION, &auth)
                 .body(Body::empty())
                 .expect("req"),
         )
@@ -413,6 +447,7 @@ async fn error_envelopes_buckets_unknown_query_and_locked_item() {
     let res = router(state.clone())
         .oneshot(
             Request::get(format!("/v1/media/{media_id}/image?size=4k"))
+                .header(AUTHORIZATION, &auth)
                 .body(Body::empty())
                 .expect("req"),
         )
@@ -425,6 +460,7 @@ async fn error_envelopes_buckets_unknown_query_and_locked_item() {
     let res = router(state.clone())
         .oneshot(
             Request::get(format!("/v1/media/{media_id}/image"))
+                .header(AUTHORIZATION, &auth)
                 .body(Body::empty())
                 .expect("req"),
         )
@@ -437,6 +473,7 @@ async fn error_envelopes_buckets_unknown_query_and_locked_item() {
     let res = router(state.clone())
         .oneshot(
             Request::get(format!("/v1/media/{media_id}/image?size=999p"))
+                .header(AUTHORIZATION, &auth)
                 .body(Body::empty())
                 .expect("req"),
         )
@@ -449,6 +486,7 @@ async fn error_envelopes_buckets_unknown_query_and_locked_item() {
     let res = router(state.clone())
         .oneshot(
             Request::get(format!("/v1/media/{media_id}/image?size=1080p&evil=1"))
+                .header(AUTHORIZATION, &auth)
                 .body(Body::empty())
                 .expect("req"),
         )
@@ -461,6 +499,7 @@ async fn error_envelopes_buckets_unknown_query_and_locked_item() {
     let res = router(state)
         .oneshot(
             Request::get("/v1/media/999999/image")
+                .header(AUTHORIZATION, &auth)
                 .body(Body::empty())
                 .expect("req"),
         )
@@ -470,7 +509,7 @@ async fn error_envelopes_buckets_unknown_query_and_locked_item() {
     assert_eq!(body_json(res).await["error"]["code"], "not_found");
 
     // Locked media item -> 404 not_found (origin never called).
-    let (db_locked, _acct, locked_id) = seed_db_with_photo(true).await;
+    let (db_locked, _acct, locked_id, locked_auth) = seed_db_with_photo(true).await;
     let dir_locked = TestDir::new("http-locked");
     let origin_locked = Arc::new(FakeOrigin::new(vec![]));
     let cache_locked = PassThroughCache::new(
@@ -482,6 +521,7 @@ async fn error_envelopes_buckets_unknown_query_and_locked_item() {
     let res = router(AppState::new(db_locked, cache_locked))
         .oneshot(
             Request::get(format!("/v1/media/{locked_id}/image"))
+                .header(AUTHORIZATION, &locked_auth)
                 .body(Body::empty())
                 .expect("req"),
         )
@@ -564,10 +604,17 @@ async fn google_image_origin_fetches_scaled_thumbnail_and_marks_relink_on_bad_au
     );
     let state = AppState::new(db.clone(), cache);
 
+    let (_dev1, tok1) = db
+        .create_device_direct("TV 1", &[acct.id], 0)
+        .await
+        .expect("dev1");
+    let auth1 = format!("Bearer {}", tok1.expose());
+
     // First fetch goes through GoogleImageOrigin -> wiremock -> disk cache.
     let res = router(state.clone())
         .oneshot(
             Request::get(format!("/v1/media/{media_id}/image?size=1080p"))
+                .header(AUTHORIZATION, &auth1)
                 .body(Body::empty())
                 .expect("req"),
         )
@@ -627,9 +674,16 @@ async fn google_image_origin_fetches_scaled_thumbnail_and_marks_relink_on_bad_au
         test_cache_config(),
     );
 
+    let (_dev2, tok2) = db
+        .create_device_direct("TV 2", &[bad_acct.id], 0)
+        .await
+        .expect("dev2");
+    let auth2 = format!("Bearer {}", tok2.expose());
+
     let res = router(AppState::new(db.clone(), bad_cache))
         .oneshot(
             Request::get(format!("/v1/media/{bad_media_id}/image?size=720p"))
+                .header(AUTHORIZATION, &auth2)
                 .body(Body::empty())
                 .expect("req"),
         )
