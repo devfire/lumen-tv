@@ -3,14 +3,21 @@
 //! table keyed by `(provider, provider_key)`.
 //!
 //! No registry/factory: with a single provider (Google) a direct type is
-//! simpler. The `PhotoProvider` trait arrives with the Google implementation
-//! in Step 3, shaped by its real sync/fetch signatures.
+//! simpler. The [`ImageOrigin`] port trait decouples the image cache from the
+//! concrete upstream transport so providers know nothing about caching and
+//! tests can drive the cache and HTTP stack with in-memory fakes.
 
 pub mod google;
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::AsyncWrite;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+use crate::db::media::MediaRecord;
+use crate::error::AppError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
     Google,
@@ -21,5 +28,224 @@ impl ProviderKind {
         match self {
             Self::Google => "google",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "google" => Some(Self::Google),
+            _ => None,
+        }
+    }
+}
+
+/// Fixed image size buckets (PLAN.md TV API): fixed buckets maximise cache
+/// hits; the TV never invents arbitrary pixel sizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SizeBucket {
+    #[serde(rename = "720p")]
+    P720,
+    #[serde(rename = "1080p")]
+    P1080,
+    #[serde(rename = "4k")]
+    P4k,
+}
+
+impl SizeBucket {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "720p" => Some(Self::P720),
+            "1080p" => Some(Self::P1080),
+            "4k" => Some(Self::P4k),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P4k => "4k",
+        }
+    }
+
+    /// (max_width, max_height) the bucket fits inside.
+    pub fn max_dimensions(&self) -> (u64, u64) {
+        match self {
+            Self::P720 => (1280, 720),
+            Self::P1080 => (1920, 1080),
+            Self::P4k => (3840, 2160),
+        }
+    }
+
+    /// Pixel size to request from the origin for an item of `width`x`height`:
+    /// fit inside the bucket, preserve aspect, never upscale. Unknown item
+    /// dimensions fall back to the full bucket.
+    pub fn dimensions_for(&self, width: Option<u64>, height: Option<u64>) -> (u64, u64) {
+        let (max_w, max_h) = self.max_dimensions();
+        let (Some(w), Some(h)) = (width, height) else {
+            return (max_w, max_h);
+        };
+        if w == 0 || h == 0 {
+            return (max_w, max_h);
+        }
+        if w <= max_w && h <= max_h {
+            return (w, h);
+        }
+        // Scale by the tighter ratio, integer math (values are photo
+        // dimensions; the u128 intermediate cannot overflow).
+        let scaled_w = u64::try_from(u128::from(w) * u128::from(max_h) / u128::from(h))
+            .unwrap_or(u64::MAX);
+        if scaled_w <= max_w {
+            (scaled_w.max(1), max_h)
+        } else {
+            let scaled_h = u64::try_from(u128::from(h) * u128::from(max_w) / u128::from(w))
+                .unwrap_or(u64::MAX);
+            (max_w, scaled_h.max(1))
+        }
+    }
+}
+
+/// Provider-neutral handle to a synced media item needed to fetch its image
+/// bytes and derive its cache key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaRef {
+    pub media_id: i64,
+    pub account_id: i64,
+    pub provider: ProviderKind,
+    pub provider_key: String,
+    pub content_version: u64,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+}
+
+impl TryFrom<&MediaRecord> for MediaRef {
+    type Error = AppError;
+
+    fn try_from(rec: &MediaRecord) -> Result<Self, Self::Error> {
+        let provider = ProviderKind::parse(&rec.provider).ok_or_else(|| {
+            AppError::Internal(format!(
+                "unknown provider {:?} on media item {}",
+                rec.provider, rec.id
+            ))
+        })?;
+        let content_version = u64::try_from(rec.content_version).unwrap_or(0);
+        let width = rec.width.and_then(|v| u64::try_from(v).ok());
+        let height = rec.height.and_then(|v| u64::try_from(v).ok());
+        Ok(Self {
+            media_id: rec.id,
+            account_id: rec.account_id,
+            provider,
+            provider_key: rec.provider_key.clone(),
+            content_version,
+            width,
+            height,
+        })
+    }
+}
+
+/// Metadata returned when an origin completes streaming an image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchMeta {
+    /// Normalised `image/*` media type (parameters stripped, lowercase).
+    pub content_type: String,
+    /// Exact byte count written to the output stream.
+    pub bytes: u64,
+}
+
+/// Failure modes of an origin image fetch. Typed so the cache can decide
+/// whether to negatively cache (`NotFound`), surface an actionable relink
+/// error (`NeedsRelink`), or fall back to a grace-window stale copy.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum OriginError {
+    #[error("origin item not found")]
+    NotFound,
+    #[error("account needs relink")]
+    NeedsRelink,
+    #[error("origin returned disallowed content-type: {0}")]
+    InvalidContentType(String),
+    #[error("origin image exceeded max size ({max_bytes} bytes)")]
+    TooLarge { max_bytes: u64 },
+    #[error("origin fetch failed: {0}")]
+    Upstream(String),
+}
+
+/// Validate and normalise an origin `Content-Type` header for cached images.
+///
+/// Accepts raster `image/*` media types only; explicitly rejects `svg`
+/// subtypes because inline SVG can carry active script (XSS defense-in-depth).
+pub fn validate_image_content_type(raw: Option<&str>) -> Result<String, OriginError> {
+    let raw = raw.ok_or_else(|| OriginError::InvalidContentType("<missing>".to_string()))?;
+    let media_type = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let Some(subtype) = media_type.strip_prefix("image/") else {
+        return Err(OriginError::InvalidContentType(media_type));
+    };
+    if subtype.is_empty()
+        || subtype.len() > 64
+        || subtype.contains("svg")
+        || !subtype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
+    {
+        return Err(OriginError::InvalidContentType(media_type));
+    }
+    Ok(media_type)
+}
+
+/// Origin port consumed by [`crate::cache::PassThroughCache`]. Implementations
+/// stream raw image bytes into `out` and never deal with caching.
+#[async_trait]
+pub trait ImageOrigin: Send + Sync {
+    async fn fetch_image(
+        &self,
+        item: &MediaRef,
+        size: SizeBucket,
+        max_bytes: u64,
+        out: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<FetchMeta, OriginError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_scaling() {
+        assert_eq!(
+            SizeBucket::P1080.dimensions_for(Some(4000), Some(3000)),
+            (1440, 1080)
+        );
+        assert_eq!(
+            SizeBucket::P1080.dimensions_for(Some(3000), Some(1000)),
+            (1920, 640)
+        );
+        assert_eq!(
+            SizeBucket::P720.dimensions_for(Some(800), Some(600)),
+            (800, 600)
+        );
+        assert_eq!(SizeBucket::P4k.dimensions_for(None, None), (3840, 2160));
+        assert_eq!(SizeBucket::parse("1080p"), Some(SizeBucket::P1080));
+        assert_eq!(SizeBucket::parse("bogus"), None);
+    }
+
+    #[test]
+    fn content_type_validation_accepts_raster_and_rejects_svg_and_html() {
+        assert_eq!(
+            validate_image_content_type(Some("IMAGE/JPEG; charset=binary")),
+            Ok("image/jpeg".to_string())
+        );
+        assert_eq!(
+            validate_image_content_type(Some("image/webp")),
+            Ok("image/webp".to_string())
+        );
+        assert!(validate_image_content_type(None).is_err());
+        assert!(validate_image_content_type(Some("text/html")).is_err());
+        assert!(validate_image_content_type(Some("image/svg+xml")).is_err());
+        assert!(validate_image_content_type(Some("image/")).is_err());
+        assert!(validate_image_content_type(Some("image/jpeg\r\nX-Injected: 1")).is_err());
     }
 }

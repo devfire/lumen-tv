@@ -1,13 +1,14 @@
 //! Lumen TV backend CLI.
 //!
 //! `init` (create data dir, config, secret key, database), `doctor` (load
-//! config, open DB, report counts) and `google link` (Step 2) are live;
-//! `google sync`, `serve` and `cache gc` arrive in Steps 3-5 of PLAN.md.
+//! config, open DB, report counts), `google link` (Step 2), `google sync`
+//! (Step 3), and `cache gc` (Step 4) are live; `serve` arrives in Step 5-6.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use lumen_tv::cache::{SystemClock, gc_offline};
 use lumen_tv::config::Config;
 use lumen_tv::crypto::MasterKey;
 use lumen_tv::db::Db;
@@ -39,6 +40,17 @@ enum Command {
         #[command(subcommand)]
         action: GoogleCommand,
     },
+    /// Local image cache maintenance commands.
+    Cache {
+        #[command(subcommand)]
+        action: CacheCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+    /// Remove expired entries, LRU-evict over cache.max_bytes, and reap orphans.
+    Gc,
 }
 
 #[derive(Subcommand)]
@@ -248,6 +260,25 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                         "{failures} account(s) failed to sync"
                     )));
                 }
+                Ok(())
+            }
+        },
+        Command::Cache { action } => match action {
+            CacheCommand::Gc => {
+                let cfg = Config::load(&config_path)?;
+                cfg.validate()?;
+                let db = Db::open(&cfg.db_path()).await?;
+                db.migrate().await?;
+                let report = gc_offline(&db, &cfg.cache_dir(), &cfg.cache, &SystemClock).await?;
+                println!(
+                    "cache gc OK: expired={} missing_file={} lru_evicted={} orphans={} freed_bytes={} remaining_bytes={}",
+                    report.expired_removed,
+                    report.missing_file_removed,
+                    report.lru_evicted,
+                    report.orphans_removed,
+                    report.bytes_freed,
+                    report.bytes_remaining
+                );
                 Ok(())
             }
         },

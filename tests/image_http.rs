@@ -1,0 +1,649 @@
+//! CLI-free end-to-end HTTP tests for Step 4: read-through disk cache +
+//! `GET /v1/media/{id}/image` + `/healthz` + `/readyz`, driven directly
+//! through Axum's `Router` with `tower::ServiceExt::oneshot` (no sockets,
+//! no real sleeps).
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::header::{
+    AGE, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH, X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::{Request, StatusCode};
+use lumen_tv::cache::{Clock, PassThroughCache};
+use lumen_tv::config::CacheConfig;
+use lumen_tv::crypto::{MasterKey, SecretText};
+use lumen_tv::db::Db;
+use lumen_tv::db::accounts::AccountStatus;
+use lumen_tv::http::{AppState, router};
+use lumen_tv::providers::google::GoogleImageOrigin;
+use lumen_tv::providers::google::api::{ApiEndpoints, GoogleApi, RetryPolicy, http_client};
+use lumen_tv::providers::google::auth::{AuthEndpoints, GoogleAuth};
+use lumen_tv::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
+use serde_json::Value;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tower::ServiceExt;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).expect("rng");
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("lumen-http-test-{label}-{hex}"));
+        std::fs::create_dir_all(&path).expect("mkdir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ManualClock(AtomicI64);
+
+impl ManualClock {
+    fn new(start_ms: i64) -> Self {
+        Self(AtomicI64::new(start_ms))
+    }
+
+    fn advance_secs(&self, secs: i64) {
+        self.0.fetch_add(secs * 1000, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+enum FakeReply {
+    Bytes { bytes: Vec<u8>, content_type: String },
+    Error(OriginError),
+}
+
+struct FakeOrigin {
+    calls: AtomicUsize,
+    seen_buckets: Mutex<Vec<SizeBucket>>,
+    replies: Mutex<VecDeque<FakeReply>>,
+}
+
+impl FakeOrigin {
+    fn new(replies: Vec<FakeReply>) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            seen_buckets: Mutex::new(Vec::new()),
+            replies: Mutex::new(replies.into()),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn seen_buckets(&self) -> Vec<SizeBucket> {
+        self.seen_buckets.lock().expect("lock").clone()
+    }
+}
+
+#[async_trait]
+impl ImageOrigin for FakeOrigin {
+    async fn fetch_image(
+        &self,
+        _item: &MediaRef,
+        size: SizeBucket,
+        _max_bytes: u64,
+        out: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<FetchMeta, OriginError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen_buckets.lock().expect("lock").push(size);
+        let reply = self.replies.lock().expect("lock").pop_front();
+        match reply {
+            Some(FakeReply::Bytes {
+                bytes,
+                content_type,
+            }) => {
+                out.write_all(&bytes)
+                    .await
+                    .map_err(|e| OriginError::Upstream(e.to_string()))?;
+                Ok(FetchMeta {
+                    content_type,
+                    bytes: u64::try_from(bytes.len()).expect("len"),
+                })
+            }
+            Some(FakeReply::Error(err)) => Err(err),
+            None => Err(OriginError::Upstream("fake origin out of replies".into())),
+        }
+    }
+}
+
+async fn seed_db_with_photo(is_locked: bool) -> (Db, i64, i64) {
+    let db = Db::open_in_memory().await.expect("db");
+    db.migrate().await.expect("migrate");
+    let account_id = sqlx::query(
+        "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'tv@example.com', 0)",
+    )
+    .execute(db.pool())
+    .await
+    .expect("acct")
+    .last_insert_rowid();
+    let media_id = sqlx::query(
+        "INSERT INTO media_items \
+         (account_id, provider, provider_key, dedup_key, kind, width, height, content_version, is_locked) \
+         VALUES (?, 'google', 'MEDIA_KEY_1', 'DEDUP_1', 'photo', 4000, 3000, 7, ?)",
+    )
+    .bind(account_id)
+    .bind(i64::from(is_locked))
+    .execute(db.pool())
+    .await
+    .expect("media")
+    .last_insert_rowid();
+    (db, account_id, media_id)
+}
+
+fn test_cache_config() -> CacheConfig {
+    CacheConfig {
+        ttl_secs: 60,
+        grace_secs: 300,
+        neg_ttl_secs: 30,
+        max_bytes: 1024 * 1024,
+        max_object_bytes: 64 * 1024,
+    }
+}
+
+async fn body_bytes(resp: axum::response::Response) -> Vec<u8> {
+    axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("read body")
+        .to_vec()
+}
+
+async fn body_json(resp: axum::response::Response) -> Value {
+    let bytes = body_bytes(resp).await;
+    serde_json::from_slice(&bytes).expect("valid json")
+}
+
+#[tokio::test]
+async fn healthz_and_readyz_reflect_draining_state() {
+    let (db, _acct, _media_id) = seed_db_with_photo(false).await;
+    let dir = TestDir::new("health");
+    let origin = Arc::new(FakeOrigin::new(vec![]));
+    let cache = PassThroughCache::new(
+        db.clone(),
+        origin,
+        dir.path().to_path_buf(),
+        test_cache_config(),
+    );
+    let state = AppState::new(db, cache);
+
+    let res = router(state.clone())
+        .oneshot(Request::get("/healthz").body(Body::empty()).expect("req"))
+        .await
+        .expect("healthz");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["status"], "ok");
+
+    let res = router(state.clone())
+        .oneshot(Request::get("/readyz").body(Body::empty()).expect("req"))
+        .await
+        .expect("readyz");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["status"], "ready");
+
+    // Flip draining: liveness stays 200, readiness flips to 503.
+    state.set_draining(true);
+    let res = router(state.clone())
+        .oneshot(Request::get("/healthz").body(Body::empty()).expect("req"))
+        .await
+        .expect("healthz draining");
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = router(state)
+        .oneshot(Request::get("/readyz").body(Body::empty()).expect("req"))
+        .await
+        .expect("readyz draining");
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(res).await["status"], "draining");
+}
+
+#[tokio::test]
+async fn image_miss_then_hit_sets_headers_and_supports_if_none_match_304() {
+    let (db, _acct, media_id) = seed_db_with_photo(false).await;
+    let dir = TestDir::new("miss-hit-304");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let jpeg = b"\xff\xd8\xff\xe0hello-jpeg-world".to_vec();
+    let origin = Arc::new(FakeOrigin::new(vec![FakeReply::Bytes {
+        bytes: jpeg.clone(),
+        content_type: "image/jpeg".to_string(),
+    }]));
+    let cache = PassThroughCache::with_clock(
+        db.clone(),
+        origin.clone(),
+        dir.path().to_path_buf(),
+        test_cache_config(),
+        clock.clone(),
+    );
+    let state = AppState::new(db, cache);
+
+    // 1. First request -> MISS
+    let uri = format!("/v1/media/{media_id}/image?size=1080p");
+    let res1 = router(state.clone())
+        .oneshot(Request::get(&uri).body(Body::empty()).expect("req"))
+        .await
+        .expect("resp");
+    assert_eq!(res1.status(), StatusCode::OK);
+    assert_eq!(res1.headers()["x-cache"], "MISS");
+    assert_eq!(res1.headers()[CONTENT_TYPE], "image/jpeg");
+    assert_eq!(res1.headers()[CONTENT_LENGTH], jpeg.len().to_string().as_str());
+    assert_eq!(res1.headers()[CACHE_CONTROL], "private, max-age=60");
+    assert_eq!(res1.headers()[AGE], "0");
+    assert_eq!(res1.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let etag = res1.headers()[ETAG].to_str().expect("etag").to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"'));
+    assert_eq!(body_bytes(res1).await, jpeg);
+    assert_eq!(origin.calls(), 1);
+
+    // 2. Second request after 12s -> HIT
+    clock.advance_secs(12);
+    let res2 = router(state.clone())
+        .oneshot(Request::get(&uri).body(Body::empty()).expect("req"))
+        .await
+        .expect("resp");
+    assert_eq!(res2.status(), StatusCode::OK);
+    assert_eq!(res2.headers()["x-cache"], "HIT");
+    assert_eq!(res2.headers()[AGE], "12");
+    assert_eq!(res2.headers()[ETAG], etag.as_str());
+    assert_eq!(body_bytes(res2).await, jpeg);
+    assert_eq!(origin.calls(), 1);
+
+    // 3. Conditional GET with matching ETag -> 304 Not Modified, empty body.
+    let res3 = router(state.clone())
+        .oneshot(
+            Request::get(&uri)
+                .header(IF_NONE_MATCH, &etag)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(res3.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(res3.headers()["x-cache"], "HIT");
+    assert_eq!(res3.headers()[ETAG], etag.as_str());
+    assert!(body_bytes(res3).await.is_empty());
+
+    // 4. Weak ETag also matches on GET -> 304.
+    let weak = format!("W/{etag}");
+    let res4 = router(state.clone())
+        .oneshot(
+            Request::get(&uri)
+                .header(IF_NONE_MATCH, weak)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(res4.status(), StatusCode::NOT_MODIFIED);
+
+    // 5. Non-matching ETag -> 200 with full body.
+    let res5 = router(state)
+        .oneshot(
+            Request::get(&uri)
+                .header(IF_NONE_MATCH, "\"different\"")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(res5.status(), StatusCode::OK);
+    assert_eq!(body_bytes(res5).await, jpeg);
+    assert_eq!(origin.calls(), 1);
+}
+
+#[tokio::test]
+async fn ttl_expiry_and_grace_stale_if_error_over_http() {
+    let (db, _acct, media_id) = seed_db_with_photo(false).await;
+    let dir = TestDir::new("http-grace");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(FakeOrigin::new(vec![
+        FakeReply::Bytes {
+            bytes: b"v1-photo".to_vec(),
+            content_type: "image/jpeg".to_string(),
+        },
+        FakeReply::Error(OriginError::Upstream("google 503".into())),
+        FakeReply::Bytes {
+            bytes: b"v2-refreshed".to_vec(),
+            content_type: "image/webp".to_string(),
+        },
+    ]));
+    let cache = PassThroughCache::with_clock(
+        db.clone(),
+        origin.clone(),
+        dir.path().to_path_buf(),
+        test_cache_config(),
+        clock.clone(),
+    );
+    let state = AppState::new(db, cache);
+    let uri = format!("/v1/media/{media_id}/image?size=720p");
+
+    // Seed cache.
+    let res = router(state.clone())
+        .oneshot(Request::get(&uri).body(Body::empty()).expect("req"))
+        .await
+        .expect("resp");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-cache"], "MISS");
+    assert_eq!(body_bytes(res).await, b"v1-photo");
+
+    // Advance past TTL (60s) into grace; origin fails -> served STALE.
+    clock.advance_secs(90);
+    let res = router(state.clone())
+        .oneshot(Request::get(&uri).body(Body::empty()).expect("req"))
+        .await
+        .expect("resp");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-cache"], "STALE");
+    assert_eq!(res.headers()[AGE], "90");
+    assert_eq!(body_bytes(res).await, b"v1-photo");
+
+    // Origin recovers -> refetch succeeds with MISS and fresh bytes.
+    let res = router(state)
+        .oneshot(Request::get(&uri).body(Body::empty()).expect("req"))
+        .await
+        .expect("resp");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-cache"], "MISS");
+    assert_eq!(res.headers()[CONTENT_TYPE], "image/webp");
+    assert_eq!(body_bytes(res).await, b"v2-refreshed");
+    assert_eq!(origin.calls(), 3);
+}
+
+#[tokio::test]
+async fn error_envelopes_buckets_unknown_query_and_locked_item() {
+    let (db, _acct, media_id) = seed_db_with_photo(false).await;
+    let dir = TestDir::new("http-errors");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(FakeOrigin::new(vec![
+        FakeReply::Bytes {
+            bytes: b"img-720".to_vec(),
+            content_type: "image/jpeg".to_string(),
+        },
+        FakeReply::Bytes {
+            bytes: b"img-4k".to_vec(),
+            content_type: "image/jpeg".to_string(),
+        },
+        FakeReply::Error(OriginError::NeedsRelink),
+    ]));
+    let cache = PassThroughCache::with_clock(
+        db.clone(),
+        origin.clone(),
+        dir.path().to_path_buf(),
+        test_cache_config(),
+        clock,
+    );
+    let state = AppState::new(db, cache);
+
+    // Distinct buckets produce distinct origin calls and cached objects.
+    let res = router(state.clone())
+        .oneshot(
+            Request::get(format!("/v1/media/{media_id}/image?size=720p"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("720p");
+    assert_eq!(body_bytes(res).await, b"img-720");
+
+    let res = router(state.clone())
+        .oneshot(
+            Request::get(format!("/v1/media/{media_id}/image?size=4k"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("4k");
+    assert_eq!(body_bytes(res).await, b"img-4k");
+    assert_eq!(origin.seen_buckets(), vec![SizeBucket::P720, SizeBucket::P4k]);
+
+    // Default bucket (1080p) hits NeedsRelink -> 409 + TV error envelope.
+    let res = router(state.clone())
+        .oneshot(
+            Request::get(format!("/v1/media/{media_id}/image"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("relink");
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(res).await["error"]["code"], "needs_relink");
+
+    // Invalid size bucket -> 400 bad_request envelope.
+    let res = router(state.clone())
+        .oneshot(
+            Request::get(format!("/v1/media/{media_id}/image?size=999p"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("bad size");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(res).await["error"]["code"], "bad_request");
+
+    // Unknown query parameter rejected (deny_unknown_fields) -> 400 bad_request.
+    let res = router(state.clone())
+        .oneshot(
+            Request::get(format!("/v1/media/{media_id}/image?size=1080p&evil=1"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("unknown query");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(res).await["error"]["code"], "bad_request");
+
+    // Missing media id -> 404 not_found envelope.
+    let res = router(state)
+        .oneshot(
+            Request::get("/v1/media/999999/image")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("missing");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(res).await["error"]["code"], "not_found");
+
+    // Locked media item -> 404 not_found (origin never called).
+    let (db_locked, _acct, locked_id) = seed_db_with_photo(true).await;
+    let dir_locked = TestDir::new("http-locked");
+    let origin_locked = Arc::new(FakeOrigin::new(vec![]));
+    let cache_locked = PassThroughCache::new(
+        db_locked.clone(),
+        origin_locked.clone(),
+        dir_locked.path().to_path_buf(),
+        test_cache_config(),
+    );
+    let res = router(AppState::new(db_locked, cache_locked))
+        .oneshot(
+            Request::get(format!("/v1/media/{locked_id}/image"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("locked");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(origin_locked.calls(), 0);
+}
+
+#[tokio::test]
+async fn google_image_origin_fetches_scaled_thumbnail_and_marks_relink_on_bad_auth() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/bearer"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("Auth=bearer-1\nExpiry=4102444800\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 4000x3000 scaled into 1080p bucket = 1440x1080, content_version = 7.
+    Mock::given(method("GET"))
+        .and(path("/gpa/MEDIA_KEY_1=k-sg-w1440-h1080-rj-iv7-no"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/jpeg")
+                .set_body_bytes(b"real-google-jpeg".to_vec()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let db = Db::open_in_memory().await.expect("db");
+    db.migrate().await.expect("migrate");
+    let key = Arc::new(MasterKey::generate().expect("key"));
+    let acct = db
+        .upsert_google_account(
+            &key,
+            "user@example.com",
+            &SecretText::new("master-token"),
+            "0123456789abcdef",
+        )
+        .await
+        .expect("upsert");
+    let media_id = sqlx::query(
+        "INSERT INTO media_items \
+         (account_id, provider, provider_key, dedup_key, kind, width, height, content_version) \
+         VALUES (?, 'google', 'MEDIA_KEY_1', 'D1', 'photo', 4000, 3000, 7)",
+    )
+    .bind(acct.id)
+    .execute(db.pool())
+    .await
+    .expect("media")
+    .last_insert_rowid();
+
+    let client = http_client().expect("client");
+    let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
+    let api = GoogleApi::with_parts(
+        client,
+        ApiEndpoints {
+            library: format!("{}/library", server.uri()),
+            thumbnail_base: format!("{}/gpa", server.uri()),
+        },
+    )
+    .with_retry_policy(RetryPolicy {
+        max_attempts: 2,
+        base_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(5),
+        overall_deadline: Duration::from_secs(5),
+        use_jitter: false,
+    });
+    let origin = Arc::new(GoogleImageOrigin::new(db.clone(), key.clone(), auth, api));
+    let dir = TestDir::new("google-origin");
+    let cache = PassThroughCache::new(
+        db.clone(),
+        origin,
+        dir.path().to_path_buf(),
+        test_cache_config(),
+    );
+    let state = AppState::new(db.clone(), cache);
+
+    // First fetch goes through GoogleImageOrigin -> wiremock -> disk cache.
+    let res = router(state.clone())
+        .oneshot(
+            Request::get(format!("/v1/media/{media_id}/image?size=1080p"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-cache"], "MISS");
+    assert_eq!(body_bytes(res).await, b"real-google-jpeg");
+    server.verify().await;
+
+    // Now test NeedsRelink propagation on a second account with BadAuthentication.
+    let bad_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/bearer"))
+        .respond_with(ResponseTemplate::new(403).set_body_string("Error=BadAuthentication\n"))
+        .expect(1)
+        .mount(&bad_server)
+        .await;
+    let bad_acct = db
+        .upsert_google_account(
+            &key,
+            "revoked@example.com",
+            &SecretText::new("dead-master"),
+            "fedcba9876543210",
+        )
+        .await
+        .expect("bad acct");
+    let bad_media_id = sqlx::query(
+        "INSERT INTO media_items \
+         (account_id, provider, provider_key, dedup_key, kind, width, height, content_version) \
+         VALUES (?, 'google', 'REVOKED_KEY', 'D2', 'photo', 1000, 1000, 1)",
+    )
+    .bind(bad_acct.id)
+    .execute(db.pool())
+    .await
+    .expect("bad media")
+    .last_insert_rowid();
+
+    let bad_client = http_client().expect("client");
+    let bad_auth = GoogleAuth::with_parts(
+        bad_client.clone(),
+        AuthEndpoints::under_base(&bad_server.uri()),
+    );
+    let bad_api = GoogleApi::with_parts(
+        bad_client,
+        ApiEndpoints {
+            library: format!("{}/library", bad_server.uri()),
+            thumbnail_base: format!("{}/gpa", bad_server.uri()),
+        },
+    );
+    let bad_origin = Arc::new(GoogleImageOrigin::new(db.clone(), key, bad_auth, bad_api));
+    let bad_dir = TestDir::new("google-relink");
+    let bad_cache = PassThroughCache::new(
+        db.clone(),
+        bad_origin,
+        bad_dir.path().to_path_buf(),
+        test_cache_config(),
+    );
+
+    let res = router(AppState::new(db.clone(), bad_cache))
+        .oneshot(
+            Request::get(format!("/v1/media/{bad_media_id}/image?size=720p"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("relink resp");
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(res).await["error"]["code"], "needs_relink");
+
+    // Verify account status was persisted as NeedsRelink.
+    let updated = db
+        .get_account(bad_acct.id)
+        .await
+        .expect("get")
+        .expect("some");
+    assert_eq!(updated.status, AccountStatus::NeedsRelink);
+    bad_server.verify().await;
+}
