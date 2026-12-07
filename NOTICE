@@ -1,0 +1,72 @@
+Lumen TV
+========
+
+Lumen TV is an independent Rust backend proxy for self-hosted household TV
+photo slideshows. It is not affiliated with, endorsed by, or supported by
+Google LLC.
+
+Third-Party Reference Attributions
+----------------------------------
+
+The Google Photos mobile API integration in `src/providers/google/` and the
+empty-token protobuf request template fixtures in `tests/fixtures/` were
+implemented using protocol details, constants, RPC shapes, and field mappings
+documented and reverse-engineered by the following MIT-licensed projects by
+xob0t:
+
+1. gotohp
+   Repository: https://github.com/xob0t/gotohp
+   Referenced for: Google EmbeddedSetup `oauth_token` to master-token exchange
+   and master-token to Google Photos bearer-token minting (`core/googleauth.go`,
+   `core/api.go`).
+
+   MIT License
+
+   Copyright (c) 2024 xob0t
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.
+
+2. google_photos_mobile_client (gpmc)
+   Repository: https://github.com/xob0t/gpmc
+   Referenced for: Google Photos mobile library sync RPCs, headers, pagination
+   and delta sync state machine, thumbnail URL format, protobuf field paths
+   (`gpmc/api.py`, `gpmc/client.py`, `gpmc/db_update_parser.py`), and the
+   empty-token request template fixtures in `tests/fixtures/`.
+
+   MIT License
+
+   Copyright (c) 2024 xob0t
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.

@@ -1,0 +1,47 @@
+# Lumen TV — single-household photo slideshow backend
+#
+# Threat model: trusted LAN, plain HTTP. NEVER port-forward or expose to the internet.
+# Quick start:
+#   cp .env.example .env   # generate LUMEN_SECRET_KEY & set LUMEN_ADMIN_PASSWORD
+#   docker compose up -d --build
+
+services:
+  lumen:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # Matches server.shutdown_drain_secs (15s default) with headroom before SIGKILL.
+    stop_grace_period: 20s
+    ports:
+      - "${LUMEN_PORT:-8080}:8080"
+    environment:
+      LUMEN_DATA_DIR: /data
+      LUMEN_CONFIG: /data/config.toml
+      LUMEN_BIND: 0.0.0.0:8080
+      # Base64-encoded 32-byte master key (`openssl rand -base64 32`).
+      # If left empty, Lumen loads /data/secret.key (created via `docker compose run --rm lumen init`).
+      # Warning: losing this key makes stored Google credentials undecryptable (re-link required).
+      LUMEN_SECRET_KEY: "${LUMEN_SECRET_KEY:-}"
+      # Password for the household web admin UI (/, /link, /pair, /sync).
+      # If left empty, the admin web UI fails closed (503 Service Unavailable).
+      LUMEN_ADMIN_PASSWORD: "${LUMEN_ADMIN_PASSWORD:-}"
+      RUST_LOG: "${RUST_LOG:-info}"
+    volumes:
+      - lumen-data:/data
+      # To use a host bind mount instead of a named volume, replace the line above
+      # and ensure the directory is writable by uid:gid 10001:10001:
+      # - ./data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  lumen-data:

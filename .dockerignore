@@ -1,0 +1,20 @@
+# Build & local runtime artifacts
+/target
+/data
+/.git
+/.spike-state
+skills/
+
+# Local secrets & environment files
+.env
+.env.*
+!.env.example
+
+# Editor / OS clutter
+.DS_Store
+*.swp
+*.log
+
+# Integration test sources are not needed to build the release binary
+# (tests/fixtures/*.bin ARE required via include_bytes! in src/providers/google/api.rs)
+tests/*.rs

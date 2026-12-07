@@ -1,0 +1,263 @@
+# Lumen TV
+
+Self-hosted, single-household Rust backend proxy for an Android TV photo slideshow app.
+
+Lumen TV:
+- Holds your Google credentials encrypted at rest (ChaCha20-Poly1305) — TVs never see Google tokens or Google URLs.
+- Syncs your Google Photos library via the unofficial Google Photos mobile API (resumable initial sync + periodic delta sync).
+- Serves a deterministic, deduplicated, stateless whole-library photo slideshow over a provider-neutral HTTP API.
+- Proxies image bytes through a local disk cache with TTL, stale-if-error grace, negative caching, LRU eviction, and bounded prefetch.
+- Includes a lightweight household admin web UI for linking Google accounts, approving TV pairings, and monitoring/triggering syncs.
+
+> **v1 scope**: whole-library photo slideshow (photos only, excluding trashed, archived, and locked items, deduplicated by Google's `dedup_key`). No albums, video, or favorites filters.
+
+---
+
+## Threat Model & Important Warnings
+
+- **Trusted LAN only — NEVER port-forward this service to the public internet.** Lumen TV serves plain HTTP on your home network. Device bearer tokens and admin credentials are bearer-equivalent on the LAN.
+- **Use a dedicated Google account where practical.** Because Lumen uses Google's unofficial mobile API, Google can change endpoints or trigger `NeedsBrowser` / account blocks at any time.
+- **Back up your master key (`LUMEN_SECRET_KEY` or `/data/secret.key`).** Stored Google credentials are encrypted with this key. If you lose the key, existing encrypted credentials cannot be decrypted and you must generate a new key and re-link your Google account(s).
+
+---
+
+## Quick Start (Docker Compose)
+
+### 1. Configure secrets
+
+Copy `.env.example` to `.env`, generate a 32-byte base64 master key, and choose an admin password:
+
+```sh
+cp .env.example .env
+openssl rand -base64 32
+```
+
+Edit `.env` and fill in:
+
+```dotenv
+LUMEN_PORT=8080
+LUMEN_SECRET_KEY=<paste output of openssl rand -base64 32>
+LUMEN_ADMIN_PASSWORD=<choose a strong household admin password>
+```
+
+> **Alternative (key file instead of `LUMEN_SECRET_KEY`)**: If you prefer storing the master key in `/data/secret.key` (mode `0600`) inside the data volume instead of in `.env`, leave `LUMEN_SECRET_KEY` empty and initialize the volume once before starting:
+>
+> ```sh
+> docker compose run --rm lumen init
+> ```
+
+### 2. Build and start
+
+```sh
+docker compose up -d --build
+```
+
+Verify the server is healthy:
+
+```sh
+curl -fsS http://localhost:8080/healthz
+curl -fsS http://localhost:8080/readyz
+docker compose exec lumen lumen doctor
+```
+
+> **Volume permissions**: The container runs as non-root `uid:gid 10001:10001`. The default named volume (`lumen-data:/data`) is initialized with the right ownership automatically. If you switch `compose.yaml` to a host bind mount (`./data:/data`), make sure the host directory is writable by `10001:10001` (e.g., `chown -R 10001:10001 ./data`).
+
+---
+
+## Linking a Google Photos Account
+
+Lumen exchanges a single-use Google EmbeddedSetup `oauth_token` cookie for a long-lived encrypted master token.
+
+> **Use a laptop or desktop browser** for this step — opening browser DevTools to read cookies is awkward on a phone.
+
+### Step 1: Obtain the `oauth_token` cookie
+
+1. Open `https://accounts.google.com/EmbeddedSetup` in a desktop browser (a private/incognito window is ideal).
+2. Sign in to the Google account whose photos you want to display.
+3. Open browser DevTools (`F12` or `Cmd+Opt+I`):
+   - **Chrome / Edge / Brave**: **Application** tab → **Cookies** → `https://accounts.google.com`
+   - **Firefox**: **Storage** tab → **Cookies** → `https://accounts.google.com`
+4. Find the cookie named **`oauth_token`** and copy its value.
+
+### Step 2: Submit the cookie to Lumen
+
+**Option A — Admin Web UI (recommended):**
+
+1. Open `http://<lumen-host>:8080/link` in your browser and sign in with `LUMEN_ADMIN_PASSWORD`.
+2. Paste the `oauth_token` cookie and click **Link account**.
+
+**Option B — CLI (Docker or local):**
+
+Pass the cookie via `LUMEN_OAUTH_TOKEN` rather than `--oauth-token` so it does not land in your shell history:
+
+```sh
+# Docker Compose
+LUMEN_OAUTH_TOKEN='<paste cookie>' docker compose exec -T -e LUMEN_OAUTH_TOKEN lumen lumen google link
+
+# Local binary
+LUMEN_OAUTH_TOKEN='<paste cookie>' lumen google link
+```
+
+### Single-use cookie & re-linking
+
+- The `oauth_token` cookie is **single-use**. Lumen exchanges it exactly once and immediately persists the encrypted master token.
+- If linking fails, or if an account later switches to `needs_relink` (e.g. `BadAuthentication` / `NeedsBrowser`), obtain a **fresh** `oauth_token` cookie from `EmbeddedSetup` before trying again — never reuse an old one.
+
+### Syncing the library
+
+- Once linked, the background sync worker runs automatically (every 30 minutes by default, with jitter).
+- To start syncing immediately, open `http://<lumen-host>:8080/` and click **Sync all now** (or **Sync now** on a single account), or run:
+
+```sh
+docker compose exec lumen lumen google sync
+```
+
+Initial syncs are committed one page per SQLite transaction, so if interrupted they resume cleanly from the last committed page.
+
+---
+
+## Pairing a TV
+
+Pairing uses a device-code flow (codes expire after 10 minutes, are single-use, and lock after 5 failed guesses):
+
+1. The TV app sends `POST /v1/pair` and displays the 8-character user code (`XXXX-XXXX`) and QR/verify URL.
+2. On your phone or laptop, open `http://<lumen-host>:8080/pair` (or scan the QR), enter the code, name the TV, choose which linked accounts it can display, and click **Approve TV**.
+   - CLI alternative:
+     ```sh
+     docker compose exec lumen lumen pair approve ABCD-EFGH --name "Living Room TV"
+     ```
+3. The TV polls `POST /v1/pair/poll` and receives a device bearer token (`Authorization: Bearer <token>`).
+
+### Quick end-to-end `curl` check
+
+```sh
+# 1. Start a pairing session (simulates the TV)
+curl -sS -X POST http://localhost:8080/v1/pair | jq .
+
+# 2. Approve the returned user_code in the web UI (/pair) or via CLI:
+#    docker compose exec lumen lumen pair approve <USER_CODE> --name "Test TV"
+
+# 3. Poll with the returned device_code to claim the device token
+curl -sS -X POST http://localhost:8080/v1/pair/poll \
+  -H 'Content-Type: application/json' \
+  -d '{"device_code":"<DEVICE_CODE>"}' | jq .
+
+# 4. Fetch account summary and first slideshow photo
+export T="<DEVICE_TOKEN>"
+curl -sS -H "Authorization: Bearer $T" http://localhost:8080/v1/me | jq .
+curl -sS -H "Authorization: Bearer $T" "http://localhost:8080/v1/slideshow/next?size=1080p" | jq .
+
+# 5. Fetch the returned image_url twice to confirm MISS -> HIT caching
+curl -sS -D - -o /dev/null -H "Authorization: Bearer $T" "http://localhost:8080<IMAGE_URL>" | grep -iE '^(http|x-cache|etag|cache-control|age):'
+curl -sS -D - -o /dev/null -H "Authorization: Bearer $T" "http://localhost:8080<IMAGE_URL>" | grep -iE '^(http|x-cache|etag|cache-control|age):'
+```
+
+---
+
+## Configuration
+
+Lumen loads defaults → TOML config file (if present) → environment variable overlay. Unknown TOML keys are rejected (`deny_unknown_fields`), and secrets are accepted from the environment (or `/data/secret.key` for the master key) only — never from `config.toml`.
+
+### Environment variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `LUMEN_CONFIG` | `data/config.toml` (`/data/config.toml` in Docker) | Path to optional TOML config file. |
+| `LUMEN_DATA_DIR` | `data` (`/data` in Docker) | Directory holding `lumen.db`, `cache/`, and optional `secret.key`. |
+| `LUMEN_BIND` | `127.0.0.1:8080` (`0.0.0.0:8080` in Docker) | Socket address for the HTTP server. |
+| `LUMEN_SECRET_KEY` | *(none)* | Base64-encoded 32-byte master key. Falls back to `<data_dir>/secret.key` (fails closed if missing). |
+| `LUMEN_ADMIN_PASSWORD` | *(none)* | Password for the admin web UI. If unset, all admin routes fail closed with `503 Service Unavailable`. |
+| `LUMEN_OAUTH_TOKEN` | *(none)* | Single-use Google EmbeddedSetup cookie for `lumen google link` CLI. |
+| `RUST_LOG` | `info` | `tracing` log filter (e.g. `info`, `lumen_tv=debug`). |
+
+### Example `config.toml`
+
+Run `lumen init` to write this file with defaults:
+
+```toml
+data_dir = "/data"
+
+[server]
+bind = "0.0.0.0:8080"
+shutdown_drain_secs = 15
+
+[cache]
+ttl_secs = 604800          # 7 days fresh TTL
+grace_secs = 2592000       # 30 days stale-if-error grace window
+neg_ttl_secs = 600         # 10 minutes negative cache for origin 404s
+max_bytes = 2147483648     # 2 GiB total disk cache cap
+max_object_bytes = 67108864 # 64 MiB per-image cap
+
+[sync]
+interval_secs = 1800       # 30 minutes between periodic background syncs (minimum 60)
+```
+
+---
+
+## CLI Reference
+
+```sh
+lumen [--config <PATH>] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| `lumen init` | Create data/cache directories, default `config.toml`, `secret.key` (if `LUMEN_SECRET_KEY` is unset), and SQLite database. |
+| `lumen doctor` | Read-only check: validates config, master key, SQLite DB, row counts, and verifies stored credentials decrypt. |
+| `lumen serve` | Start the HTTP server (TV API, pairing, image proxy, admin web UI, background sync worker, and 10-minute cache janitor). |
+| `lumen google link` | Link a Google account using `LUMEN_OAUTH_TOKEN` (or `--oauth-token`). |
+| `lumen google sync [--account-id <ID>]` | Run an init or delta sync for all (or one) linked Google accounts. |
+| `lumen pair approve <CODE> [--name <NAME>] [--account-id <ID>]` | Approve a pending TV pairing code from the CLI. |
+| `lumen cache gc` | Run offline cache GC (expired entries, missing files, LRU eviction over `cache.max_bytes`, orphan cleanup). |
+
+---
+
+## HTTP API Summary
+
+### Health probes (unauthenticated)
+- `GET /healthz` — process liveness check (no external dependencies).
+- `GET /readyz` — readiness check (verifies SQLite is reachable and server is not draining).
+
+### Pairing (unauthenticated, rate-limited)
+- `POST /v1/pair` — create a pairing code (`{device_code, user_code, verify_url, expires_in, interval}`).
+- `POST /v1/pair/poll` — poll with `{"device_code": "..."}` until approved (`status: "pending" | "approved"`).
+
+### TV API (`Authorization: Bearer <device_token>`)
+- `GET /v1/me` — device name, linked accounts + status (`ok`, `syncing`, `needs_relink`), eligible photo count.
+- `GET /v1/slideshow/next?position=N&size=1080p` — next slide in deterministic per-device order (triggers bounded background prefetch).
+- `GET /v1/slideshow/prev?position=N&size=1080p` — previous slide.
+- `GET /v1/slideshow/peek?position=N&n=3&size=1080p` — upcoming slides (`n` capped at 8 server-side).
+- `GET /v1/media/{id}/image?size=720p|1080p|4k` — cached image bytes with `ETag`, `Cache-Control`, `Age`, `X-Cache: HIT|MISS|STALE`, and `If-None-Match` → `304`.
+
+Errors use the stable JSON envelope `{"error": {"code": "...", "message": "..."}}`.
+
+### Admin Web UI (requires `LUMEN_ADMIN_PASSWORD`)
+- `GET /` — household status dashboard (accounts, sync status, paired TVs, cache usage).
+- `GET|POST /login`, `POST /logout` — rate-limited password login with signed expiring `HttpOnly; SameSite=Lax` session cookie.
+- `GET|POST /link` — link a Google Photos account.
+- `GET|POST /pair` — approve a TV pairing code.
+- `POST /sync` — trigger on-demand background sync for one or all accounts.
+
+---
+
+## Local Development
+
+Requires Rust (edition 2024, tested with Rust 1.97+).
+
+```sh
+# Initialize local ./data directory
+cargo run -- init
+
+# Run the server locally (admin UI enabled)
+LUMEN_ADMIN_PASSWORD=dev-password cargo run -- serve
+
+# Run full test suite and clippy lints
+cargo test
+cargo clippy --all-targets
+```
+
+---
+
+## Attribution
+
+See [NOTICE](NOTICE) for third-party MIT attributions (`gotohp` and `google_photos_mobile_client` / `gpmc` by xob0t).

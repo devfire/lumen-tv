@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1
+
+FROM rust:1-bookworm AS builder
+
+WORKDIR /build
+
+# Pre-compile dependencies in a cached layer before copying project sources.
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src && \
+    printf 'fn main() {}\n' > src/main.rs && \
+    printf '' > src/lib.rs && \
+    cargo build --release --locked --bin lumen && \
+    rm -rf src \
+        target/release/lumen \
+        target/release/deps/lumen* \
+        target/release/deps/liblumen_tv* \
+        target/release/.fingerprint/lumen-tv-*
+
+# Copy application sources and compile-time embedded assets:
+# - migrations/ (sqlx::migrate!)
+# - templates/ (Askama HTML templates)
+# - tests/fixtures/ (protobuf request templates embedded via include_bytes!)
+COPY src ./src
+COPY migrations ./migrations
+COPY templates ./templates
+COPY tests/fixtures ./tests/fixtures
+
+RUN cargo build --release --locked --bin lumen && \
+    strip /build/target/release/lumen
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 10001 --system lumen && \
+    useradd --uid 10001 --gid lumen --system --home-dir /data --no-create-home --shell /usr/sbin/nologin lumen && \
+    mkdir -p /data/cache && \
+    chown -R lumen:lumen /data
+
+COPY --from=builder /build/target/release/lumen /usr/local/bin/lumen
+
+ENV LUMEN_DATA_DIR=/data \
+    LUMEN_CONFIG=/data/config.toml \
+    LUMEN_BIND=0.0.0.0:8080 \
+    RUST_LOG=info
+
+VOLUME ["/data"]
+EXPOSE 8080
+
+USER lumen:lumen
+WORKDIR /data
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/readyz >/dev/null || exit 1
+
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/lumen"]
+CMD ["serve"]

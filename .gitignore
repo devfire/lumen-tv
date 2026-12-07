@@ -1,4 +1,7 @@
 /target
 /.spike-state
 /data
+.env
+.env.*
+!.env.example
 skills/
