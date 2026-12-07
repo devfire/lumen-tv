@@ -23,6 +23,19 @@ pub struct CacheEntry {
     pub last_access: i64,
 }
 
+fn cache_entry_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<CacheEntry> {
+    Ok(CacheEntry {
+        key: row.try_get("key")?,
+        account_id: row.try_get("account_id")?,
+        path: row.try_get("path")?,
+        bytes: row.try_get("bytes")?,
+        content_type: row.try_get("content_type")?,
+        etag: row.try_get("etag")?,
+        fetched_at: row.try_get("fetched_at")?,
+        last_access: row.try_get("last_access")?,
+    })
+}
+
 impl Db {
     pub async fn get_cache_entry(&self, key: &str) -> AppResult<Option<CacheEntry>> {
         let row = sqlx::query(
@@ -32,16 +45,7 @@ impl Db {
         .bind(key)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|row| CacheEntry {
-            key: row.get("key"),
-            account_id: row.get("account_id"),
-            path: row.get("path"),
-            bytes: row.get("bytes"),
-            content_type: row.get("content_type"),
-            etag: row.get("etag"),
-            fetched_at: row.get("fetched_at"),
-            last_access: row.get("last_access"),
-        }))
+        row.as_ref().map(cache_entry_from_row).transpose()
     }
 
     /// Insert or replace a positive entry after its file is committed.
@@ -113,18 +117,39 @@ impl Db {
         )
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| CacheEntry {
-                key: row.get("key"),
-                account_id: row.get("account_id"),
-                path: row.get("path"),
-                bytes: row.get("bytes"),
-                content_type: row.get("content_type"),
-                etag: row.get("etag"),
-                fetched_at: row.get("fetched_at"),
-                last_access: row.get("last_access"),
-            })
-            .collect())
+        rows.iter().map(cache_entry_from_row).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::AppError;
+
+    #[tokio::test]
+    async fn cache_entry_decode_type_mismatch_returns_db_error_instead_of_panicking() {
+        let db = Db::open_in_memory().await.expect("db");
+        db.migrate().await.expect("migrate");
+
+        // SQLite dynamic typing lets a non-integer value be written into an INTEGER column.
+        sqlx::query(
+            "INSERT INTO cache_entries (key, account_id, path, bytes, content_type, etag, fetched_at, last_access) \
+             VALUES ('bad-row', NULL, 'ab/cd/bad.jpg', 'not-an-integer', 'image/jpeg', 'etag1', 100, 100)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("insert corrupt row");
+
+        let get_err = db
+            .get_cache_entry("bad-row")
+            .await
+            .expect_err("type mismatch must return AppError::Db instead of panicking");
+        assert!(matches!(get_err, AppError::Db(_)), "got {get_err:?}");
+
+        let list_err = db
+            .list_cache_entries_lru()
+            .await
+            .expect_err("list type mismatch must return AppError::Db instead of panicking");
+        assert!(matches!(list_err, AppError::Db(_)), "got {list_err:?}");
     }
 }

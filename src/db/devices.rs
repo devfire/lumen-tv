@@ -14,7 +14,7 @@
 
 use sqlx::Row;
 
-use crate::crypto::{SecretText, constant_time_eq, random_token, sha256_hex};
+use crate::crypto::{SecretText, constant_time_eq, is_sha256_hex, random_token, sha256_hex};
 use crate::db::accounts::AccountStatus;
 use crate::error::{AppError, AppResult};
 use crate::providers::ProviderKind;
@@ -137,10 +137,6 @@ fn generate_slideshow_seed() -> AppResult<u64> {
     Ok(u64::from_le_bytes(raw))
 }
 
-fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn sanitize_device_name(name: &str) -> String {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -149,26 +145,15 @@ fn sanitize_device_name(name: &str) -> String {
     trimmed.chars().take(MAX_DEVICE_NAME_CHARS).collect()
 }
 
-fn device_from_row(row: &sqlx::sqlite::SqliteRow) -> Device {
-    let seed_signed: i64 = row.get("slideshow_seed");
-    Device {
-        id: row.get("id"),
-        name: row.get("name"),
+fn device_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<Device> {
+    let seed_signed: i64 = row.try_get("slideshow_seed")?;
+    Ok(Device {
+        id: row.try_get("id")?,
+        name: row.try_get("name")?,
         slideshow_seed: seed_signed.cast_unsigned(),
-        created_at: row.get("created_at"),
-        last_seen: row.get("last_seen"),
-    }
-}
-
-fn parse_account_status(raw: &str) -> AppResult<AccountStatus> {
-    match raw {
-        "ok" => Ok(AccountStatus::Ok),
-        "syncing" => Ok(AccountStatus::Syncing),
-        "needs_relink" => Ok(AccountStatus::NeedsRelink),
-        other => Err(AppError::Internal(format!(
-            "unknown account status {other:?}"
-        ))),
-    }
+        created_at: row.try_get("created_at")?,
+        last_seen: row.try_get("last_seen")?,
+    })
 }
 
 async fn insert_device_accounts(
@@ -295,10 +280,10 @@ impl Db {
             return Err(AppError::NotFound);
         };
 
-        let device_code_hash: String = row.get("device_code_hash");
-        let attempts: i64 = row.get("attempts");
-        let expires_at: i64 = row.get("expires_at");
-        let approved_device_id: Option<i64> = row.get("approved_device_id");
+        let device_code_hash: String = row.try_get("device_code_hash")?;
+        let attempts: i64 = row.try_get("attempts")?;
+        let expires_at: i64 = row.try_get("expires_at")?;
+        let approved_device_id: Option<i64> = row.try_get("approved_device_id")?;
 
         if approved_device_id.is_some() {
             return Err(AppError::PairingAlreadyApproved);
@@ -378,9 +363,9 @@ impl Db {
         let Some(row) = row else {
             return Err(AppError::NotFound);
         };
-        let attempts: i64 = row.get("attempts");
-        let expires_at: i64 = row.get("expires_at");
-        let approved_device_id: Option<i64> = row.get("approved_device_id");
+        let attempts: i64 = row.try_get("attempts")?;
+        let expires_at: i64 = row.try_get("expires_at")?;
+        let approved_device_id: Option<i64> = row.try_get("approved_device_id")?;
 
         if expires_at <= now_ms {
             sqlx::query("DELETE FROM pairings WHERE device_code_hash = ?")
@@ -416,7 +401,7 @@ impl Db {
             tx.commit().await?;
             return Err(AppError::NotFound);
         };
-        let device_name: String = device_row.get("name");
+        let device_name: String = device_row.try_get("name")?;
 
         let device_token_raw = random_token(32)?;
         let token_hash = sha256_hex(device_token_raw.as_bytes());
@@ -515,12 +500,12 @@ impl Db {
         let Some(row) = row else {
             return Ok(None);
         };
-        let stored_hash: String = row.get("token_hash");
+        let stored_hash: String = row.try_get("token_hash")?;
         if !constant_time_eq(stored_hash.as_bytes(), token_hash.as_bytes()) {
             return Ok(None);
         }
 
-        let mut device = device_from_row(&row);
+        let mut device = device_from_row(&row)?;
         let should_touch = match device.last_seen {
             None => true,
             Some(prev) => now_ms.saturating_sub(prev) >= LAST_SEEN_THROTTLE_MS,
@@ -551,16 +536,15 @@ impl Db {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let prov_raw: String = row.get("provider");
-            let provider = ProviderKind::parse(&prov_raw).ok_or_else(|| {
-                AppError::Internal(format!("unknown account provider {prov_raw:?}"))
-            })?;
-            let status_raw: String = row.get("status");
+            let prov_raw: String = row.try_get("provider")?;
+            let provider: ProviderKind = prov_raw.parse()?;
+            let status_raw: String = row.try_get("status")?;
+            let status: AccountStatus = status_raw.parse()?;
             out.push(DeviceAccountSummary {
-                id: row.get("id"),
+                id: row.try_get("id")?,
                 provider,
-                email: row.get("email"),
-                status: parse_account_status(&status_raw)?,
+                email: row.try_get("email")?,
+                status,
             });
         }
         Ok(out)
@@ -601,7 +585,7 @@ impl Db {
         )
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.iter().map(device_from_row).collect())
+        rows.iter().map(device_from_row).collect()
     }
 }
 
@@ -1083,5 +1067,41 @@ mod tests {
             .expect("auth")
             .expect("device exists");
         assert_eq!(authed.slideshow_seed, seed);
+    }
+
+    #[tokio::test]
+    async fn pairings_user_code_hash_enforces_unique_constraint() {
+        let (db, _acct) = setup_db().await;
+        let now = 1_700_000_000_000i64;
+        let dc1 = sha256_hex(b"device-code-1");
+        let dc2 = sha256_hex(b"device-code-2");
+        let uc = sha256_hex(b"ABCD2345");
+
+        sqlx::query(
+            "INSERT INTO pairings (device_code_hash, user_code_hash, attempts, expires_at, created_at) \
+             VALUES (?, ?, 0, ?, ?)",
+        )
+        .bind(&dc1)
+        .bind(&uc)
+        .bind(now + PAIRING_TTL_MS)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("first pairing insert");
+
+        let dup = sqlx::query(
+            "INSERT INTO pairings (device_code_hash, user_code_hash, attempts, expires_at, created_at) \
+             VALUES (?, ?, 0, ?, ?)",
+        )
+        .bind(&dc2)
+        .bind(&uc)
+        .bind(now + PAIRING_TTL_MS)
+        .bind(now)
+        .execute(db.pool())
+        .await;
+        assert!(
+            dup.is_err(),
+            "duplicate pairings.user_code_hash must fail UNIQUE constraint"
+        );
     }
 }

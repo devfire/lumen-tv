@@ -7,7 +7,7 @@
 //! still lets the OS page cache serve reads efficiently from that connection.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
@@ -19,6 +19,15 @@ pub mod cache;
 pub mod devices;
 pub mod media;
 pub mod sync;
+
+/// Current UTC wall-clock time in milliseconds since Unix epoch.
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 #[derive(Clone)]
 pub struct Db {
     pool: SqlitePool,
@@ -113,10 +122,10 @@ impl Db {
         .fetch_one(&self.pool)
         .await?;
         Ok(DbCounts {
-            accounts: row.get("accounts"),
-            media_items: row.get("media_items"),
-            devices: row.get("devices"),
-            cache_entries: row.get("cache_entries"),
+            accounts: row.try_get("accounts")?,
+            media_items: row.try_get("media_items")?,
+            devices: row.try_get("devices")?,
+            cache_entries: row.try_get("cache_entries")?,
         })
     }
 }
@@ -305,5 +314,34 @@ mod tests {
             "open_read_only must not switch journal mode"
         );
         ro.close().await;
+    }
+
+    #[tokio::test]
+    async fn unique_constraints_migration_normalizes_existing_emails() {
+        let db = Db::open_in_memory().await.expect("db");
+        // Apply initial schema only, insert a mixed-case email, then apply the v2 migration.
+        sqlx::raw_sql(include_str!("../../migrations/20261207000001_init.sql"))
+            .execute(db.pool())
+            .await
+            .expect("init schema");
+        sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', '  Mixed@Example.COM  ', 1)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("seed mixed-case email");
+
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261207000002_unique_constraints.sql"
+        ))
+        .execute(db.pool())
+        .await
+        .expect("apply unique constraints migration");
+
+        let email: String = sqlx::query_scalar("SELECT email FROM accounts")
+            .fetch_one(db.pool())
+            .await
+            .expect("select email");
+        assert_eq!(email, "mixed@example.com");
     }
 }

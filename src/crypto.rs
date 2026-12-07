@@ -353,6 +353,11 @@ pub fn sha256_hex(data: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Returns `true` if `s` is a valid 64-character lowercase hexadecimal SHA-256 digest.
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Constant-time equality for token comparisons.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     use subtle::ConstantTimeEq;
@@ -451,7 +456,13 @@ mod tests {
     fn token_and_hash_shapes() {
         let t = random_token(32).expect("token");
         assert_eq!(t.len(), 43, "32 bytes url-safe no-pad is 43 chars");
-        assert_eq!(sha256_hex(b"abc").len(), 64);
+        let h = sha256_hex(b"abc");
+        assert_eq!(h.len(), 64);
+        assert!(is_sha256_hex(&h));
+        assert!(!is_sha256_hex(&h.to_ascii_uppercase()));
+        assert!(!is_sha256_hex(&h[..63]));
+        assert!(!is_sha256_hex(&format!("{h}0")));
+        assert!(!is_sha256_hex(&format!("g{}", &h[1..])));
         assert!(constant_time_eq(b"same", b"same"));
         assert!(!constant_time_eq(b"same", b"diff"));
     }

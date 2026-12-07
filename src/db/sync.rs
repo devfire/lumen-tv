@@ -6,14 +6,12 @@
 //! committed page — never half a page, never a token advanced past its
 //! items.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use sqlx::Row;
 
 use crate::error::{AppError, AppResult};
 use crate::providers::google::parse::MediaItem;
 
-use super::Db;
+use super::{Db, now_ms};
 
 /// Persisted sync state (mirrors PLAN.md's state machine). During init
 /// paging, `pending_sync_token` is the sync token delivered by the first
@@ -54,13 +52,6 @@ impl SyncState {
             Self::Ready { sync_token } => (Some(sync_token.as_str()), None),
         }
     }
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 /// Saturating u64 -> i64 for SQLite storage (wire values are realistic

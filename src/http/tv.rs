@@ -179,7 +179,7 @@ pub async fn get_slideshow_next(
     let prefetch_items: Vec<(MediaRef, SizeBucket)> = next
         .prefetch
         .iter()
-        .filter_map(|rec| MediaRef::try_from(rec).ok().map(|m| (m, bucket)))
+        .map(|rec| (MediaRef::from(rec), bucket))
         .collect();
     if !prefetch_items.is_empty() {
         state.cache.prefetch(prefetch_items);
@@ -261,7 +261,7 @@ pub async fn get_media_image(
     {
         return Err(AppError::NotFound);
     }
-    let media_ref = MediaRef::try_from(&record)?;
+    let media_ref = MediaRef::from(&record);
 
     let mut hit = state
         .cache

@@ -613,7 +613,7 @@ async fn content_length_matches_opened_file_metadata_under_concurrent_replacemen
         .await
         .expect("get media")
         .expect("media exists");
-    let key = cache_key(&MediaRef::try_from(&rec).expect("ref"), SizeBucket::P1080);
+    let key = cache_key(&MediaRef::from(&rec), SizeBucket::P1080);
     let entry = db
         .get_cache_entry(&key)
         .await

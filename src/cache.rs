@@ -24,7 +24,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -34,9 +34,9 @@ use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::CacheConfig;
-use crate::crypto::sha256_hex;
-use crate::db::Db;
+use crate::crypto::{is_sha256_hex, sha256_hex};
 use crate::db::cache::CacheEntry;
+use crate::db::{Db, now_ms};
 use crate::error::{AppError, AppResult};
 use crate::providers::{
     ImageOrigin, MediaRef, OriginError, SizeBucket, validate_image_content_type,
@@ -61,10 +61,7 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-            .unwrap_or(0)
+        now_ms()
     }
 }
 
@@ -220,7 +217,7 @@ pub fn cache_key(item: &MediaRef, bucket: SizeBucket) -> String {
 
 /// Relative storage path `<ab>/<cd>/<key>.jpg` for a validated 64-hex key.
 fn rel_path_for_key(key: &str) -> Result<String, CacheError> {
-    if !is_valid_key_hex(key) {
+    if !is_sha256_hex(key) {
         return Err(CacheError::Internal(
             "cache key is not a 64-char lowercase hex sha256".to_string(),
         ));
@@ -229,10 +226,6 @@ fn rel_path_for_key(key: &str) -> Result<String, CacheError> {
         return Err(CacheError::Internal("cache key too short".to_string()));
     };
     Ok(format!("{p1}/{p2}/{key}.jpg"))
-}
-
-fn is_valid_key_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Join a relative path stored in SQLite onto `cache_dir`, rejecting any
@@ -932,7 +925,7 @@ fn scan_cache_files(cache_dir: &Path) -> Vec<DiskCandidate> {
                     let associated_key = fpath
                         .file_stem()
                         .and_then(|s| s.to_str())
-                        .filter(|s| is_valid_key_hex(s))
+                        .filter(|s| is_sha256_hex(s))
                         .map(str::to_string);
                     out.push(DiskCandidate {
                         path: fpath,
@@ -951,7 +944,7 @@ fn extract_tmp_key(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let rest = name.strip_prefix("tmp-")?;
     let (key, _) = rest.split_once('-')?;
-    is_valid_key_hex(key).then(|| key.to_string())
+    is_sha256_hex(key).then(|| key.to_string())
 }
 
 async fn remove_file_if_exists(path: &Path) -> bool {

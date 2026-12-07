@@ -6,7 +6,7 @@
 //! The `android_id` is generated once at first link and preserved across
 //! relinks — Google must keep seeing the same device.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::str::FromStr;
 
 use sqlx::Row;
 
@@ -14,7 +14,7 @@ use crate::crypto::{MasterKey, SecretText};
 use crate::error::{AppError, AppResult};
 use crate::providers::ProviderKind;
 
-use super::Db;
+use super::{Db, now_ms};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountStatus {
@@ -31,8 +31,12 @@ impl AccountStatus {
             Self::NeedsRelink => "needs_relink",
         }
     }
+}
 
-    fn from_str(s: &str) -> AppResult<Self> {
+impl FromStr for AccountStatus {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "ok" => Ok(Self::Ok),
             "syncing" => Ok(Self::Syncing),
@@ -60,11 +64,24 @@ pub fn account_aad(account_id: i64, provider: ProviderKind) -> Vec<u8> {
     format!("{account_id}|{}", provider.as_str()).into_bytes()
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+fn normalize_email(email: &str) -> String {
+    email.trim().to_lowercase()
+}
+
+fn account_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<Account> {
+    let provider_raw: String = row.try_get("provider")?;
+    let provider: ProviderKind = provider_raw.parse()?;
+    let status_raw: String = row.try_get("status")?;
+    let status: AccountStatus = status_raw.parse()?;
+    Ok(Account {
+        id: row.try_get("id")?,
+        provider,
+        email: row.try_get("email")?,
+        secret_enc: row.try_get("secret_enc")?,
+        android_id: row.try_get("android_id")?,
+        status,
+        created_at: row.try_get("created_at")?,
+    })
 }
 
 impl Account {
@@ -95,19 +112,21 @@ impl Db {
         candidate_android_id: &str,
     ) -> AppResult<Account> {
         let provider = ProviderKind::Google;
+        let normalized_email = normalize_email(email);
         let mut tx = self.pool.begin().await?;
 
-        let existing =
-            sqlx::query("SELECT id, android_id FROM accounts WHERE provider = ? AND email = ?")
-                .bind(provider.as_str())
-                .bind(email)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let existing = sqlx::query(
+            "SELECT id, android_id FROM accounts WHERE provider = ? AND email = ? COLLATE NOCASE",
+        )
+        .bind(provider.as_str())
+        .bind(&normalized_email)
+        .fetch_optional(&mut *tx)
+        .await?;
 
         let (account_id, android_id) = match existing {
             Some(row) => {
-                let id: i64 = row.get("id");
-                let stored: Option<String> = row.get("android_id");
+                let id: i64 = row.try_get("id")?;
+                let stored: Option<String> = row.try_get("android_id")?;
                 let android_id = stored.unwrap_or_else(|| candidate_android_id.to_string());
                 (id, android_id)
             }
@@ -117,7 +136,7 @@ impl Db {
                      VALUES (?, ?, NULL, ?, 'ok', ?)",
                 )
                 .bind(provider.as_str())
-                .bind(email)
+                .bind(&normalized_email)
                 .bind(candidate_android_id)
                 .bind(now_ms())
                 .execute(&mut *tx)
@@ -138,8 +157,9 @@ impl Db {
             &account_aad(account_id, provider),
         )?;
         sqlx::query(
-            "UPDATE accounts SET secret_enc = ?, android_id = ?, status = 'ok' WHERE id = ?",
+            "UPDATE accounts SET email = ?, secret_enc = ?, android_id = ?, status = 'ok' WHERE id = ?",
         )
+        .bind(&normalized_email)
         .bind(&blob)
         .bind(&android_id)
         .bind(account_id)
@@ -162,18 +182,7 @@ impl Db {
         .bind(account_id)
         .fetch_optional(&self.pool)
         .await?;
-        match row {
-            None => Ok(None),
-            Some(row) => Ok(Some(Account {
-                id: row.get("id"),
-                provider: ProviderKind::Google,
-                email: row.get("email"),
-                secret_enc: row.get("secret_enc"),
-                android_id: row.get("android_id"),
-                status: AccountStatus::from_str(&row.get::<String, _>("status"))?,
-                created_at: row.get("created_at"),
-            })),
-        }
+        row.as_ref().map(account_from_row).transpose()
     }
 
     pub async fn list_accounts(&self) -> AppResult<Vec<Account>> {
@@ -183,19 +192,7 @@ impl Db {
         )
         .fetch_all(&self.pool)
         .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            out.push(Account {
-                id: row.get("id"),
-                provider: ProviderKind::Google,
-                email: row.get("email"),
-                secret_enc: row.get("secret_enc"),
-                android_id: row.get("android_id"),
-                status: AccountStatus::from_str(&row.get::<String, _>("status"))?,
-                created_at: row.get("created_at"),
-            });
-        }
-        Ok(out)
+        rows.iter().map(account_from_row).collect()
     }
 
     /// Verify every account with stored encrypted credentials can be decrypted
@@ -323,5 +320,102 @@ mod tests {
             .await
             .expect_err("wrong key must fail decryption check");
         assert!(matches!(err, AppError::Crypto(_)));
+    }
+
+    #[tokio::test]
+    async fn upsert_normalizes_email_and_enforces_unique_provider_email() {
+        let (db, key) = test_db().await;
+        let first = db
+            .upsert_google_account(
+                &key,
+                "  Alice@Example.COM  ",
+                &SecretText::new("master-1"),
+                "android-1",
+            )
+            .await
+            .expect("insert");
+        assert_eq!(first.email.as_deref(), Some("alice@example.com"));
+
+        // Different casing / surrounding whitespace updates the same account.
+        let second = db
+            .upsert_google_account(
+                &key,
+                "ALICE@example.com",
+                &SecretText::new("master-2"),
+                "android-2",
+            )
+            .await
+            .expect("upsert existing");
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(second.android_id.as_deref(), Some("android-1"));
+
+        // Direct SQL insert of duplicate (provider, email) with different case
+        // must be rejected by the UNIQUE index.
+        let dup = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'Alice@Example.com', 1)",
+        )
+        .execute(db.pool())
+        .await;
+        assert!(
+            dup.is_err(),
+            "duplicate (provider, email) must fail UNIQUE constraint"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_and_list_accounts_parse_provider_instead_of_hardcoding_google() {
+        let (db, key) = test_db().await;
+        let a = db
+            .upsert_google_account(&key, "a@b.c", &SecretText::new("m"), "android-a")
+            .await
+            .expect("insert");
+
+        // Bypass CHECK constraint to simulate a future/corrupt provider value.
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(db.pool())
+            .await
+            .expect("disable check");
+        sqlx::query("UPDATE accounts SET provider = 'icloud' WHERE id = ?")
+            .bind(a.id)
+            .execute(db.pool())
+            .await
+            .expect("set unknown provider");
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(db.pool())
+            .await
+            .expect("enable check");
+
+        let get_err = db
+            .get_account(a.id)
+            .await
+            .expect_err("get_account must reject unknown provider");
+        assert!(
+            matches!(get_err, AppError::Internal(ref msg) if msg.contains("unknown provider")),
+            "unexpected error: {get_err:?}"
+        );
+
+        let list_err = db
+            .list_accounts()
+            .await
+            .expect_err("list_accounts must reject unknown provider");
+        assert!(
+            matches!(list_err, AppError::Internal(ref msg) if msg.contains("unknown provider")),
+            "unexpected error: {list_err:?}"
+        );
+    }
+
+    #[test]
+    fn account_status_from_str_roundtrips_and_rejects_unknown() {
+        for status in [
+            AccountStatus::Ok,
+            AccountStatus::Syncing,
+            AccountStatus::NeedsRelink,
+        ] {
+            let parsed: AccountStatus = status.as_str().parse().expect("parse");
+            assert_eq!(parsed, status);
+        }
+        let err = "bogus".parse::<AccountStatus>().expect_err("unknown status");
+        assert!(matches!(err, AppError::Internal(_)));
     }
 }

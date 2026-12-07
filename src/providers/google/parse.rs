@@ -15,28 +15,13 @@ use super::wire::{
     parse_fields, sub_fields,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaKind {
-    Photo,
-    Video,
-    Other,
-}
+pub use crate::providers::MediaKind;
 
-impl MediaKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Photo => "photo",
-            Self::Video => "video",
-            Self::Other => "other",
-        }
-    }
-
-    fn from_type(t: u64) -> Self {
-        match t {
-            1 => Self::Photo,
-            2 => Self::Video,
-            _ => Self::Other,
-        }
+fn media_kind_from_google_type(t: u64) -> MediaKind {
+    match t {
+        1 => MediaKind::Photo,
+        2 => MediaKind::Video,
+        _ => MediaKind::Other,
     }
 }
 
@@ -104,7 +89,7 @@ pub fn parse_media_item(raw: &[u8]) -> WireResult<MediaItem> {
         out.dedup_key = extract_dedup_key(&d2)?.unwrap_or_else(|| out.media_key.clone());
     }
     if let Some(d5) = sub_fields(&item, 5, 1)? {
-        out.kind = MediaKind::from_type(get_varint(&d5, 1).unwrap_or(0));
+        out.kind = media_kind_from_google_type(get_varint(&d5, 1).unwrap_or(0));
         // photo: 5.2.1.9.{1,2}; video: 5.3.4.{4,5}
         out.width = nested_varint(&d5, &[2, 1, 9, 1])?;
         out.height = nested_varint(&d5, &[2, 1, 9, 2])?;

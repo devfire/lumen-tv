@@ -11,7 +11,8 @@
 
 use sqlx::{QueryBuilder, Row, Sqlite};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
+use crate::providers::{MediaKind, ProviderKind};
 
 use super::Db;
 
@@ -19,11 +20,11 @@ use super::Db;
 pub struct MediaRecord {
     pub id: i64,
     pub account_id: i64,
-    pub provider: String,
+    pub provider: ProviderKind,
     /// Provider-native item key (Google media_key).
     pub provider_key: String,
     pub dedup_key: String,
-    pub kind: String,
+    pub kind: MediaKind,
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub content_version: i64,
@@ -35,24 +36,37 @@ pub struct MediaRecord {
     pub is_locked: bool,
 }
 
-fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> MediaRecord {
-    MediaRecord {
-        id: row.get("id"),
-        account_id: row.get("account_id"),
-        provider: row.get("provider"),
-        provider_key: row.get("provider_key"),
-        dedup_key: row.get("dedup_key"),
-        kind: row.get("kind"),
-        width: row.get("width"),
-        height: row.get("height"),
-        content_version: row.get("content_version"),
-        taken_at: row.get("taken_at"),
-        tz_offset: row.get("tz_offset"),
-        location_name: row.get("location_name"),
-        is_trashed: row.get::<i64, _>("is_trashed") != 0,
-        is_archived: row.get::<i64, _>("is_archived") != 0,
-        is_locked: row.get::<i64, _>("is_locked") != 0,
-    }
+fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<MediaRecord> {
+    let id: i64 = row.try_get("id")?;
+    let provider_raw: String = row.try_get("provider")?;
+    let provider = ProviderKind::parse(&provider_raw).ok_or_else(|| {
+        AppError::Internal(format!(
+            "unknown provider {provider_raw:?} on media item {id}"
+        ))
+    })?;
+    let kind_raw: String = row.try_get("kind")?;
+    let kind = MediaKind::parse(&kind_raw).ok_or_else(|| {
+        AppError::Internal(format!(
+            "unknown media kind {kind_raw:?} on media item {id}"
+        ))
+    })?;
+    Ok(MediaRecord {
+        id,
+        account_id: row.try_get("account_id")?,
+        provider,
+        provider_key: row.try_get("provider_key")?,
+        dedup_key: row.try_get("dedup_key")?,
+        kind,
+        width: row.try_get("width")?,
+        height: row.try_get("height")?,
+        content_version: row.try_get("content_version")?,
+        taken_at: row.try_get("taken_at")?,
+        tz_offset: row.try_get("tz_offset")?,
+        location_name: row.try_get("location_name")?,
+        is_trashed: row.try_get::<i64, _>("is_trashed")? != 0,
+        is_archived: row.try_get::<i64, _>("is_archived")? != 0,
+        is_locked: row.try_get::<i64, _>("is_locked")? != 0,
+    })
 }
 
 impl Db {
@@ -66,7 +80,7 @@ impl Db {
         .bind(media_id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.as_ref().map(record_from_row))
+        row.as_ref().map(record_from_row).transpose()
     }
 
     /// Fetch media records for a small set of row ids (bound parameters only).
@@ -86,13 +100,13 @@ impl Db {
         }
         separated.push_unseparated(")");
         let rows = qb.build().fetch_all(&self.pool).await?;
-        Ok(rows.iter().map(record_from_row).collect())
+        rows.iter().map(record_from_row).collect()
     }
 
     /// Return the row ids of all eligible deduplicated photos visible to
     /// `device_id` (one representative per `(account_id, dedup_key)` group).
     pub async fn list_eligible_photo_ids(&self, device_id: i64) -> AppResult<Vec<i64>> {
-        let rows = sqlx::query(
+        let ids: Vec<i64> = sqlx::query_scalar(
             "WITH ranked AS ( \
                  SELECT \
                      m.id, \
@@ -117,7 +131,7 @@ impl Db {
         .bind(device_id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(|r| r.get::<i64, _>("id")).collect())
+        Ok(ids)
     }
 
     /// Exact count of eligible deduplicated photos visible to `device_id`.
@@ -375,6 +389,101 @@ mod tests {
         assert_eq!(
             db.count_eligible_photos(device.id).await.expect("count"),
             3
+        );
+    }
+
+    #[tokio::test]
+    async fn media_record_uses_typed_provider_and_kind_and_rejects_unknown_values() {
+        let db = Db::open_in_memory().await.expect("db");
+        db.migrate().await.expect("migrate");
+        let a1 = insert_account(&db, "typed@example.com").await;
+
+        let photo_id = insert_media(
+            &db,
+            a1,
+            "mk-photo",
+            "d-photo",
+            "photo",
+            Some(1920),
+            Some(1080),
+            3,
+            false,
+            false,
+            false,
+        )
+        .await;
+        let video_id = insert_media(
+            &db,
+            a1,
+            "mk-video",
+            "d-video",
+            "video",
+            None,
+            None,
+            1,
+            false,
+            false,
+            false,
+        )
+        .await;
+
+        let photo = db
+            .get_media_item(photo_id)
+            .await
+            .expect("get photo")
+            .expect("some");
+        assert_eq!(photo.provider, ProviderKind::Google);
+        assert_eq!(photo.kind, MediaKind::Photo);
+
+        let video = db
+            .get_media_item(video_id)
+            .await
+            .expect("get video")
+            .expect("some");
+        assert_eq!(video.provider, ProviderKind::Google);
+        assert_eq!(video.kind, MediaKind::Video);
+
+        let media_ref = crate::providers::MediaRef::from(&photo);
+        assert_eq!(media_ref.provider, ProviderKind::Google);
+        assert_eq!(media_ref.provider_key, "mk-photo");
+        assert_eq!(media_ref.content_version, 3);
+
+        // Corrupt provider -> error, no panic.
+        sqlx::query("UPDATE media_items SET provider = 'dropbox' WHERE id = ?")
+            .bind(photo_id)
+            .execute(db.pool())
+            .await
+            .expect("corrupt provider");
+        let err = db
+            .get_media_item(photo_id)
+            .await
+            .expect_err("unknown provider must fail");
+        assert!(
+            matches!(err, AppError::Internal(ref msg) if msg.contains("unknown provider")),
+            "unexpected error: {err:?}"
+        );
+
+        // Corrupt kind -> error, no panic.
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(db.pool())
+            .await
+            .expect("disable check");
+        sqlx::query("UPDATE media_items SET kind = 'audio' WHERE id = ?")
+            .bind(video_id)
+            .execute(db.pool())
+            .await
+            .expect("corrupt kind");
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(db.pool())
+            .await
+            .expect("enable check");
+        let err = db
+            .get_media_items_by_ids(&[video_id])
+            .await
+            .expect_err("unknown kind must fail");
+        assert!(
+            matches!(err, AppError::Internal(ref msg) if msg.contains("unknown media kind")),
+            "unexpected error: {err:?}"
         );
     }
 }

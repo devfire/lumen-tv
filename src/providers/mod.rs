@@ -9,6 +9,8 @@
 
 pub mod google;
 
+use std::str::FromStr;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -35,6 +37,49 @@ impl ProviderKind {
             "google" => Some(Self::Google),
             _ => None,
         }
+    }
+}
+
+impl FromStr for ProviderKind {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| AppError::Internal(format!("unknown provider {s:?}")))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Photo,
+    Video,
+    Other,
+}
+
+impl MediaKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Photo => "photo",
+            Self::Video => "video",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "photo" => Some(Self::Photo),
+            "video" => Some(Self::Video),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+impl FromStr for MediaKind {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| AppError::Internal(format!("unknown media kind {s:?}")))
     }
 }
 
@@ -118,28 +163,20 @@ pub struct MediaRef {
     pub height: Option<u64>,
 }
 
-impl TryFrom<&MediaRecord> for MediaRef {
-    type Error = AppError;
-
-    fn try_from(rec: &MediaRecord) -> Result<Self, Self::Error> {
-        let provider = ProviderKind::parse(&rec.provider).ok_or_else(|| {
-            AppError::Internal(format!(
-                "unknown provider {:?} on media item {}",
-                rec.provider, rec.id
-            ))
-        })?;
-        let content_version = u64::try_from(rec.content_version).unwrap_or(0);
+impl From<&MediaRecord> for MediaRef {
+    fn from(rec: &MediaRecord) -> Self {
+        let content_version = rec.content_version.max(0).cast_unsigned();
         let width = rec.width.and_then(|v| u64::try_from(v).ok());
         let height = rec.height.and_then(|v| u64::try_from(v).ok());
-        Ok(Self {
+        Self {
             media_id: rec.id,
             account_id: rec.account_id,
-            provider,
+            provider: rec.provider,
             provider_key: rec.provider_key.clone(),
             content_version,
             width,
             height,
-        })
+        }
     }
 }
 
