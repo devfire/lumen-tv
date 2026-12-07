@@ -29,7 +29,7 @@ impl Db {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
         let options = SqliteConnectOptions::new()
             .filename(path)
@@ -48,7 +48,7 @@ impl Db {
     /// parent directories, creating a missing database file, or changing the
     /// journal mode.
     pub async fn open_read_only(path: &Path) -> AppResult<Self> {
-        match std::fs::metadata(path) {
+        match tokio::fs::metadata(path).await {
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Err(AppError::config(format!(

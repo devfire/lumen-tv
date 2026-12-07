@@ -14,12 +14,16 @@ use crate::crypto::SecretText;
 use crate::error::AppError;
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
+pub const DEFAULT_SHUTDOWN_DRAIN_SECS: u64 = 15;
 pub const GIB: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     pub bind: SocketAddr,
+    /// Overall deadline in seconds to drain in-flight HTTP requests and
+    /// background cache tasks after receiving a shutdown signal.
+    pub shutdown_drain_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -27,7 +31,14 @@ impl Default for ServerConfig {
         Self {
             // Literal is a compile-time-known valid socket address.
             bind: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            shutdown_drain_secs: DEFAULT_SHUTDOWN_DRAIN_SECS,
         }
+    }
+}
+
+impl ServerConfig {
+    pub fn shutdown_drain_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.shutdown_drain_secs)
     }
 }
 
@@ -157,6 +168,9 @@ impl Config {
         if self.server.bind.port() == 0 {
             return Err(AppError::config("server.bind port must not be 0"));
         }
+        if self.server.shutdown_drain_secs == 0 {
+            return Err(AppError::config("server.shutdown_drain_secs must be > 0"));
+        }
         if self.cache.ttl_secs == 0 {
             return Err(AppError::config("cache.ttl_secs must be > 0"));
         }
@@ -199,6 +213,13 @@ mod tests {
     fn zero_ttl_is_rejected() {
         let mut cfg = Config::default();
         cfg.cache.ttl_secs = 0;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn zero_shutdown_drain_is_rejected() {
+        let mut cfg = Config::default();
+        cfg.server.shutdown_drain_secs = 0;
         assert!(cfg.validate().is_err());
     }
 

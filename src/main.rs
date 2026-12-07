@@ -15,7 +15,7 @@ use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::Db;
 use lumen_tv::db::accounts::AccountStatus;
 use lumen_tv::error::AppError;
-use lumen_tv::http::{AppState, router};
+use lumen_tv::http::{AppState, serve};
 use lumen_tv::providers::google::GoogleImageOrigin;
 use lumen_tv::providers::google::api::GoogleApi;
 use lumen_tv::providers::google::auth::{AccountAuth, GoogleAuth, generate_android_id};
@@ -184,21 +184,20 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             let api = GoogleApi::new()?;
             let origin = Arc::new(GoogleImageOrigin::new(db.clone(), key, auth, api));
             let cache = PassThroughCache::new(db.clone(), origin, cfg.cache_dir(), cfg.cache);
-            let state = AppState::new(db, cache);
+            let state = AppState::new(db.clone(), cache);
 
             let listener = tokio::net::TcpListener::bind(cfg.server.bind).await?;
             let local_addr = listener.local_addr()?;
             tracing::info!(bind = %local_addr, "lumen HTTP server listening");
 
-            let shutdown_state = state.clone();
-            axum::serve(listener, router(state))
-                .with_graceful_shutdown(async move {
-                    shutdown_signal().await;
-                    tracing::info!("shutdown signal received; flipping readiness and draining");
-                    shutdown_state.set_draining(true);
-                })
-                .await?;
-            tracing::info!("lumen HTTP server stopped cleanly");
+            let _report = serve(
+                listener,
+                state,
+                shutdown_signal(),
+                cfg.server.shutdown_drain_timeout(),
+            )
+            .await?;
+            db.close().await;
             Ok(())
         }
         Command::Pair { action } => match action {

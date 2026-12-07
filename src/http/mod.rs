@@ -8,8 +8,10 @@
 pub mod pair;
 pub mod tv;
 
+use std::future::{Future, IntoFuture};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
 use axum::http::StatusCode;
@@ -19,12 +21,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 
-use crate::cache::{Clock, PassThroughCache};
+use crate::cache::{CacheDrainReport, Clock, PassThroughCache};
 use crate::crypto::sha256_hex;
 use crate::db::Db;
 use crate::db::devices::Device;
-use crate::error::AppError;
+use crate::error::{AppError, AppResult};
 
 use self::pair::PairingRateLimiter;
 
@@ -57,10 +60,13 @@ impl AppState {
         self
     }
 
-    /// Flip readiness to failing before draining in-flight requests on
-    /// shutdown (`rust-resilient-services` #8).
+    /// Flip readiness to failing and stop enqueueing new cache prefetches
+    /// before draining in-flight requests on shutdown (`rust-resilient-services` #8).
     pub fn set_draining(&self, draining: bool) {
         self.draining.store(draining, Ordering::SeqCst);
+        if draining {
+            self.cache.begin_shutdown();
+        }
     }
 
     pub fn is_draining(&self) -> bool {
@@ -128,6 +134,113 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/media/{id}/image", get(tv::get_media_image))
         .merge(pair_routes)
         .with_state(state)
+}
+
+/// Summary of a graceful HTTP + cache shutdown drain.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownReport {
+    pub http_timed_out: bool,
+    pub cache: CacheDrainReport,
+}
+
+impl ShutdownReport {
+    pub fn is_truncated(&self) -> bool {
+        self.http_timed_out || self.cache.timed_out
+    }
+}
+
+/// Run the HTTP server until `shutdown` resolves, then execute an ordered,
+/// deadline-bounded drain (`rust-resilient-services` #8):
+/// 1. Flip `/readyz` to 503 (`draining`) while keeping `/healthz` 200, and
+///    stop enqueueing new background cache prefetches.
+/// 2. Stop accepting new TCP connections and drain active HTTP connections.
+/// 3. Drain tracked background cache fetches and prefetches under the same
+///    overall `drain_timeout` deadline.
+/// 4. On deadline expiry, log a warning and abort remaining work so shutdown
+///    never hangs indefinitely.
+pub async fn serve<F>(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    shutdown: F,
+    drain_timeout: Duration,
+) -> AppResult<ShutdownReport>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let http_shutdown = CancellationToken::new();
+
+    let (http_result, http_timed_out, deadline) = {
+        let mut server_fut = Box::pin(
+            axum::serve(listener, router(state.clone()))
+                .with_graceful_shutdown(http_shutdown.clone().cancelled_owned())
+                .into_future(),
+        );
+        tokio::pin!(shutdown);
+
+        let mut http_result: Option<std::io::Result<()>> = None;
+        tokio::select! {
+            res = &mut server_fut => {
+                http_result = Some(res);
+                state.set_draining(true);
+            }
+            () = &mut shutdown => {
+                tracing::info!(
+                    drain_timeout_secs = drain_timeout.as_secs(),
+                    "shutdown signal received; flipping readiness and draining"
+                );
+                state.set_draining(true);
+                http_shutdown.cancel();
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + drain_timeout;
+        let mut http_timed_out = false;
+        if http_result.is_none() {
+            match tokio::time::timeout_at(deadline, &mut server_fut).await {
+                Ok(res) => {
+                    http_result = Some(res);
+                }
+                Err(_) => {
+                    http_timed_out = true;
+                    tracing::warn!(
+                        drain_timeout_secs = drain_timeout.as_secs(),
+                        "HTTP shutdown drain deadline expired; aborting remaining connections"
+                    );
+                }
+            }
+        }
+        // `server_fut` drops here so stuck HTTP handlers are cancelled before
+        // draining remaining background cache tasks.
+        (http_result, http_timed_out, deadline)
+    };
+
+    let cache = state.cache.drain_until(deadline).await;
+
+    if let Some(Err(err)) = http_result {
+        return Err(AppError::Io(err));
+    }
+
+    let report = ShutdownReport {
+        http_timed_out,
+        cache,
+    };
+    if report.is_truncated() {
+        tracing::warn!(
+            http_timed_out = report.http_timed_out,
+            cache_timed_out = report.cache.timed_out,
+            cache_completed = report.cache.completed,
+            cache_aborted = report.cache.aborted,
+            cache_panicked = report.cache.panicked,
+            "lumen HTTP server stopped after shutdown drain deadline expired"
+        );
+    } else {
+        tracing::info!(
+            cache_completed = report.cache.completed,
+            cache_panicked = report.cache.panicked,
+            "lumen HTTP server stopped cleanly"
+        );
+    }
+    Ok(report)
 }
 
 #[derive(Serialize)]

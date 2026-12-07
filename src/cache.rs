@@ -17,17 +17,21 @@
 //!   `max_bytes`, and reaps orphan/temp files left by crashes.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, watch};
+use tokio::task::{JoinError, JoinSet};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::CacheConfig;
 use crate::crypto::sha256_hex;
@@ -104,6 +108,30 @@ pub struct GcReport {
     pub orphans_removed: usize,
     pub bytes_freed: u64,
     pub bytes_remaining: u64,
+}
+
+/// Summary of tracked background cache tasks observed during graceful shutdown.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CacheDrainReport {
+    pub completed: usize,
+    pub panicked: usize,
+    pub aborted: usize,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskKind {
+    Fetch,
+    Prefetch,
+}
+
+impl TaskKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Fetch => "fetch",
+            Self::Prefetch => "prefetch",
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -248,6 +276,107 @@ struct Inner {
     in_flight: InFlightMap,
     /// Bounds concurrent background prefetches (permits acquired before spawn).
     prefetch_sem: Arc<Semaphore>,
+    /// Cancelled when draining starts so new prefetches are shed immediately.
+    shutdown_token: CancellationToken,
+    /// Tracked background fetch and prefetch tasks so panics are observed via
+    /// `JoinError` and shutdown can drain or abort remaining tasks. Mutex is
+    /// never held across an `.await`.
+    tasks: Mutex<JoinSet<TaskKind>>,
+    /// Total panics observed across background cache tasks.
+    panicked_tasks: AtomicUsize,
+}
+
+impl Inner {
+    fn observe_join_result(
+        &self,
+        res: Result<TaskKind, JoinError>,
+        report: Option<&mut CacheDrainReport>,
+    ) {
+        match res {
+            Ok(_kind) => {
+                if let Some(r) = report {
+                    r.completed += 1;
+                }
+            }
+            Err(err) if err.is_panic() => {
+                self.panicked_tasks.fetch_add(1, Ordering::SeqCst);
+                tracing::error!(
+                    task_id = %err.id(),
+                    error = %err,
+                    "background cache task panicked"
+                );
+                if let Some(r) = report {
+                    r.panicked += 1;
+                }
+            }
+            Err(err) if err.is_cancelled() => {
+                tracing::debug!(task_id = %err.id(), "background cache task cancelled");
+                if let Some(r) = report {
+                    r.aborted += 1;
+                }
+            }
+            Err(err) => {
+                tracing::error!(
+                    task_id = %err.id(),
+                    error = %err,
+                    "background cache task join failed"
+                );
+            }
+        }
+    }
+
+    fn reap_finished_tasks(&self) {
+        match self.tasks.lock() {
+            Ok(mut set) => {
+                while let Some(res) = set.try_join_next() {
+                    self.observe_join_result(res, None);
+                }
+            }
+            Err(_) => {
+                tracing::error!("cache background task set lock poisoned");
+            }
+        }
+    }
+
+    fn spawn_task<F>(&self, kind: TaskKind, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        match self.tasks.lock() {
+            Ok(mut set) => {
+                while let Some(res) = set.try_join_next() {
+                    self.observe_join_result(res, None);
+                }
+                set.spawn(async move {
+                    fut.await;
+                    kind
+                });
+            }
+            Err(_) => {
+                tracing::error!(
+                    kind = kind.as_str(),
+                    "cache background task set lock poisoned; skipping spawn"
+                );
+            }
+        }
+    }
+
+    fn take_pending_tasks(&self) -> JoinSet<TaskKind> {
+        match self.tasks.lock() {
+            Ok(mut set) => std::mem::take(&mut *set),
+            Err(_) => {
+                tracing::error!("cache background task set lock poisoned during drain");
+                JoinSet::new()
+            }
+        }
+    }
+
+    fn has_pending_tasks(&self) -> bool {
+        self.tasks
+            .lock()
+            .map(|set| !set.is_empty())
+            .unwrap_or(false)
+    }
 }
 
 /// Read-through, download-then-serve image cache. Cheaply `Clone`able.
@@ -282,6 +411,9 @@ impl PassThroughCache {
                 clock,
                 in_flight: Mutex::new(HashMap::new()),
                 prefetch_sem: Arc::new(Semaphore::new(PREFETCH_CONCURRENCY)),
+                shutdown_token: CancellationToken::new(),
+                tasks: Mutex::new(JoinSet::new()),
+                panicked_tasks: AtomicUsize::new(0),
             }),
         }
     }
@@ -388,9 +520,14 @@ impl PassThroughCache {
                     "in-flight watch woke without result".to_string(),
                 )),
             },
-            Err(_) => Err(SharedFetchError::Internal(
-                "cache fetch task terminated unexpectedly".to_string(),
-            )),
+            Err(_) => {
+                // Reap completed/panicked handles promptly so a panicked fetch
+                // task's JoinError is logged without waiting for shutdown.
+                self.inner.reap_finished_tasks();
+                Err(SharedFetchError::Internal(
+                    "cache fetch task terminated unexpectedly".to_string(),
+                ))
+            }
         };
 
         match result {
@@ -445,15 +582,18 @@ impl PassThroughCache {
         let inner = Arc::clone(&self.inner);
         let item = item.clone();
         let key_owned = key.to_string();
+        // Construct the guard before spawning so even if task spawn were
+        // skipped, dropping the future immediately removes `key` from `in_flight`.
+        let mut guard = InFlightGuard {
+            inner: Arc::clone(&inner),
+            key: key_owned.clone(),
+            armed: true,
+        };
 
-        // Cache-owned task: decoupled from the requesting future so client
-        // disconnects never cancel an in-progress download.
-        tokio::spawn(async move {
-            let mut guard = InFlightGuard {
-                inner: Arc::clone(&inner),
-                key: key_owned.clone(),
-                armed: true,
-            };
+        // Cache-owned tracked task: decoupled from the requesting future so
+        // client disconnects never cancel an in-progress download, while
+        // shutdown can drain or abort it and observe any JoinError.
+        self.inner.spawn_task(TaskKind::Fetch, async move {
             let result = download_and_commit(&inner, &item, bucket, &key_owned).await;
             // Remove from in_flight BEFORE broadcasting so any brand-new
             // caller arriving after this point reads the freshly committed DB
@@ -477,15 +617,21 @@ impl PassThroughCache {
 
     /// Fire-and-forget prefetch for upcoming slideshow items. Bounded to
     /// [`PREFETCH_CONCURRENCY`] in-flight tasks with permits acquired *before*
-    /// spawning; when saturated, remaining items are shed immediately without
-    /// blocking the caller.
+    /// spawning; when saturated or draining, remaining items are shed
+    /// immediately without blocking the caller.
     pub fn prefetch(&self, items: Vec<(MediaRef, SizeBucket)>) {
+        if self.inner.shutdown_token.is_cancelled() {
+            return;
+        }
         for (item, bucket) in items {
+            if self.inner.shutdown_token.is_cancelled() {
+                break;
+            }
             let Ok(permit) = Arc::clone(&self.inner.prefetch_sem).try_acquire_owned() else {
                 break;
             };
             let cache = self.clone();
-            tokio::spawn(async move {
+            self.inner.spawn_task(TaskKind::Prefetch, async move {
                 let _permit = permit;
                 if let Err(err) = cache.get_or_fetch(&item, bucket).await {
                     tracing::debug!(
@@ -499,13 +645,95 @@ impl PassThroughCache {
         }
     }
 
-    /// Wait until all currently spawned background prefetch tasks have finished.
-    /// Useful for graceful shutdown and deterministic tests.
+    /// Signal that shutdown draining has started, preventing any new background
+    /// prefetches from being enqueued while allowing in-flight work to finish.
+    pub fn begin_shutdown(&self) {
+        self.inner.shutdown_token.cancel();
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.inner.shutdown_token.is_cancelled()
+    }
+
+    /// Number of background cache task panics observed so far via `JoinError`.
+    pub fn panicked_task_count(&self) -> usize {
+        self.inner.panicked_tasks.load(Ordering::SeqCst)
+    }
+
+    /// Wait until all currently spawned background prefetch tasks have finished
+    /// without putting the cache into shutdown mode. Useful for deterministic
+    /// tests that keep using the cache afterwards.
     pub async fn drain_prefetches(&self) {
         let count = u32::try_from(PREFETCH_CONCURRENCY).unwrap_or(1);
         if let Ok(permits) = self.inner.prefetch_sem.acquire_many(count).await {
             drop(permits);
         }
+        self.inner.reap_finished_tasks();
+    }
+
+    /// Stop accepting new prefetches and wait up to `timeout` for all tracked
+    /// background fetch and prefetch tasks to complete, aborting any stragglers
+    /// once the deadline expires.
+    pub async fn drain(&self, timeout: Duration) -> CacheDrainReport {
+        self.drain_until(tokio::time::Instant::now() + timeout).await
+    }
+
+    /// Like [`Self::drain`], sharing a caller-supplied overall shutdown deadline.
+    pub async fn drain_until(&self, deadline: tokio::time::Instant) -> CacheDrainReport {
+        self.begin_shutdown();
+        let mut report = CacheDrainReport::default();
+        let mut current_batch = self.inner.take_pending_tasks();
+
+        // Synchronously reap already-completed tasks first so we do not report
+        // a timeout when every task finished before `deadline`.
+        while let Some(res) = current_batch.try_join_next() {
+            self.inner.observe_join_result(res, Some(&mut report));
+        }
+
+        let mut timed_out = false;
+        if !current_batch.is_empty() || self.inner.has_pending_tasks() {
+            let wait_res = tokio::time::timeout_at(deadline, async {
+                loop {
+                    if current_batch.is_empty() {
+                        current_batch = self.inner.take_pending_tasks();
+                        if current_batch.is_empty() {
+                            break;
+                        }
+                    }
+                    while let Some(res) = current_batch.join_next().await {
+                        self.inner.observe_join_result(res, Some(&mut report));
+                    }
+                }
+            })
+            .await;
+            if wait_res.is_err() {
+                timed_out = true;
+            }
+        }
+
+        if timed_out {
+            report.timed_out = true;
+            loop {
+                if !current_batch.is_empty() {
+                    current_batch.abort_all();
+                    while let Some(res) = current_batch.join_next().await {
+                        self.inner.observe_join_result(res, Some(&mut report));
+                    }
+                }
+                current_batch = self.inner.take_pending_tasks();
+                if current_batch.is_empty() {
+                    break;
+                }
+            }
+            tracing::warn!(
+                completed = report.completed,
+                aborted = report.aborted,
+                panicked = report.panicked,
+                "cache shutdown drain deadline expired; aborted remaining background tasks"
+            );
+        }
+
+        report
     }
 
     /// Reap expired entries, missing-file rows, LRU-over-cap entries, and
@@ -756,124 +984,21 @@ async fn download_and_commit(
     let tmp_path = tmp_dir.join(unique_tmp_name(key)?);
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
-    let file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .await
-        .map_err(|e| SharedFetchError::Internal(format!("create temp cache file: {e}")))?;
-
-    let max_bytes = inner.config.max_object_bytes;
-    let mut writer = CappedWriter::new(file, max_bytes);
-
-    let fetch_res = inner
-        .origin
-        .fetch_image(item, bucket, max_bytes, &mut writer)
-        .await;
-
-    let meta = match fetch_res {
-        Ok(meta) => meta,
-        Err(OriginError::NotFound) => {
-            drop(writer);
-            remove_file_if_exists(&tmp_path).await;
-            tmp_guard.disarm();
-            // Record negative cache entry and remove any stale copy on disk.
-            if inner.config.neg_ttl_secs > 0 {
-                let now = inner.clock.now_ms();
-                if let Err(db_err) = inner
-                    .db
-                    .upsert_negative_cache_entry(key, item.account_id, now)
-                    .await
-                {
-                    tracing::warn!(key = %key, error = %db_err, "failed recording negative cache entry");
-                }
+    let (bytes_written, content_type, etag) =
+        match stream_and_commit_tmp(inner, item, bucket, key, &tmp_path, &final_path).await {
+            Ok(committed) => {
+                // File is now at `final_path`; disarm the temp cleanup guard.
+                tmp_guard.disarm();
+                committed
             }
-            remove_file_if_exists(&final_path).await;
-            return Err(SharedFetchError::NotFound);
-        }
-        Err(OriginError::NeedsRelink) => {
-            drop(writer);
-            remove_file_if_exists(&tmp_path).await;
-            tmp_guard.disarm();
-            return Err(SharedFetchError::NeedsRelink);
-        }
-        Err(OriginError::TooLarge { max_bytes }) => {
-            drop(writer);
-            remove_file_if_exists(&tmp_path).await;
-            tmp_guard.disarm();
-            return Err(SharedFetchError::OriginTransient(format!(
-                "origin image exceeded max size ({max_bytes} bytes)"
-            )));
-        }
-        Err(OriginError::InvalidContentType(ct)) => {
-            drop(writer);
-            remove_file_if_exists(&tmp_path).await;
-            tmp_guard.disarm();
-            return Err(SharedFetchError::OriginTransient(format!(
-                "origin returned disallowed content-type: {ct}"
-            )));
-        }
-        Err(OriginError::Upstream(msg)) => {
-            let exceeded = writer.exceeded;
-            drop(writer);
-            remove_file_if_exists(&tmp_path).await;
-            tmp_guard.disarm();
-            if exceeded {
-                return Err(SharedFetchError::OriginTransient(format!(
-                    "origin image exceeded max size ({max_bytes} bytes)"
-                )));
+            Err(err) => {
+                // Clean up the uncommitted temp file asynchronously on all error
+                // paths so `TempFileGuard::drop` only fires on panics/aborts.
+                remove_file_if_exists(&tmp_path).await;
+                tmp_guard.disarm();
+                return Err(err);
             }
-            return Err(SharedFetchError::OriginTransient(msg));
-        }
-    };
-
-    // Defense-in-depth validation on the cache side regardless of origin impl.
-    if writer.exceeded || writer.written > max_bytes {
-        drop(writer);
-        remove_file_if_exists(&tmp_path).await;
-        tmp_guard.disarm();
-        return Err(SharedFetchError::OriginTransient(format!(
-            "origin image exceeded max size ({max_bytes} bytes)"
-        )));
-    }
-    if writer.written == 0 {
-        drop(writer);
-        remove_file_if_exists(&tmp_path).await;
-        tmp_guard.disarm();
-        return Err(SharedFetchError::OriginTransient(
-            "origin returned empty image body".to_string(),
-        ));
-    }
-    let content_type = match validate_image_content_type(Some(&meta.content_type)) {
-        Ok(ct) => ct,
-        Err(err) => {
-            drop(writer);
-            remove_file_if_exists(&tmp_path).await;
-            tmp_guard.disarm();
-            return Err(SharedFetchError::OriginTransient(err.to_string()));
-        }
-    };
-
-    if let Err(e) = writer.flush().await {
-        drop(writer);
-        remove_file_if_exists(&tmp_path).await;
-        tmp_guard.disarm();
-        return Err(SharedFetchError::Internal(format!("flush temp file: {e}")));
-    }
-    let (bytes_written, content_sha256) = writer.finish();
-    let etag = representation_etag(&content_type, &content_sha256);
-
-    if let Some(parent) = final_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| SharedFetchError::Internal(format!("create cache shard dir: {e}")))?;
-    }
-
-    tokio::fs::rename(&tmp_path, &final_path)
-        .await
-        .map_err(|e| SharedFetchError::Internal(format!("commit cache file rename: {e}")))?;
-    // File is now at `final_path`; disarm the temp cleanup guard.
-    tmp_guard.disarm();
+        };
 
     let now = inner.clock.now_ms();
     let entry = CacheEntry {
@@ -900,6 +1025,108 @@ async fn download_and_commit(
         bytes: bytes_written,
         etag,
     })
+}
+
+/// Streams origin bytes into `tmp_path`, validates size and content-type,
+/// flushes, and atomically renames `tmp_path` onto `final_path`.
+///
+/// The caller owns async removal of `tmp_path` whenever this returns `Err`.
+async fn stream_and_commit_tmp(
+    inner: &Inner,
+    item: &MediaRef,
+    bucket: SizeBucket,
+    key: &str,
+    tmp_path: &Path,
+    final_path: &Path,
+) -> Result<(u64, String, String), SharedFetchError> {
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp_path)
+        .await
+        .map_err(|e| SharedFetchError::Internal(format!("create temp cache file: {e}")))?;
+
+    let max_bytes = inner.config.max_object_bytes;
+    let mut writer = CappedWriter::new(file, max_bytes);
+
+    let fetch_res = inner
+        .origin
+        .fetch_image(item, bucket, max_bytes, &mut writer)
+        .await;
+
+    let meta = match fetch_res {
+        Ok(meta) => meta,
+        Err(OriginError::NotFound) => {
+            drop(writer);
+            // Record negative cache entry and remove any stale copy on disk.
+            if inner.config.neg_ttl_secs > 0 {
+                let now = inner.clock.now_ms();
+                if let Err(db_err) = inner
+                    .db
+                    .upsert_negative_cache_entry(key, item.account_id, now)
+                    .await
+                {
+                    tracing::warn!(key = %key, error = %db_err, "failed recording negative cache entry");
+                }
+            }
+            remove_file_if_exists(final_path).await;
+            return Err(SharedFetchError::NotFound);
+        }
+        Err(OriginError::NeedsRelink) => {
+            return Err(SharedFetchError::NeedsRelink);
+        }
+        Err(OriginError::TooLarge { max_bytes }) => {
+            return Err(SharedFetchError::OriginTransient(format!(
+                "origin image exceeded max size ({max_bytes} bytes)"
+            )));
+        }
+        Err(OriginError::InvalidContentType(ct)) => {
+            return Err(SharedFetchError::OriginTransient(format!(
+                "origin returned disallowed content-type: {ct}"
+            )));
+        }
+        Err(OriginError::Upstream(msg)) => {
+            if writer.exceeded {
+                return Err(SharedFetchError::OriginTransient(format!(
+                    "origin image exceeded max size ({max_bytes} bytes)"
+                )));
+            }
+            return Err(SharedFetchError::OriginTransient(msg));
+        }
+    };
+
+    // Defense-in-depth validation on the cache side regardless of origin impl.
+    if writer.exceeded || writer.written > max_bytes {
+        return Err(SharedFetchError::OriginTransient(format!(
+            "origin image exceeded max size ({max_bytes} bytes)"
+        )));
+    }
+    if writer.written == 0 {
+        return Err(SharedFetchError::OriginTransient(
+            "origin returned empty image body".to_string(),
+        ));
+    }
+    let content_type = validate_image_content_type(Some(&meta.content_type))
+        .map_err(|err| SharedFetchError::OriginTransient(err.to_string()))?;
+
+    writer
+        .flush()
+        .await
+        .map_err(|e| SharedFetchError::Internal(format!("flush temp file: {e}")))?;
+    let (bytes_written, content_sha256) = writer.finish();
+    let etag = representation_etag(&content_type, &content_sha256);
+
+    if let Some(parent) = final_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| SharedFetchError::Internal(format!("create cache shard dir: {e}")))?;
+    }
+
+    tokio::fs::rename(tmp_path, final_path)
+        .await
+        .map_err(|e| SharedFetchError::Internal(format!("commit cache file rename: {e}")))?;
+
+    Ok((bytes_written, content_type, etag))
 }
 
 fn unique_tmp_name(key: &str) -> Result<String, SharedFetchError> {
@@ -998,7 +1225,15 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
+            // Avoid blocking a Tokio worker thread if dropped on panic/abort;
+            // normal error paths disarm the guard after async removal.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = std::fs::remove_file(path);
+                });
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
@@ -1097,6 +1332,8 @@ mod tests {
             finished: Arc<Notify>,
             bytes: Vec<u8>,
         },
+        /// Deliberately panic inside `fetch_image` to test `JoinError` handling.
+        Panic(&'static str),
     }
 
     struct ScriptedOrigin {
@@ -1169,6 +1406,11 @@ mod tests {
                         content_type: "image/jpeg".to_string(),
                         bytes: u64::try_from(bytes.len()).expect("len"),
                     })
+                }
+                #[allow(clippy::panic)]
+                Some(ScriptedResponse::Panic(msg)) => {
+                    self.in_flight_now.fetch_sub(1, Ordering::SeqCst);
+                    panic!("{msg}");
                 }
                 None => Err(OriginError::Upstream("unexpected origin call".into())),
             };
@@ -1907,6 +2149,203 @@ mod tests {
         r2.notify_one();
         f1.notified().await;
         f2.notified().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_in_flight_prefetch_and_blocks_new_prefetches() {
+        let (db, acct) = test_db().await;
+        let dir = TestDir::new("shutdown-drain");
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let finished = Arc::new(Notify::new());
+        let origin = Arc::new(ScriptedOrigin::new(vec![
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                finished: finished.clone(),
+                bytes: b"drained-prefetch".to_vec(),
+            },
+            ScriptedResponse::Image {
+                bytes: b"should-not-be-fetched".to_vec(),
+                content_type: "image/jpeg".to_string(),
+            },
+        ]));
+        let cache = PassThroughCache::with_clock(
+            db.clone(),
+            origin.clone(),
+            dir.path().to_path_buf(),
+            test_config(),
+            clock,
+        );
+
+        let p1 = media(acct, "DRAIN_P1");
+        let p2 = media(acct, "DRAIN_P2");
+        cache.prefetch(vec![(p1.clone(), SizeBucket::P720)]);
+        started.notified().await;
+
+        // Once shutdown begins, new prefetches are shed immediately.
+        cache.begin_shutdown();
+        assert!(cache.is_shutting_down());
+        cache.prefetch(vec![(p2, SizeBucket::P720)]);
+        tokio::task::yield_now().await;
+        assert_eq!(origin.calls(), 1);
+
+        let drain_handle = {
+            let c = cache.clone();
+            tokio::spawn(async move { c.drain(Duration::from_secs(5)).await })
+        };
+        tokio::task::yield_now().await;
+
+        release.notify_one();
+        let report = drain_handle.await.expect("drain join");
+        assert!(!report.timed_out);
+        assert_eq!(report.aborted, 0);
+        assert_eq!(report.panicked, 0);
+        assert!(report.completed >= 2, "expected prefetch + fetch completion");
+        assert_eq!(origin.calls(), 1);
+
+        let key = cache_key(&p1, SizeBucket::P720);
+        assert!(
+            db.get_cache_entry(&key)
+                .await
+                .expect("db get")
+                .is_some(),
+            "drained prefetch must commit DB entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_aborts_stuck_fetch_on_deadline_expiry_and_clears_in_flight() {
+        let (db, acct) = test_db().await;
+        let dir = TestDir::new("shutdown-timeout");
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let finished = Arc::new(Notify::new());
+        let origin = Arc::new(ScriptedOrigin::new(vec![ScriptedResponse::Gated {
+            started: started.clone(),
+            release,
+            finished,
+            bytes: b"never-finishes".to_vec(),
+        }]));
+        let cache = PassThroughCache::with_clock(
+            db,
+            origin,
+            dir.path().to_path_buf(),
+            test_config(),
+            clock,
+        );
+
+        let item = media(acct, "STUCK");
+        cache.prefetch(vec![(item, SizeBucket::P1080)]);
+        started.notified().await;
+        assert_eq!(cache.snapshot_active_keys().len(), 1);
+
+        // Pause Tokio time after SQLite setup and fetch start so the 10s drain
+        // deadline completes instantaneously and deterministically.
+        tokio::time::pause();
+        let report = cache.drain(Duration::from_secs(10)).await;
+        assert!(report.timed_out, "drain must time out on stuck fetch");
+        assert!(report.aborted >= 1, "stuck tasks must be aborted");
+        assert_eq!(report.panicked, 0);
+        assert!(
+            cache.snapshot_active_keys().is_empty(),
+            "InFlightGuard must clear active keys on abort"
+        );
+    }
+
+    #[tokio::test]
+    async fn panicking_background_fetch_is_observed_as_join_error_and_recovers() {
+        let (db, acct) = test_db().await;
+        let dir = TestDir::new("panic-join-err");
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let origin = Arc::new(ScriptedOrigin::new(vec![
+            ScriptedResponse::Panic("simulated origin panic"),
+            ScriptedResponse::Image {
+                bytes: b"recovered-after-panic".to_vec(),
+                content_type: "image/jpeg".to_string(),
+            },
+        ]));
+        let cache = PassThroughCache::with_clock(
+            db,
+            origin.clone(),
+            dir.path().to_path_buf(),
+            test_config(),
+            clock,
+        );
+        let item = media(acct, "PANIC_KEY");
+
+        let err = cache
+            .get_or_fetch(&item, SizeBucket::P1080)
+            .await
+            .expect_err("panicking fetch must return internal error");
+        assert!(matches!(err, CacheError::Internal(_)), "{err:?}");
+        assert!(
+            cache.snapshot_active_keys().is_empty(),
+            "InFlightGuard must release key after panic"
+        );
+
+        // Subsequent fetch for the same key must succeed cleanly.
+        let hit = cache
+            .get_or_fetch(&item, SizeBucket::P1080)
+            .await
+            .expect("recovery fetch");
+        assert_eq!(hit.status, CacheStatus::Miss);
+        assert_eq!(
+            std::fs::read(&hit.path).expect("read"),
+            b"recovered-after-panic"
+        );
+
+        let report = cache.drain(Duration::from_secs(5)).await;
+        assert!(!report.timed_out);
+        assert_eq!(
+            cache.panicked_task_count(),
+            1,
+            "panicked fetch task must be observed via JoinError"
+        );
+        assert_eq!(origin.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn rename_error_cleans_up_temp_file_asynchronously() {
+        let (db, acct) = test_db().await;
+        let dir = TestDir::new("rename-err");
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let origin = Arc::new(ScriptedOrigin::new(vec![ScriptedResponse::Image {
+            bytes: b"valid-image-bytes".to_vec(),
+            content_type: "image/jpeg".to_string(),
+        }]));
+        let cache = PassThroughCache::with_clock(
+            db,
+            origin,
+            dir.path().to_path_buf(),
+            test_config(),
+            clock,
+        );
+        let item = media(acct, "RENAME_FAIL");
+        let key = cache_key(&item, SizeBucket::P1080);
+        let rel = rel_path_for_key(&key).expect("rel");
+        let final_path = dir.path().join(rel);
+        // Place a non-empty directory at `final_path` so `tokio::fs::rename` fails.
+        std::fs::create_dir_all(final_path.join("blocker")).expect("mkdir blocker");
+
+        let err = cache
+            .get_or_fetch(&item, SizeBucket::P1080)
+            .await
+            .expect_err("rename over directory must fail");
+        assert!(matches!(err, CacheError::Internal(_)), "{err:?}");
+
+        // Temp file must have been removed asynchronously before returning.
+        let tmp_dir = dir.path().join(TMP_DIR_NAME);
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .expect("read tmp dir")
+            .flatten()
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "no temp files may remain after rename failure: {leftover_tmps:?}"
+        );
     }
 
     #[test]

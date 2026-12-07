@@ -23,13 +23,14 @@ use lumen_tv::config::CacheConfig;
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::Db;
 use lumen_tv::db::accounts::AccountStatus;
-use lumen_tv::http::{AppState, router};
+use lumen_tv::http::{AppState, router, serve};
 use lumen_tv::providers::google::GoogleImageOrigin;
 use lumen_tv::providers::google::api::{ApiEndpoints, GoogleApi, RetryPolicy, http_client};
 use lumen_tv::providers::google::auth::{AuthEndpoints, GoogleAuth};
 use lumen_tv::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
 use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Notify, oneshot};
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -77,6 +78,12 @@ impl Clock for ManualClock {
 
 enum FakeReply {
     Bytes { bytes: Vec<u8>, content_type: String },
+    Gated {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        bytes: Vec<u8>,
+        content_type: String,
+    },
     Error(OriginError),
 }
 
@@ -121,6 +128,22 @@ impl ImageOrigin for FakeOrigin {
                 bytes,
                 content_type,
             }) => {
+                out.write_all(&bytes)
+                    .await
+                    .map_err(|e| OriginError::Upstream(e.to_string()))?;
+                Ok(FetchMeta {
+                    content_type,
+                    bytes: u64::try_from(bytes.len()).expect("len"),
+                })
+            }
+            Some(FakeReply::Gated {
+                started,
+                release,
+                bytes,
+                content_type,
+            }) => {
+                started.notify_one();
+                release.notified().await;
                 out.write_all(&bytes)
                     .await
                     .map_err(|e| OriginError::Upstream(e.to_string()))?;
@@ -916,4 +939,234 @@ async fn google_image_origin_fetches_scaled_thumbnail_and_marks_relink_on_bad_au
         .expect("some");
     assert_eq!(updated.status, AccountStatus::NeedsRelink);
     bad_server.verify().await;
+}
+
+#[tokio::test]
+async fn serve_graceful_shutdown_flips_readyz_drains_in_flight_fetch_and_blocks_prefetch() {
+    let (db, acct, media_id, auth) = seed_db_with_photo(false).await;
+    let dir = TestDir::new("serve-drain-clean");
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let expected_bytes = b"\xff\xd8\xff\xe0drained-over-http".to_vec();
+    let origin = Arc::new(FakeOrigin::new(vec![
+        FakeReply::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            bytes: expected_bytes.clone(),
+            content_type: "image/jpeg".to_string(),
+        },
+        FakeReply::Bytes {
+            bytes: b"should-not-be-prefetched".to_vec(),
+            content_type: "image/jpeg".to_string(),
+        },
+    ]));
+    let cache = PassThroughCache::new(
+        db.clone(),
+        origin.clone(),
+        dir.path().to_path_buf(),
+        test_cache_config(),
+    );
+    let state = AppState::new(db.clone(), cache);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local_addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    let server_handle = tokio::spawn({
+        let state = state.clone();
+        async move {
+            serve(
+                listener,
+                state,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                Duration::from_secs(5),
+            )
+            .await
+        }
+    });
+
+    // Before shutdown: both /healthz and /readyz return 200.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+    let ready_before = client
+        .get(format!("http://{addr}/readyz"))
+        .send()
+        .await
+        .expect("readyz before");
+    assert_eq!(ready_before.status(), reqwest::StatusCode::OK);
+
+    // Start a slow/gated image request over real TCP.
+    let img_req = tokio::spawn({
+        let client = client.clone();
+        let auth = auth.clone();
+        async move {
+            client
+                .get(format!("http://{addr}/v1/media/{media_id}/image?size=1080p"))
+                .header(AUTHORIZATION, auth)
+                .send()
+                .await
+        }
+    });
+
+    // Wait until the handler has entered the gated cache download.
+    started.notified().await;
+
+    // Trigger graceful shutdown while the fetch is in flight.
+    shutdown_tx.send(()).expect("send shutdown");
+    while !state.is_draining() {
+        tokio::task::yield_now().await;
+    }
+
+    // Readiness flips immediately to 503 while liveness stays 200.
+    let ready_during = router(state.clone())
+        .oneshot(Request::get("/readyz").body(Body::empty()).expect("req"))
+        .await
+        .expect("readyz during drain");
+    assert_eq!(ready_during.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(ready_during).await["status"], "draining");
+
+    let health_during = router(state.clone())
+        .oneshot(Request::get("/healthz").body(Body::empty()).expect("req"))
+        .await
+        .expect("healthz during drain");
+    assert_eq!(health_during.status(), StatusCode::OK);
+    assert_eq!(body_json(health_during).await["status"], "ok");
+
+    // New prefetches attempted while draining must be ignored.
+    state.cache.prefetch(vec![(
+        MediaRef {
+            media_id: 999,
+            account_id: acct,
+            provider: lumen_tv::providers::ProviderKind::Google,
+            provider_key: "IGNORED_PREFETCH".to_string(),
+            content_version: 1,
+            width: Some(1920),
+            height: Some(1080),
+        },
+        SizeBucket::P720,
+    )]);
+    tokio::task::yield_now().await;
+    assert_eq!(origin.calls(), 1, "prefetch must not spawn while draining");
+
+    // Release the gated origin; the in-flight HTTP response must complete cleanly.
+    release.notify_one();
+    let img_resp = img_req
+        .await
+        .expect("client task")
+        .expect("in-flight HTTP request must succeed during drain");
+    assert_eq!(img_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        img_resp.headers().get("x-cache").and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let bytes = img_resp.bytes().await.expect("image body");
+    assert_eq!(bytes.as_ref(), expected_bytes.as_slice());
+
+    let report = server_handle
+        .await
+        .expect("server join")
+        .expect("server clean shutdown");
+    assert!(!report.is_truncated(), "expected clean drain: {report:?}");
+    assert!(!report.http_timed_out);
+    assert!(!report.cache.timed_out);
+    assert_eq!(report.cache.aborted, 0);
+    assert!(report.cache.completed >= 1);
+    assert_eq!(origin.calls(), 1);
+}
+
+#[tokio::test]
+async fn serve_shutdown_deadline_truncates_stuck_fetch_without_hanging() {
+    let (db, _acct, media_id, auth) = seed_db_with_photo(false).await;
+    let dir = TestDir::new("serve-drain-timeout");
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let origin = Arc::new(FakeOrigin::new(vec![FakeReply::Gated {
+        started: started.clone(),
+        release,
+        bytes: b"never-released".to_vec(),
+        content_type: "image/jpeg".to_string(),
+    }]));
+    let cache = PassThroughCache::new(
+        db.clone(),
+        origin,
+        dir.path().to_path_buf(),
+        test_cache_config(),
+    );
+    let state = AppState::new(db, cache);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local_addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    let server_handle = tokio::spawn({
+        let state = state.clone();
+        async move {
+            serve(
+                listener,
+                state,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                Duration::from_secs(30),
+            )
+            .await
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+    let img_req = tokio::spawn(async move {
+        client
+            .get(format!("http://{addr}/v1/media/{media_id}/image?size=1080p"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+    });
+
+    // Wait until the real TCP request is parked inside the gated origin.
+    started.notified().await;
+
+    // Pause Tokio time now that TCP delivery is done so the 30s drain deadline
+    // fires deterministically in 0ms of wall-clock time.
+    tokio::time::pause();
+    shutdown_tx.send(()).expect("send shutdown");
+    while !state.is_draining() {
+        tokio::task::yield_now().await;
+    }
+
+    // Confirm /readyz -> 503 while /healthz -> 200 before advancing the clock.
+    let ready_during = router(state.clone())
+        .oneshot(Request::get("/readyz").body(Body::empty()).expect("req"))
+        .await
+        .expect("readyz");
+    assert_eq!(ready_during.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let health_during = router(state)
+        .oneshot(Request::get("/healthz").body(Body::empty()).expect("req"))
+        .await
+        .expect("healthz");
+    assert_eq!(health_during.status(), StatusCode::OK);
+
+    // Advance past the 30s drain deadline; server must truncate and exit promptly.
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let report = server_handle
+        .await
+        .expect("server join")
+        .expect("server returns report on deadline expiry");
+    assert!(report.is_truncated(), "expected truncated drain: {report:?}");
+    assert!(report.http_timed_out);
+    assert!(report.cache.timed_out);
+    assert!(report.cache.aborted >= 1);
+
+    // Abort the test client task (the server already dropped the connection).
+    img_req.abort();
 }
