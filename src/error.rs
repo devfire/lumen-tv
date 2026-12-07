@@ -1,0 +1,151 @@
+//! Application error type with a stable TV-facing error envelope.
+//!
+//! Every error maps to a machine-readable `code` the TV client can act on.
+//! Internal details are logged server-side; the wire message for 5xx errors
+//! never leaks implementation detail.
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum AppError {
+    #[error("configuration error: {0}")]
+    Config(String),
+
+    #[error("database error: {0}")]
+    Db(#[from] sqlx::Error),
+
+    #[error("migration error: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("crypto error: {0}")]
+    Crypto(&'static str),
+
+    #[error("bad request: {0}")]
+    BadRequest(String),
+
+    #[error("unauthorized")]
+    Unauthorized,
+
+    #[error("not found")]
+    NotFound,
+
+    /// The linked Google account must be re-linked (BadAuthentication /
+    /// NeedsBrowser upstream). The TV surfaces this as an actionable state.
+    #[error("account needs relink")]
+    NeedsRelink,
+
+    #[error("upstream error: {0}")]
+    Upstream(String),
+
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl AppError {
+    pub fn config(msg: impl Into<String>) -> Self {
+        Self::Config(msg.into())
+    }
+
+    /// Stable machine-readable code for the TV error envelope.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Config(_) => "config_error",
+            Self::Db(_) | Self::Migrate(_) => "db_error",
+            Self::Io(_) => "io_error",
+            Self::Crypto(_) => "crypto_error",
+            Self::BadRequest(_) => "bad_request",
+            Self::Unauthorized => "unauthorized",
+            Self::NotFound => "not_found",
+            Self::NeedsRelink => "needs_relink",
+            Self::Upstream(_) => "upstream_error",
+            Self::Internal(_) => "internal_error",
+        }
+    }
+
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::NeedsRelink => StatusCode::CONFLICT,
+            Self::Upstream(_) => StatusCode::BAD_GATEWAY,
+            Self::Config(_)
+            | Self::Db(_)
+            | Self::Migrate(_)
+            | Self::Io(_)
+            | Self::Crypto(_)
+            | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// Message safe to send to clients: 5xx collapses to a generic string so
+    /// SQL paths, file paths and upstream bodies never reach the TV.
+    fn public_message(&self) -> String {
+        if self.status().is_server_error() {
+            "internal error".to_string()
+        } else {
+            self.to_string()
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ErrorEnvelope<'a> {
+    error: ErrorBody<'a>,
+}
+
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    code: &'a str,
+    message: String,
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let status = self.status();
+        if status.is_server_error() {
+            tracing::error!(code = self.code(), error = %self, "request failed");
+        }
+        let body = ErrorEnvelope {
+            error: ErrorBody {
+                code: self.code(),
+                message: self.public_message(),
+            },
+        };
+        (status, Json(body)).into_response()
+    }
+}
+
+pub type AppResult<T> = Result<T, AppError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_and_statuses_are_stable() {
+        assert_eq!(AppError::NotFound.code(), "not_found");
+        assert_eq!(AppError::NotFound.status(), StatusCode::NOT_FOUND);
+        assert_eq!(AppError::NeedsRelink.code(), "needs_relink");
+        assert_eq!(AppError::Unauthorized.code(), "unauthorized");
+        assert_eq!(
+            AppError::Upstream("x".into()).status(),
+            StatusCode::BAD_GATEWAY
+        );
+    }
+
+    #[test]
+    fn server_errors_do_not_leak_detail() {
+        let e = AppError::Internal("secret path /data/lumen.db".into());
+        assert_eq!(e.public_message(), "internal error");
+        let e = AppError::BadRequest("size must be a bucket".into());
+        assert!(e.public_message().contains("bucket"));
+    }
+}
