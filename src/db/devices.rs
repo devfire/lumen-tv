@@ -36,6 +36,8 @@ const LAST_SEEN_THROTTLE_MS: i64 = 60_000;
 const DEFAULT_DEVICE_NAME: &str = "Lumen TV";
 /// Maximum UTF-8 scalar length for a device name.
 const MAX_DEVICE_NAME_CHARS: usize = 80;
+/// Sentinel prefix for `devices.token_hash` on approved-but-unclaimed pairings.
+const PENDING_TOKEN_PREFIX: &str = "pending:";
 
 /// 31-symbol unambiguous alphabet (no `0`/`O`, no `1`/`I`/`L`).
 /// Sampled with rejection (`byte < 248`, since `31 * 8 = 248`) for zero bias.
@@ -186,6 +188,18 @@ impl Db {
             .bind(now_ms)
             .execute(&mut *tx)
             .await?;
+        // Remove unclaimed `"pending:..."` device rows whose pairing has
+        // expired or is no longer present; `device_accounts` cascades via FK.
+        sqlx::query(
+            "DELETE FROM devices \
+             WHERE token_hash LIKE 'pending:%' \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM pairings p \
+                   WHERE p.approved_device_id = devices.id \
+               )",
+        )
+        .execute(&mut *tx)
+        .await?;
 
         let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pairings")
             .fetch_one(&mut *tx)
@@ -279,7 +293,7 @@ impl Db {
         let name = sanitize_device_name(device_name);
         // Unclaimable sentinel hash until the TV claims its real token via
         // `poll_pairing` (never matches any 64-hex SHA-256 digest).
-        let placeholder_hash = format!("pending:{}", random_token(32)?);
+        let placeholder_hash = format!("{PENDING_TOKEN_PREFIX}{}", random_token(32)?);
 
         let device_id = sqlx::query(
             "INSERT INTO devices (name, token_hash, slideshow_seed, created_at) \
@@ -360,6 +374,12 @@ impl Db {
                 .bind(device_code_hash)
                 .execute(&mut *tx)
                 .await?;
+            if let Some(device_id) = approved_device_id {
+                sqlx::query("DELETE FROM devices WHERE id = ? AND token_hash LIKE 'pending:%'")
+                    .bind(device_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             tx.commit().await?;
             return Err(AppError::PairingExpired);
         }
@@ -560,10 +580,14 @@ impl Db {
         Ok(())
     }
 
-    /// List all paired devices ordered by creation id.
+    /// List all claimed paired devices ordered by creation id.
+    /// Unclaimed `"pending:..."` rows awaiting TV poll completion are excluded.
     pub async fn list_devices(&self) -> AppResult<Vec<Device>> {
         let rows = sqlx::query(
-            "SELECT id, name, slideshow_seed, created_at, last_seen FROM devices ORDER BY id ASC",
+            "SELECT id, name, slideshow_seed, created_at, last_seen \
+             FROM devices \
+             WHERE token_hash NOT LIKE 'pending:%' \
+             ORDER BY id ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -763,5 +787,110 @@ mod tests {
                 .expect("auth")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn expired_approved_pairing_purges_pending_device_on_start_and_poll() {
+        let (db, acct) = setup_db().await;
+        let t0 = 1_700_000_000_000;
+
+        // A real claimed device that must never be deleted by pairing expiry cleanup.
+        let (claimed, _tok) = db
+            .create_device_direct("Existing TV", &[acct], t0)
+            .await
+            .expect("claimed");
+
+        // Pairing 1: approved at t0+100, expires at t0+PAIRING_TTL_MS without being polled.
+        let p1 = db.start_pairing(t0, PAIRING_TTL_MS).await.expect("start 1");
+        let pending1 = db
+            .approve_pairing(&p1.user_code, "Abandoned TV 1", &[acct], t0 + 100)
+            .await
+            .expect("approve 1");
+
+        // Pairing 2: started later, still active when Pairing 1 expires.
+        let t_mid = t0 + PAIRING_TTL_MS / 2;
+        let p2 = db
+            .start_pairing(t_mid, PAIRING_TTL_MS)
+            .await
+            .expect("start 2");
+        let p2_hash = sha256_hex(p2.device_code.expose().as_bytes());
+        let pending2 = db
+            .approve_pairing(&p2.user_code, "Active TV 2", &[acct], t_mid + 100)
+            .await
+            .expect("approve 2");
+
+        // Unclaimed pending devices must not appear in list_devices().
+        let listed = db.list_devices().await.expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, claimed.id);
+
+        // Advance past Pairing 1 expiry (while Pairing 2 is still valid) and trigger start_pairing cleanup.
+        let t_after_p1 = t0 + PAIRING_TTL_MS + 1;
+        let _p3 = db
+            .start_pairing(t_after_p1, PAIRING_TTL_MS)
+            .await
+            .expect("start 3");
+
+        let p1_exists: Option<i64> = sqlx::query_scalar("SELECT id FROM devices WHERE id = ?")
+            .bind(pending1.id)
+            .fetch_optional(db.pool())
+            .await
+            .expect("query p1");
+        assert!(p1_exists.is_none(), "expired pending device 1 must be purged");
+
+        let p1_links: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM device_accounts WHERE device_id = ?")
+                .bind(pending1.id)
+                .fetch_one(db.pool())
+                .await
+                .expect("links");
+        assert_eq!(p1_links, 0, "device_accounts must cascade-delete");
+
+        // Existing claimed device and still-active approved pairing 2 must remain intact.
+        let listed = db.list_devices().await.expect("list after purge");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, claimed.id);
+        let outcome2 = db
+            .poll_pairing(&p2_hash, t_after_p1 + 10)
+            .await
+            .expect("claim p2");
+        assert!(matches!(
+            outcome2,
+            PollOutcome::Approved { device_id, .. } if device_id == pending2.id
+        ));
+
+        // Now test expiry cleanup directly via poll_pairing on an approved pairing.
+        let p4 = db
+            .start_pairing(t_after_p1 + 20, PAIRING_TTL_MS)
+            .await
+            .expect("start 4");
+        let p4_hash = sha256_hex(p4.device_code.expose().as_bytes());
+        let pending4 = db
+            .approve_pairing(&p4.user_code, "Abandoned TV 4", &[acct], t_after_p1 + 30)
+            .await
+            .expect("approve 4");
+
+        let err = db
+            .poll_pairing(&p4_hash, t_after_p1 + 20 + PAIRING_TTL_MS)
+            .await
+            .expect_err("expired poll");
+        assert_eq!(err.code(), "pairing_expired");
+
+        let pending_remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE token_hash LIKE 'pending:%'")
+                .fetch_one(db.pool())
+                .await
+                .expect("pending count");
+        assert_eq!(
+            pending_remaining, 0,
+            "no pending:... device row should remain after expiry"
+        );
+        let p4_links: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM device_accounts WHERE device_id = ?")
+                .bind(pending4.id)
+                .fetch_one(db.pool())
+                .await
+                .expect("p4 links");
+        assert_eq!(p4_links, 0);
     }
 }

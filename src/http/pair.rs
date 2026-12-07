@@ -24,7 +24,7 @@ const MAX_PAIR_BODY_BYTES: usize = 4096;
 const MAX_DEVICE_CODE_LEN: usize = 128;
 const MAX_START_PER_WINDOW: usize = 10;
 const START_WINDOW_MS: i64 = 60_000;
-const MAX_TRACKED_POLL_KEYS: usize = 1024;
+pub const MAX_TRACKED_POLL_KEYS: usize = 1024;
 const POLL_TRACK_STALE_MS: i64 = 15 * 60 * 1000;
 
 /// Bounded, clock-injected rate limiter for pairing start and poll endpoints.
@@ -90,36 +90,61 @@ impl PairingRateLimiter {
         Ok(())
     }
 
-    /// Enforce per-`device_code_hash` minimum polling interval. The first poll
-    /// is always allowed immediately; subsequent polls within the interval are
-    /// rejected with `429 Too Many Requests` + `Retry-After`.
-    pub fn check_poll(&self, device_code_hash: &str, now_ms: i64) -> AppResult<()> {
+    /// Enforce the per-`device_code_hash` minimum polling interval for
+    /// already-tracked active pairings without inserting unknown hashes.
+    ///
+    /// Unknown hashes are never added here, so an unauthenticated caller
+    /// spraying random `device_code` values (even concurrently or cancelling
+    /// requests mid-flight) cannot fill `last_poll_by_hash` and lock out
+    /// legitimate TV pairings.
+    pub fn check_tracked_poll(&self, device_code_hash: &str, now_ms: i64) -> AppResult<()> {
         let mut state = self
             .inner
             .lock()
             .map_err(|_| AppError::Internal("pairing limiter lock poisoned".to_string()))?;
 
-        if let Some(&last_ms) = state.last_poll_by_hash.get(device_code_hash) {
-            let elapsed = now_ms.saturating_sub(last_ms);
+        if let Some(last_ms) = state.last_poll_by_hash.get_mut(device_code_hash) {
+            let elapsed = now_ms.saturating_sub(*last_ms);
             if elapsed < self.poll_interval_ms {
-                let remaining = self.poll_interval_ms.saturating_sub(elapsed);
+                let remaining = self.poll_interval_ms.saturating_sub(elapsed.max(0));
                 return Err(AppError::RateLimited {
                     retry_after_secs: ceil_secs(remaining).max(1),
                 });
             }
+            *last_ms = now_ms;
+        }
+        Ok(())
+    }
+
+    /// Record a confirmed active pairing's poll timestamp so subsequent polls
+    /// within the minimum interval are rate-limited.
+    ///
+    /// Bounds map size to [`MAX_TRACKED_POLL_KEYS`] by purging stale entries
+    /// first and, if still full, evicting the oldest tracked entry.
+    pub fn record_poll(&self, device_code_hash: &str, now_ms: i64) -> AppResult<()> {
+        let mut state = self
+            .inner
+            .lock()
+            .map_err(|_| AppError::Internal("pairing limiter lock poisoned".to_string()))?;
+
+        if let Some(existing) = state.last_poll_by_hash.get_mut(device_code_hash) {
+            *existing = now_ms;
+            return Ok(());
         }
 
-        if state.last_poll_by_hash.len() >= MAX_TRACKED_POLL_KEYS
-            && !state.last_poll_by_hash.contains_key(device_code_hash)
-        {
+        if state.last_poll_by_hash.len() >= MAX_TRACKED_POLL_KEYS {
             let stale_before = now_ms.saturating_sub(POLL_TRACK_STALE_MS);
             state
                 .last_poll_by_hash
                 .retain(|_, ts| *ts >= stale_before);
-            if state.last_poll_by_hash.len() >= MAX_TRACKED_POLL_KEYS {
-                return Err(AppError::RateLimited {
-                    retry_after_secs: self.poll_interval_secs().max(1),
-                });
+            if state.last_poll_by_hash.len() >= MAX_TRACKED_POLL_KEYS
+                && let Some(oldest_key) = state
+                    .last_poll_by_hash
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+            {
+                state.last_poll_by_hash.remove(&oldest_key);
             }
         }
 
@@ -129,7 +154,8 @@ impl PairingRateLimiter {
         Ok(())
     }
 
-    /// Drop tracking state for a pairing once it has been claimed or expired.
+    /// Drop tracking state for a pairing once it has been claimed, expired,
+    /// locked, or found absent.
     pub fn forget_poll(&self, device_code_hash: &str) {
         if let Ok(mut state) = self.inner.lock() {
             state.last_poll_by_hash.remove(device_code_hash);
@@ -224,15 +250,20 @@ pub async fn poll_pairing(
 
     let device_code_hash = sha256_hex(code.as_bytes());
     let now_ms = state.clock.now_ms();
-    state.pair_limiter.check_poll(&device_code_hash, now_ms)?;
+    state
+        .pair_limiter
+        .check_tracked_poll(&device_code_hash, now_ms)?;
 
     match state.db.poll_pairing(&device_code_hash, now_ms).await {
-        Ok(PollOutcome::Pending) => Ok(no_store_json(
-            StatusCode::OK,
-            PairPollResponse::Pending {
-                interval: state.pair_limiter.poll_interval_secs(),
-            },
-        )),
+        Ok(PollOutcome::Pending) => {
+            state.pair_limiter.record_poll(&device_code_hash, now_ms)?;
+            Ok(no_store_json(
+                StatusCode::OK,
+                PairPollResponse::Pending {
+                    interval: state.pair_limiter.poll_interval_secs(),
+                },
+            ))
+        }
         Ok(PollOutcome::Approved {
             device_id,
             device_name,
@@ -249,8 +280,22 @@ pub async fn poll_pairing(
             ))
         }
         Err(err) => {
-            if matches!(err, AppError::PairingExpired | AppError::PairingLocked) {
-                state.pair_limiter.forget_poll(&device_code_hash);
+            match err {
+                AppError::PairingExpired | AppError::PairingLocked | AppError::NotFound => {
+                    state.pair_limiter.forget_poll(&device_code_hash);
+                }
+                AppError::Config(_)
+                | AppError::Db(_)
+                | AppError::Migrate(_)
+                | AppError::Io(_)
+                | AppError::Crypto(_)
+                | AppError::BadRequest(_)
+                | AppError::Unauthorized
+                | AppError::NeedsRelink
+                | AppError::PairingAlreadyApproved
+                | AppError::RateLimited { .. }
+                | AppError::Upstream(_)
+                | AppError::Internal(_) => {}
             }
             Err(err)
         }
@@ -307,12 +352,22 @@ mod tests {
         let limiter = PairingRateLimiter::new(5);
         let t0 = 1_000_000;
 
-        // First poll passes immediately; immediate repeat fails with 429.
-        limiter.check_poll("hash1", t0).expect("first poll");
-        let err = limiter.check_poll("hash1", t0 + 1_000).expect_err("too fast");
+        // First poll passes immediately; after recording a real pending pairing,
+        // an immediate repeat fails with 429.
+        limiter.check_tracked_poll("hash1", t0).expect("first poll");
+        limiter.record_poll("hash1", t0).expect("record");
+        let err = limiter
+            .check_tracked_poll("hash1", t0 + 1_000)
+            .expect_err("too fast");
         assert_eq!(err.code(), "rate_limited");
-        // After 5s it passes again.
-        limiter.check_poll("hash1", t0 + 5_000).expect("after interval");
+        // After 5s it passes again and refreshes the timestamp.
+        limiter
+            .check_tracked_poll("hash1", t0 + 5_000)
+            .expect("after interval");
+        let err = limiter
+            .check_tracked_poll("hash1", t0 + 6_000)
+            .expect_err("too fast after refresh");
+        assert_eq!(err.code(), "rate_limited");
 
         // Start burst allows MAX_START_PER_WINDOW then rejects until window slides.
         for i in 0..MAX_START_PER_WINDOW {
@@ -325,5 +380,30 @@ mod tests {
         limiter
             .check_start(t0 + START_WINDOW_MS + 1)
             .expect("after window");
+    }
+
+    #[test]
+    fn rate_limiter_ignores_unknown_hashes_and_bounds_recorded_keys() {
+        let limiter = PairingRateLimiter::new(5);
+        let t0 = 1_000_000;
+
+        // Checking unknown hashes never inserts entries.
+        for i in 0..(MAX_TRACKED_POLL_KEYS + 64) {
+            limiter
+                .check_tracked_poll(&format!("unknown-{i}"), t0)
+                .expect("unknown pass");
+        }
+        assert_eq!(limiter.inner.lock().unwrap().last_poll_by_hash.len(), 0);
+
+        // Recording more than MAX_TRACKED_POLL_KEYS evicts the oldest entry and stays bounded.
+        for i in 0..(MAX_TRACKED_POLL_KEYS + 16) {
+            limiter
+                .record_poll(&format!("real-{i}"), t0 + i64::try_from(i).unwrap())
+                .expect("record");
+        }
+        assert_eq!(
+            limiter.inner.lock().unwrap().last_poll_by_hash.len(),
+            MAX_TRACKED_POLL_KEYS
+        );
     }
 }

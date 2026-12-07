@@ -22,6 +22,7 @@ use lumen_tv::config::CacheConfig;
 use lumen_tv::db::Db;
 use lumen_tv::db::accounts::AccountStatus;
 use lumen_tv::db::devices::{PAIRING_MAX_ATTEMPTS, PAIRING_TTL_SECS};
+use lumen_tv::http::pair::MAX_TRACKED_POLL_KEYS;
 use lumen_tv::http::{AppState, router};
 use lumen_tv::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
 use serde_json::{Value, json};
@@ -420,6 +421,96 @@ async fn pairing_expiry_brute_force_and_malformed_requests_are_rejected() {
         .expect("poll locked");
     assert_eq!(res.status(), StatusCode::GONE);
     assert_eq!(body_json(res).await["error"]["code"], "pairing_locked");
+}
+
+#[tokio::test]
+async fn unknown_device_code_polls_cannot_lock_out_legitimate_tv() {
+    let db = Db::open_in_memory().await.expect("db");
+    db.migrate().await.expect("migrate");
+    let acct = insert_account(&db, "family@example.com").await;
+
+    let dir = TestDir::new("pair-dos");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(EchoOrigin::new());
+    let state = make_state(db.clone(), &dir, clock.clone(), origin);
+
+    // Start a legitimate TV pairing first.
+    let res = router(state.clone())
+        .oneshot(Request::post("/v1/pair").body(Body::empty()).expect("req"))
+        .await
+        .expect("start");
+    assert_eq!(res.status(), StatusCode::OK);
+    let started = body_json(res).await;
+    let legit_device_code = started["device_code"]
+        .as_str()
+        .expect("device_code")
+        .to_string();
+    let legit_user_code = started["user_code"]
+        .as_str()
+        .expect("user_code")
+        .to_string();
+
+    // Flood `/v1/pair/poll` with more than MAX_TRACKED_POLL_KEYS unknown codes.
+    for i in 0..(MAX_TRACKED_POLL_KEYS + 32) {
+        let bogus_body = json!({ "device_code": format!("bogus-attacker-code-{i:06}") }).to_string();
+        let res = router(state.clone())
+            .oneshot(
+                Request::post("/v1/pair/poll")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(bogus_body))
+                    .expect("req"),
+            )
+            .await
+            .expect("bogus poll");
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "unknown device_code #{i} should return 404, not 429"
+        );
+    }
+
+    // Legitimate TV poll must still succeed immediately.
+    let legit_body = json!({ "device_code": legit_device_code }).to_string();
+    let res = router(state.clone())
+        .oneshot(
+            Request::post("/v1/pair/poll")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(legit_body.clone()))
+                .expect("req"),
+        )
+        .await
+        .expect("legit poll");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["status"], "pending");
+
+    // Per-device-code poll interval is still enforced for the legitimate TV.
+    let res = router(state.clone())
+        .oneshot(
+            Request::post("/v1/pair/poll")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(legit_body.clone()))
+                .expect("req"),
+        )
+        .await
+        .expect("legit fast poll");
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Approve and claim after poll interval.
+    clock.advance_secs(5);
+    db.approve_pairing(&legit_user_code, "Den TV", &[acct], clock.now_ms())
+        .await
+        .expect("approve");
+    let res = router(state)
+        .oneshot(
+            Request::post("/v1/pair/poll")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(legit_body))
+                .expect("req"),
+        )
+        .await
+        .expect("legit claim");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_json(res).await["status"], "approved");
 }
 
 #[tokio::test]
