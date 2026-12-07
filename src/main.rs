@@ -11,7 +11,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use lumen_tv::cache::{Clock, PassThroughCache, SystemClock, gc_offline};
 use lumen_tv::config::Config;
-use lumen_tv::crypto::MasterKey;
+use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::Db;
 use lumen_tv::db::accounts::AccountStatus;
 use lumen_tv::error::AppError;
@@ -86,7 +86,7 @@ enum GoogleCommand {
     /// the secret does not land in shell history.
     Link {
         #[arg(long, env = "LUMEN_OAUTH_TOKEN", hide_env_values = true)]
-        oauth_token: Option<String>,
+        oauth_token: Option<SecretText>,
     },
     /// Sync linked Google accounts (init or delta) and print counts.
     /// Resumes from the last committed page after a crash.
@@ -410,5 +410,29 @@ async fn main() -> ExitCode {
             eprintln!("lumen failed: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn google_link_cli_wraps_oauth_token_in_redacted_secret_text() {
+        let secret = "oauth2-single-use-cookie-value-98765";
+        let cli = Cli::try_parse_from(["lumen", "google", "link", "--oauth-token", secret])
+            .expect("parse google link");
+        let token = match cli.command {
+            Command::Google {
+                action: GoogleCommand::Link { oauth_token },
+            } => oauth_token,
+            _ => None,
+        }
+        .expect("expected GoogleCommand::Link with oauth_token");
+        assert_eq!(token.expose(), secret);
+        let dbg = format!("{token:?}");
+        assert_eq!(dbg, "SecretText([redacted])");
+        assert!(!dbg.contains(secret));
+        assert!(!dbg.contains(&secret.len().to_string()));
     }
 }

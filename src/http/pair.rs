@@ -2,6 +2,7 @@
 //! plus in-memory bounded rate limiting backed by the shared [`Clock`].
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use axum::Json;
@@ -10,9 +11,9 @@ use axum::extract::State;
 use axum::http::header::{CACHE_CONTROL, HOST};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::crypto::sha256_hex;
+use crate::crypto::{SecretText, sha256_hex};
 use crate::db::devices::{
     PAIRING_POLL_INTERVAL_SECS, PAIRING_TTL_MS, PAIRING_TTL_SECS, PollOutcome,
 };
@@ -168,27 +169,71 @@ fn ceil_secs(ms: i64) -> u64 {
     positive.div_ceil(1000)
 }
 
+fn serialize_secret_text<S>(secret: &SecretText, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(secret.expose())
+}
+
+fn deserialize_secret_text<'de, D>(deserializer: D) -> Result<SecretText, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(SecretText::new)
+}
+
 /// Optional JSON body accepted by `POST /v1/pair` (empty body is also valid).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PairStartRequest {}
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct PairStartResponse {
-    device_code: String,
+    #[serde(serialize_with = "serialize_secret_text")]
+    device_code: SecretText,
     user_code: String,
     verify_url: String,
     expires_in: u64,
     interval: u64,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PairPollRequest {
-    device_code: String,
+impl fmt::Debug for PairStartResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            device_code,
+            user_code,
+            verify_url,
+            expires_in,
+            interval,
+        } = self;
+        f.debug_struct("PairStartResponse")
+            .field("device_code", device_code)
+            .field("user_code", user_code)
+            .field("verify_url", verify_url)
+            .field("expires_in", expires_in)
+            .field("interval", interval)
+            .finish()
+    }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairPollRequest {
+    #[serde(deserialize_with = "deserialize_secret_text")]
+    device_code: SecretText,
+}
+
+impl fmt::Debug for PairPollRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { device_code } = self;
+        f.debug_struct("PairPollRequest")
+            .field("device_code", device_code)
+            .finish()
+    }
+}
+
+#[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum PairPollResponse {
     Pending {
@@ -197,8 +242,30 @@ enum PairPollResponse {
     Approved {
         device_id: i64,
         device_name: String,
-        device_token: String,
+        #[serde(serialize_with = "serialize_secret_text")]
+        device_token: SecretText,
     },
+}
+
+impl fmt::Debug for PairPollResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pending { interval } => f
+                .debug_struct("Pending")
+                .field("interval", interval)
+                .finish(),
+            Self::Approved {
+                device_id,
+                device_name,
+                device_token,
+            } => f
+                .debug_struct("Approved")
+                .field("device_id", device_id)
+                .field("device_name", device_name)
+                .field("device_token", device_token)
+                .finish(),
+        }
+    }
 }
 
 /// `POST /v1/pair` — begin a TV device-code pairing flow.
@@ -222,7 +289,7 @@ pub async fn start_pairing(
     let verify_url = build_verify_url(&headers);
 
     let payload = PairStartResponse {
-        device_code: started.device_code.expose().to_string(),
+        device_code: started.device_code,
         user_code: started.user_code,
         verify_url,
         expires_in: PAIRING_TTL_SECS,
@@ -241,7 +308,7 @@ pub async fn poll_pairing(
     }
     let req: PairPollRequest = serde_json::from_slice(&body)
         .map_err(|e| AppError::BadRequest(format!("invalid JSON body: {e}")))?;
-    let code = req.device_code.trim();
+    let code = req.device_code.expose().trim();
     if code.is_empty() || code.len() > MAX_DEVICE_CODE_LEN {
         return Err(AppError::BadRequest(
             "device_code must be a non-empty string".to_string(),
@@ -275,7 +342,7 @@ pub async fn poll_pairing(
                 PairPollResponse::Approved {
                     device_id,
                     device_name,
-                    device_token: device_token.expose().to_string(),
+                    device_token,
                 },
             ))
         }
@@ -405,5 +472,72 @@ mod tests {
             limiter.inner.lock().unwrap().last_poll_by_hash.len(),
             MAX_TRACKED_POLL_KEYS
         );
+    }
+
+    #[test]
+    fn pairing_dtos_redact_secrets_and_lengths_in_debug() {
+        let secret_code = "device-code-secret-value-43-chars-xxxxxxxxx";
+        let secret_token = "device-token-secret-value-47-chars-xxxxxxxxxxxx";
+
+        let start = PairStartResponse {
+            device_code: SecretText::new(secret_code),
+            user_code: "ABCD-EFGH".to_string(),
+            verify_url: "http://localhost:8080/pair".to_string(),
+            expires_in: 600,
+            interval: 5,
+        };
+        let start_dbg = format!("{start:?}");
+        assert!(
+            !start_dbg.contains(secret_code),
+            "PairStartResponse Debug leaked device_code: {start_dbg}"
+        );
+        assert!(
+            !start_dbg.contains(&secret_code.len().to_string()),
+            "PairStartResponse Debug leaked device_code length: {start_dbg}"
+        );
+        assert!(start_dbg.contains("SecretText([redacted])"));
+
+        let poll_req: PairPollRequest =
+            serde_json::from_str(&format!(r#"{{"device_code":"{secret_code}"}}"#))
+                .expect("deserialize poll request");
+        assert_eq!(poll_req.device_code.expose(), secret_code);
+        let req_dbg = format!("{poll_req:?}");
+        assert!(
+            !req_dbg.contains(secret_code),
+            "PairPollRequest Debug leaked device_code: {req_dbg}"
+        );
+        assert!(
+            !req_dbg.contains(&secret_code.len().to_string()),
+            "PairPollRequest Debug leaked device_code length: {req_dbg}"
+        );
+        assert!(req_dbg.contains("SecretText([redacted])"));
+
+        let approved = PairPollResponse::Approved {
+            device_id: 7,
+            device_name: "Living Room TV".to_string(),
+            device_token: SecretText::new(secret_token),
+        };
+        let approved_dbg = format!("{approved:?}");
+        assert!(
+            !approved_dbg.contains(secret_token),
+            "PairPollResponse::Approved Debug leaked device_token: {approved_dbg}"
+        );
+        assert!(
+            !approved_dbg.contains(&secret_token.len().to_string()),
+            "PairPollResponse::Approved Debug leaked device_token length: {approved_dbg}"
+        );
+        assert!(approved_dbg.contains("SecretText([redacted])"));
+
+        // Verify JSON wire format is unchanged.
+        let start_json = serde_json::to_value(&start).expect("serialize start");
+        assert_eq!(start_json["device_code"], secret_code);
+        let approved_json = serde_json::to_value(&approved).expect("serialize approved");
+        assert_eq!(approved_json["status"], "approved");
+        assert_eq!(approved_json["device_token"], secret_token);
+
+        let pending = PairPollResponse::Pending { interval: 5 };
+        let pending_dbg = format!("{pending:?}");
+        assert!(pending_dbg.contains("Pending"));
+        assert!(pending_dbg.contains("interval: 5"));
     }
 }

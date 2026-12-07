@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Mutex;
 
-use crate::crypto::{SecretText, constant_time_eq};
+use crate::crypto::SecretText;
 use crate::error::AppError;
 
 /// POST target for the EmbeddedSetup `oauth_token` exchange.
@@ -205,10 +205,10 @@ impl GoogleAuth {
     /// a consumed cookie yields `BadAuthentication`.
     pub async fn exchange_oauth_token(
         &self,
-        oauth_token: &str,
+        oauth_token: &SecretText,
         android_id: &str,
     ) -> AuthResult<MasterCredential> {
-        let oauth_token = oauth_token.trim();
+        let oauth_token = oauth_token.expose().trim();
         let oauth_token = oauth_token
             .strip_prefix("oauth_token=")
             .unwrap_or(oauth_token);
@@ -380,10 +380,7 @@ impl AccountAuth {
         let mut guard = self.cached.lock().await;
         if let Some(cached) = guard.as_ref()
             && cached.is_fresh(now_unix())
-            && !constant_time_eq(
-                cached.token.expose().as_bytes(),
-                failed_token.expose().as_bytes(),
-            )
+            && !cached.token.ct_eq(failed_token)
         {
             return Ok(cached.token.clone());
         }
@@ -508,7 +505,10 @@ mod tests {
             .await;
         let auth = auth_for(&server).await;
         let cred = auth
-            .exchange_oauth_token("oauth_token=some-cookie-value-1234", "0123456789abcdef")
+            .exchange_oauth_token(
+                &SecretText::new("oauth_token=some-cookie-value-1234"),
+                "0123456789abcdef",
+            )
             .await
             .expect("exchange");
         assert_eq!(cred.email, "user@example.com");
@@ -526,7 +526,10 @@ mod tests {
             .await;
         let auth = auth_for(&server).await;
         let err = auth
-            .exchange_oauth_token("some-cookie-value-1234", "0123456789abcdef")
+            .exchange_oauth_token(
+                &SecretText::new("some-cookie-value-1234"),
+                "0123456789abcdef",
+            )
             .await
             .expect_err("must fail");
         assert_eq!(err, AuthError::BadAuthentication);
@@ -547,7 +550,10 @@ mod tests {
             .await;
         let auth = auth_for(&server).await;
         let err = auth
-            .exchange_oauth_token("some-cookie-value-1234", "0123456789abcdef")
+            .exchange_oauth_token(
+                &SecretText::new("some-cookie-value-1234"),
+                "0123456789abcdef",
+            )
             .await
             .expect_err("redirect must fail");
         assert_eq!(err, AuthError::Http(302));
@@ -564,7 +570,10 @@ mod tests {
             .await;
         let auth = auth_for(&server).await;
         let err = auth
-            .exchange_oauth_token("some-cookie-value-1234", "0123456789abcdef")
+            .exchange_oauth_token(
+                &SecretText::new("some-cookie-value-1234"),
+                "0123456789abcdef",
+            )
             .await
             .expect_err("oversize must fail");
         assert_eq!(err, AuthError::TooLarge);

@@ -81,7 +81,7 @@ fn doctor_is_read_only_and_does_not_migrate_unmigrated_db() {
     let key = MasterKey::generate().expect("key");
     std::fs::write(
         data_dir.join("secret.key"),
-        format!("{}\n", key.to_base64()),
+        format!("{}\n", key.to_base64().expose()),
     )
     .expect("write key");
     let db_path = data_dir.join("lumen.db");
@@ -187,7 +187,7 @@ async fn doctor_succeeds_after_init_and_verifies_account_credentials() {
     // Doctor fails when LUMEN_SECRET_KEY cannot decrypt the stored account.
     let wrong_key = MasterKey::generate().expect("wrong key");
     let doc_wrong = lumen_cmd(&config_path, &data_dir)
-        .env("LUMEN_SECRET_KEY", wrong_key.to_base64())
+        .env("LUMEN_SECRET_KEY", wrong_key.to_base64().expose())
         .arg("doctor")
         .output()
         .expect("run doctor with wrong key");

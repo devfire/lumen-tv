@@ -5,14 +5,17 @@
 //! AAD binds each record to its owner (e.g. `"<account_id>|google"`), so a
 //! ciphertext copied to another row fails to decrypt.
 
+use std::convert::Infallible;
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use secrecy::{ExposeSecret, SecretBox, SecretString};
 use sha2::{Digest, Sha256};
 
 use crate::error::AppError;
@@ -25,68 +28,111 @@ const KEY_LEN: usize = 32;
 const MAX_KEY_FILE_BYTES: usize = 1024;
 const MAX_KEY_FILE_READ: u64 = 1025; // MAX_KEY_FILE_BYTES + 1
 
-/// A secret string whose `Debug` output is always redacted. Deliberately not
-/// `Serialize`; `Clone` is available because tokens must be handed to HTTP
-/// builders, but every clone stays inside the process.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SecretText(String);
+/// A secret string backed by [`secrecy::SecretString`], so its heap buffer is
+/// zeroized on drop and its `Debug` output is always redacted without
+/// disclosing the secret's length.
+///
+/// Zeroization overwrites this wrapper's buffer on drop, but cannot erase
+/// copies already made before wrapping, OS swap, or core dumps — minimize
+/// copies and keep secrets wrapped from ingress to sink.
+///
+/// Deliberately does not implement `Serialize`, `Display`, `PartialEq`, or
+/// `Eq` (use [`Self::ct_eq`] for constant-time comparison). `Clone` is
+/// available because tokens must be handed to HTTP builders; every clone is
+/// also zeroized on drop.
+///
+/// ```compile_fail
+/// use lumen_tv::crypto::SecretText;
+/// let a = SecretText::new("token-a");
+/// let b = SecretText::new("token-b");
+/// let _ = a == b;
+/// ```
+#[derive(Clone)]
+pub struct SecretText(SecretString);
 
 impl SecretText {
     pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+        Self(SecretString::from(value.into()))
     }
 
     pub fn expose(&self) -> &str {
-        &self.0
+        self.0.expose_secret()
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.0.expose_secret().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.expose_secret().is_empty()
+    }
+
+    /// Constant-time equality over UTF-8 bytes.
+    ///
+    /// Note: `subtle::ConstantTimeEq` on variable-length slices checks length
+    /// first, so differing lengths remain distinguishable via timing.
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        constant_time_eq(self.expose().as_bytes(), other.expose().as_bytes())
+    }
+}
+
+impl FromStr for SecretText {
+    type Err = Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self::new(s))
     }
 }
 
 impl fmt::Debug for SecretText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SecretText([redacted, len={}])", self.0.len())
+        f.write_str("SecretText([redacted])")
     }
 }
 
-/// 32-byte master key for credential encryption. Redacted `Debug`.
-pub struct MasterKey([u8; KEY_LEN]);
+/// 32-byte master key for credential encryption, backed by
+/// [`secrecy::SecretBox`] so key bytes are zeroized on drop. Redacted `Debug`.
+pub struct MasterKey(SecretBox<[u8; KEY_LEN]>);
 
 impl fmt::Debug for MasterKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "MasterKey([redacted])")
+        f.write_str("MasterKey([redacted])")
     }
 }
 
 impl MasterKey {
     pub fn generate() -> Result<Self, AppError> {
-        let mut bytes = [0u8; KEY_LEN];
-        getrandom::fill(&mut bytes).map_err(|_| AppError::Crypto("rng failure"))?;
-        Ok(Self(bytes))
-    }
-
-    pub fn from_base64(encoded: &str) -> Result<Self, AppError> {
-        let bytes = B64
-            .decode(encoded.trim())
-            .map_err(|_| AppError::Crypto("secret key is not valid base64"))?;
-        let key: [u8; KEY_LEN] = bytes
-            .try_into()
-            .map_err(|_| AppError::Crypto("secret key must decode to 32 bytes"))?;
+        let mut fill_res = Ok(());
+        let key = SecretBox::init_with_mut(|bytes: &mut [u8; KEY_LEN]| {
+            fill_res = getrandom::fill(bytes);
+        });
+        fill_res.map_err(|_| AppError::Crypto("rng failure"))?;
         Ok(Self(key))
     }
 
-    pub fn to_base64(&self) -> String {
-        B64.encode(self.0)
+    pub fn from_base64(encoded: &str) -> Result<Self, AppError> {
+        let decoded = SecretBox::new(Box::new(
+            B64.decode(encoded.trim())
+                .map_err(|_| AppError::Crypto("secret key is not valid base64"))?,
+        ));
+        let raw: &[u8; KEY_LEN] = decoded
+            .expose_secret()
+            .as_slice()
+            .try_into()
+            .map_err(|_| AppError::Crypto("secret key must decode to 32 bytes"))?;
+        let key = SecretBox::init_with_mut(|bytes: &mut [u8; KEY_LEN]| {
+            bytes.copy_from_slice(raw);
+        });
+        Ok(Self(key))
+    }
+
+    pub fn to_base64(&self) -> SecretText {
+        SecretText::new(B64.encode(self.0.expose_secret()))
     }
 
     fn cipher(&self) -> Result<ChaCha20Poly1305, AppError> {
-        let key = Key::try_from(&self.0[..]).map_err(|_| AppError::Crypto("invalid key length"))?;
+        let key = Key::try_from(&self.0.expose_secret()[..])
+            .map_err(|_| AppError::Crypto("invalid key length"))?;
         Ok(ChaCha20Poly1305::new(&key))
     }
 
@@ -162,8 +208,8 @@ impl MasterKey {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let encoded = format!("{}\n", key.to_base64());
-        match write_secret_file(path, encoded.as_bytes())? {
+        let encoded = SecretText::new(format!("{}\n", key.to_base64().expose()));
+        match write_secret_file(path, encoded.expose().as_bytes())? {
             WriteOutcome::Created => Ok(key),
             // Another process created the key first; read and return the winning key.
             WriteOutcome::AlreadyExists => Self::load(None, path),
@@ -193,10 +239,11 @@ fn try_read_key_file(path: &Path) -> Result<Option<MasterKey>, AppError> {
     };
     let mut buf = Vec::new();
     file.take(MAX_KEY_FILE_READ).read_to_end(&mut buf)?;
-    if buf.len() > MAX_KEY_FILE_BYTES {
+    let buf = SecretBox::new(Box::new(buf));
+    if buf.expose_secret().len() > MAX_KEY_FILE_BYTES {
         return Err(AppError::Crypto("secret key file is too large"));
     }
-    let raw = std::str::from_utf8(&buf)
+    let raw = std::str::from_utf8(buf.expose_secret())
         .map_err(|_| AppError::Crypto("secret key file is not valid UTF-8"))?;
     MasterKey::from_base64(raw).map(Some)
 }
@@ -296,7 +343,8 @@ fn write_secret_file_direct(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, A
 pub fn random_token(nbytes: usize) -> Result<String, AppError> {
     let mut buf = vec![0u8; nbytes];
     getrandom::fill(&mut buf).map_err(|_| AppError::Crypto("rng failure"))?;
-    Ok(URL_SAFE_NO_PAD.encode(buf))
+    let buf = SecretBox::new(Box::new(buf));
+    Ok(URL_SAFE_NO_PAD.encode(buf.expose_secret()))
 }
 
 /// SHA-256 hex digest — how device tokens and pairing codes are stored.
@@ -351,11 +399,52 @@ mod tests {
     }
 
     #[test]
-    fn secret_debug_is_redacted() {
-        let s = SecretText::new("super-secret-value");
+    fn secret_debug_is_redacted_without_length() {
+        let value = "super-secret-value-12345";
+        let s = SecretText::new(value);
         let dbg = format!("{s:?}");
-        assert!(!dbg.contains("super-secret"), "debug leaked: {dbg}");
-        assert_eq!(s.len(), 18);
+        assert_eq!(dbg, "SecretText([redacted])");
+        assert!(!dbg.contains("super-secret"), "debug leaked value: {dbg}");
+        assert!(
+            !dbg.contains(&value.len().to_string()),
+            "debug leaked length: {dbg}"
+        );
+        assert_eq!(s.len(), value.len());
+    }
+
+    #[test]
+    fn master_key_debug_is_redacted_without_value_or_length() {
+        let key = MasterKey::generate().expect("key");
+        let b64 = key.to_base64();
+        let dbg = format!("{key:?}");
+        assert_eq!(dbg, "MasterKey([redacted])");
+        assert!(
+            !dbg.contains(b64.expose()),
+            "debug leaked base64 key: {dbg}"
+        );
+        assert!(
+            !dbg.contains(&KEY_LEN.to_string()),
+            "debug leaked raw key length: {dbg}"
+        );
+        assert!(
+            !dbg.contains(&b64.len().to_string()),
+            "debug leaked base64 key length: {dbg}"
+        );
+        let b64_dbg = format!("{b64:?}");
+        assert_eq!(b64_dbg, "SecretText([redacted])");
+        assert!(!b64_dbg.contains(b64.expose()));
+        assert!(!b64_dbg.contains(&b64.len().to_string()));
+    }
+
+    #[test]
+    fn secret_ct_eq_and_from_str() {
+        let a: SecretText = "token-alpha".parse().expect("infallible parse");
+        let b = SecretText::new("token-alpha");
+        let c = SecretText::new("token-bravo");
+        let d = SecretText::new("short");
+        assert!(a.ct_eq(&b));
+        assert!(!a.ct_eq(&c));
+        assert!(!a.ct_eq(&d));
     }
 
     #[test]
@@ -412,14 +501,14 @@ mod tests {
 
         let created = MasterKey::load_or_create(None, &key_path).expect("create");
         let loaded = MasterKey::load(None, &key_path).expect("load");
-        assert_eq!(created.to_base64(), loaded.to_base64());
+        assert!(created.to_base64().ct_eq(&loaded.to_base64()));
 
         // Env override works even when the on-disk path does not exist and creates nothing.
         let env_key = MasterKey::generate().expect("env key");
-        let env_secret = SecretText::new(env_key.to_base64());
+        let env_secret = env_key.to_base64();
         let absent_path = dir.path().join("never-created/secret.key");
         let from_env = MasterKey::load(Some(&env_secret), &absent_path).expect("load from env");
-        assert_eq!(from_env.to_base64(), env_key.to_base64());
+        assert!(from_env.to_base64().ct_eq(&env_key.to_base64()));
         assert!(!absent_path.exists());
     }
 
@@ -429,12 +518,12 @@ mod tests {
         let key_path = dir.path().join("secret.key");
 
         let original = MasterKey::generate().expect("original");
-        std::fs::write(&key_path, format!("{}\n", original.to_base64())).expect("seed");
+        std::fs::write(&key_path, format!("{}\n", original.to_base64().expose())).expect("seed");
 
         let loaded = MasterKey::load_or_create(None, &key_path).expect("load existing");
-        assert_eq!(loaded.to_base64(), original.to_base64());
+        assert!(loaded.to_base64().ct_eq(&original.to_base64()));
         let on_disk = std::fs::read_to_string(&key_path).expect("read");
-        assert_eq!(on_disk.trim(), original.to_base64());
+        assert_eq!(on_disk.trim(), original.to_base64().expose());
     }
 
     #[test]
@@ -446,7 +535,7 @@ mod tests {
         let created = MasterKey::load_or_create(None, &key_path).expect("create");
         assert_eq!(
             std::fs::read_to_string(&key_path).expect("read").trim(),
-            created.to_base64()
+            created.to_base64().expose()
         );
 
         let entries: Vec<_> = std::fs::read_dir(&sub)
@@ -527,7 +616,7 @@ mod tests {
             })
             .collect();
 
-        let keys: Vec<String> = handles
+        let keys: Vec<SecretText> = handles
             .into_iter()
             .map(|h| h.join().expect("thread join"))
             .collect();
@@ -536,7 +625,11 @@ mod tests {
             .trim()
             .to_string();
         for k in &keys {
-            assert_eq!(k, &on_disk, "all racing callers must agree on winning key");
+            assert_eq!(
+                k.expose(),
+                &on_disk,
+                "all racing callers must agree on winning key"
+            );
         }
         let entries: Vec<_> = std::fs::read_dir(dir.path())
             .expect("readdir")
