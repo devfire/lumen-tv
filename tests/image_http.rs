@@ -591,6 +591,7 @@ async fn google_image_origin_fetches_scaled_thumbnail_and_marks_relink_on_bad_au
         max_attempts: 2,
         base_delay: Duration::from_millis(1),
         max_delay: Duration::from_millis(5),
+        per_attempt_timeout: Duration::from_secs(2),
         overall_deadline: Duration::from_secs(5),
         use_jitter: false,
     });

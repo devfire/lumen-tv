@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Mutex;
 
-use crate::crypto::SecretText;
+use crate::crypto::{SecretText, constant_time_eq};
 use crate::error::AppError;
 
 /// POST target for the EmbeddedSetup `oauth_token` exchange.
@@ -371,9 +371,22 @@ impl AccountAuth {
         Ok(token)
     }
 
-    /// Mint unconditionally — the retry-once path after an upstream 401.
-    pub async fn refresh(&self) -> AuthResult<SecretText> {
+    /// Refresh the bearer token after an upstream 401 on `failed_token`.
+    ///
+    /// Single-flight: if another caller already refreshed the cached token
+    /// while we waited on the mutex (so the cached token is fresh and differs
+    /// from `failed_token`), return it without minting again.
+    pub async fn refresh(&self, failed_token: &SecretText) -> AuthResult<SecretText> {
         let mut guard = self.cached.lock().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.is_fresh(now_unix())
+            && !constant_time_eq(
+                cached.token.expose().as_bytes(),
+                failed_token.expose().as_bytes(),
+            )
+        {
+            return Ok(cached.token.clone());
+        }
         let minted = self
             .auth
             .mint_bearer(&self.email, &self.master_token, &self.android_id)
@@ -625,6 +638,78 @@ mod tests {
         );
         account.bearer().await.expect("first");
         account.bearer().await.expect("second remints");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_on_same_failed_token_mints_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bearer"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("Auth=stale-tok\nExpiry={FUTURE_EXPIRY}\n")),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/bearer"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("Auth=fresh-tok\nExpiry={FUTURE_EXPIRY}\n"))
+                    .set_delay(Duration::from_millis(50)),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/bearer"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("Auth=newer-tok\nExpiry={FUTURE_EXPIRY}\n")),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let account = Arc::new(AccountAuth::new(
+            auth_for(&server).await,
+            "a@b.c".to_string(),
+            SecretText::new("master"),
+            "0123456789abcdef".to_string(),
+        ));
+
+        let stale = account.bearer().await.expect("initial bearer");
+        assert_eq!(stale.expose(), "stale-tok");
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let account = Arc::clone(&account);
+            let barrier = Arc::clone(&barrier);
+            let failed = stale.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                account.refresh(&failed).await
+            }));
+        }
+        let mut fresh = None;
+        for h in handles {
+            let token = h.await.expect("join").expect("refresh");
+            assert_eq!(token.expose(), "fresh-tok");
+            fresh = Some(token);
+        }
+
+        // A subsequent 401 on the newly minted token must trigger a real refresh.
+        let newer = account
+            .refresh(fresh.as_ref().expect("fresh token"))
+            .await
+            .expect("second refresh");
+        assert_eq!(newer.expose(), "newer-tok");
         server.verify().await;
     }
 }
