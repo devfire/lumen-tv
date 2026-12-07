@@ -171,6 +171,27 @@ fn parse_account_status(raw: &str) -> AppResult<AccountStatus> {
     }
 }
 
+async fn insert_device_accounts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    device_id: i64,
+    account_ids: &[i64],
+) -> AppResult<()> {
+    for &account_id in account_ids {
+        // Target only the composite primary key so duplicate account_ids are
+        // deduplicated without suppressing other constraint errors.
+        sqlx::query(
+            "INSERT INTO device_accounts (device_id, account_id) \
+             VALUES (?, ?) \
+             ON CONFLICT (device_id, account_id) DO NOTHING",
+        )
+        .bind(device_id)
+        .bind(account_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 impl Db {
     /// Start a new device-code pairing, purging expired rows and enforcing
     /// [`PAIRING_MAX_ACTIVE`]. Only SHA-256 hashes of both codes are stored.
@@ -307,15 +328,7 @@ impl Db {
         .await?
         .last_insert_rowid();
 
-        for &account_id in account_ids {
-            sqlx::query(
-                "INSERT OR IGNORE INTO device_accounts (device_id, account_id) VALUES (?, ?)",
-            )
-            .bind(device_id)
-            .bind(account_id)
-            .execute(&mut *tx)
-            .await?;
-        }
+        insert_device_accounts(&mut tx, device_id, account_ids).await?;
 
         let updated = sqlx::query(
             "UPDATE pairings SET approved_device_id = ? \
@@ -453,15 +466,7 @@ impl Db {
         .await?
         .last_insert_rowid();
 
-        for &account_id in account_ids {
-            sqlx::query(
-                "INSERT OR IGNORE INTO device_accounts (device_id, account_id) VALUES (?, ?)",
-            )
-            .bind(device_id)
-            .bind(account_id)
-            .execute(&mut *tx)
-            .await?;
-        }
+        insert_device_accounts(&mut tx, device_id, account_ids).await?;
         tx.commit().await?;
 
         Ok((
@@ -567,15 +572,7 @@ impl Db {
     /// Link additional accounts to an existing device.
     pub async fn link_device_accounts(&self, device_id: i64, account_ids: &[i64]) -> AppResult<()> {
         let mut tx = self.pool.begin().await?;
-        for &account_id in account_ids {
-            sqlx::query(
-                "INSERT OR IGNORE INTO device_accounts (device_id, account_id) VALUES (?, ?)",
-            )
-            .bind(device_id)
-            .bind(account_id)
-            .execute(&mut *tx)
-            .await?;
-        }
+        insert_device_accounts(&mut tx, device_id, account_ids).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -892,5 +889,166 @@ mod tests {
                 .await
                 .expect("p4 links");
         assert_eq!(p4_links, 0);
+    }
+
+    fn assert_foreign_key_error(err: AppError) {
+        let is_fk = matches!(
+            &err,
+            AppError::Db(sqlx::Error::Database(db_err)) if db_err.is_foreign_key_violation()
+        );
+        assert!(
+            is_fk,
+            "expected AppError::Db(Database) FK violation, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn device_account_linking_rejects_missing_foreign_keys_and_rolls_back() {
+        let (db, acct1) = setup_db().await;
+        let acct2 = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'tv2@example.com', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("acct2")
+        .last_insert_rowid();
+        let missing_acct = 999_999;
+        let now = 1_700_000_000_000;
+
+        // 1. approve_pairing with a nonexistent account must fail with FK error
+        //    and roll back device creation + keep the pairing pending.
+        let started = db.start_pairing(now, PAIRING_TTL_MS).await.expect("start");
+        let err = db
+            .approve_pairing(&started.user_code, "Ghost TV", &[missing_acct], now + 50)
+            .await
+            .expect_err("approve with only missing account must fail");
+        assert_foreign_key_error(err);
+
+        let err = db
+            .approve_pairing(
+                &started.user_code,
+                "Ghost TV",
+                &[acct1, missing_acct],
+                now + 100,
+            )
+            .await
+            .expect_err("approve with mixed valid and missing account must fail");
+        assert_foreign_key_error(err);
+
+        let device_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+            .fetch_one(db.pool())
+            .await
+            .expect("device count");
+        assert_eq!(
+            device_count, 0,
+            "failed approve_pairing must roll back device insert"
+        );
+        let link_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_accounts")
+            .fetch_one(db.pool())
+            .await
+            .expect("link count");
+        assert_eq!(
+            link_count, 0,
+            "failed approve_pairing must roll back earlier valid account links"
+        );
+        let dc_hash = sha256_hex(started.device_code.expose().as_bytes());
+        assert!(
+            matches!(
+                db.poll_pairing(&dc_hash, now + 150).await.expect("poll"),
+                PollOutcome::Pending
+            ),
+            "pairing must remain pending after rolled-back approval"
+        );
+
+        // 2. create_device_direct with a nonexistent account must fail and roll back.
+        let err = db
+            .create_device_direct("Direct Ghost TV", &[acct1, missing_acct], now + 200)
+            .await
+            .expect_err("create_device_direct with missing account must fail");
+        assert_foreign_key_error(err);
+        let device_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+            .fetch_one(db.pool())
+            .await
+            .expect("device count");
+        assert_eq!(
+            device_count, 0,
+            "failed create_device_direct must roll back device insert"
+        );
+
+        // The earlier pairing can still be approved once a valid account is provided.
+        let approved = db
+            .approve_pairing(&started.user_code, "Recovered TV", &[acct1], now + 250)
+            .await
+            .expect("approve with valid account after prior failure");
+        let linked = db.device_accounts(approved.id).await.expect("linked");
+        assert_eq!(linked.iter().map(|a| a.id).collect::<Vec<_>>(), vec![acct1]);
+
+        // 3. link_device_accounts with a nonexistent account must fail and roll back
+        //    any earlier valid accounts in the same call.
+        let (device, _tok) = db
+            .create_device_direct("Valid TV", &[acct1], now + 300)
+            .await
+            .expect("create valid device");
+        let err = db
+            .link_device_accounts(device.id, &[acct2, missing_acct])
+            .await
+            .expect_err("link_device_accounts with missing account must fail");
+        assert_foreign_key_error(err);
+        let linked = db.device_accounts(device.id).await.expect("linked");
+        assert_eq!(
+            linked.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![acct1],
+            "failed link_device_accounts must roll back valid acct2"
+        );
+
+        // 4. link_device_accounts with a nonexistent device_id must also fail.
+        let err = db
+            .link_device_accounts(999_999, &[acct1])
+            .await
+            .expect_err("link_device_accounts with missing device must fail");
+        assert_foreign_key_error(err);
+    }
+
+    #[tokio::test]
+    async fn device_account_linking_deduplicates_duplicate_valid_account_ids() {
+        let (db, acct1) = setup_db().await;
+        let acct2 = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'tv2@example.com', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("acct2")
+        .last_insert_rowid();
+        let now = 1_700_000_000_000;
+
+        // 1. approve_pairing deduplicates repeated valid account IDs.
+        let started = db.start_pairing(now, PAIRING_TTL_MS).await.expect("start");
+        let approved = db
+            .approve_pairing(&started.user_code, "Paired TV", &[acct1, acct1], now + 100)
+            .await
+            .expect("approve with duplicate valid accounts");
+        let linked = db.device_accounts(approved.id).await.expect("linked");
+        assert_eq!(linked.iter().map(|a| a.id).collect::<Vec<_>>(), vec![acct1]);
+
+        // 2. create_device_direct deduplicates repeated valid account IDs.
+        let (direct, _tok) = db
+            .create_device_direct("Direct TV", &[acct1, acct1, acct2, acct1], now + 200)
+            .await
+            .expect("create_device_direct with duplicate valid accounts");
+        let linked = db.device_accounts(direct.id).await.expect("linked");
+        assert_eq!(
+            linked.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![acct1, acct2]
+        );
+
+        // 3. link_device_accounts ignores already-linked and repeated valid IDs.
+        db.link_device_accounts(approved.id, &[acct1, acct2, acct2, acct1])
+            .await
+            .expect("link_device_accounts with duplicates");
+        let linked = db.device_accounts(approved.id).await.expect("linked");
+        assert_eq!(
+            linked.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![acct1, acct2]
+        );
     }
 }

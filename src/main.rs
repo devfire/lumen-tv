@@ -217,11 +217,10 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 let device = db
                     .approve_pairing(&user_code, &name, &target_accounts, SystemClock.now_ms())
                     .await?;
+                let linked_accounts = db.device_accounts(device.id).await?.len();
                 println!(
                     "approved device {:?} (id {}, linked_accounts={})",
-                    device.name,
-                    device.id,
-                    target_accounts.len()
+                    device.name, device.id, linked_accounts
                 );
                 Ok(())
             }
