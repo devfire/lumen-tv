@@ -1,10 +1,19 @@
 //! Periodic and on-demand background sync worker (+ periodic cache janitor).
 //!
 //! Design (PLAN.md §Architecture & §Implementation order Step 6):
-//! - Per-account async lock (`tokio::sync::Mutex`) prevents overlapping syncs
-//!   for the same account whether triggered periodically or via the admin UI.
-//! - Concurrency across accounts is bounded by a semaphore whose permit is
-//!   acquired *before* spawning (`rust-advanced-patterns` #5).
+//! - Per-account async lock (`tokio::sync::Mutex`) is acquired *before*
+//!   spawning, preventing overlapping syncs for the same account and strictly
+//!   bounding spawned sync tasks to at most one per linked account.
+//! - Concurrency across accounts is bounded by a semaphore (`MAX_CONCURRENT_SYNCS`).
+//!   Single-account on-demand triggers acquire a permit non-blockingly (returning
+//!   [`TriggerOutcome::Busy`] when saturated), while batch/periodic dispatches
+//!   acquire immediately up to the cap and allow remaining locked accounts to wait
+//!   cancellably for a permit so accounts beyond `MAX_CONCURRENT_SYNCS` are never
+//!   starved.
+//! - Periodic scheduler and cache janitor tasks hold only a `Weak` reference to
+//!   worker internals (never a strong `Arc` across `.await`) so dropping a
+//!   [`SyncWorker`] without calling [`SyncWorker::shutdown_until`] breaks cleanly
+//!   and lets `JoinSet`'s abort-on-drop fire.
 //! - Periodic ticks sleep with cancellable jitter (`tokio::select!` against
 //!   the shared [`CancellationToken`]) so shutdown is never delayed by a sleep.
 //! - All background tasks (scheduler, per-account sync runs, optional cache
@@ -12,7 +21,7 @@
 //!   [`JoinError`] and shutdown drains cleanly under a shared deadline before
 //!   aborting as a last resort (`rust-resilient-services` #8).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 use crate::cache::PassThroughCache;
 use crate::crypto::MasterKey;
 use crate::db::Db;
-use crate::db::accounts::AccountStatus;
+use crate::db::accounts::{Account, AccountStatus};
 use crate::error::{AppError, AppResult};
 use crate::providers::google::api::GoogleApi;
 use crate::providers::google::auth::{AccountAuth, GoogleAuth};
@@ -33,7 +42,7 @@ use crate::providers::google::sync::{
     GoogleLibrary, SyncReport, sync_account_lifecycle, sync_account_with_cancel,
 };
 
-/// Maximum simultaneous account sync tasks (permit acquired before spawn).
+/// Maximum simultaneous account sync tasks.
 const MAX_CONCURRENT_SYNCS: usize = 4;
 /// Upper bound on periodic sync jitter (PLAN.md: interval + jitter).
 const MAX_JITTER: Duration = Duration::from_secs(300);
@@ -161,6 +170,16 @@ enum WorkerTaskKind {
     AccountSync { account_id: i64 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermitAcquisition {
+    /// Fail fast with [`TriggerOutcome::Busy`] when all permits are in use.
+    Immediate,
+    /// Acquire immediately if a permit is free; otherwise keep the per-account
+    /// lock and wait cancellably inside the task so batch/periodic syncs never
+    /// starve accounts beyond `MAX_CONCURRENT_SYNCS`.
+    Wait,
+}
+
 struct Inner {
     db: Db,
     syncer: Arc<dyn AccountSyncer>,
@@ -178,6 +197,12 @@ struct Inner {
     panicked_tasks: AtomicUsize,
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
 impl Inner {
     fn lock_for_account(&self, account_id: i64) -> AppResult<Arc<tokio::sync::Mutex<()>>> {
         let mut map = self
@@ -188,6 +213,39 @@ impl Inner {
             map.entry(account_id)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         ))
+    }
+
+    /// Remove idle lock entries for accounts no longer present in `existing_ids`.
+    /// Entries with another live `Arc` handle (or currently locked) are retained
+    /// until their active task finishes so lock identity is never split.
+    fn prune_account_locks(&self, existing_ids: &HashSet<i64>) {
+        let Ok(mut map) = self.account_locks.lock() else {
+            return;
+        };
+        map.retain(|id, lock| {
+            existing_ids.contains(id) || Arc::strong_count(lock) > 1 || lock.try_lock().is_err()
+        });
+    }
+
+    fn remove_idle_account_lock(&self, account_id: i64) {
+        let Ok(mut map) = self.account_locks.lock() else {
+            return;
+        };
+        if map
+            .get(&account_id)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1 && lock.try_lock().is_ok())
+        {
+            map.remove(&account_id);
+        }
+    }
+
+    fn in_flight_account_ids(&self) -> Vec<i64> {
+        let Ok(map) = self.account_locks.lock() else {
+            return Vec::new();
+        };
+        map.iter()
+            .filter_map(|(&id, lock)| lock.try_lock().is_err().then_some(id))
+            .collect()
     }
 
     fn observe_join_result(
@@ -258,7 +316,11 @@ impl Inner {
         self.interval.saturating_add(self.jitter.jitter(max_jitter))
     }
 
-    fn try_spawn_account_sync(self: &Arc<Self>, account_id: i64) -> AppResult<TriggerOutcome> {
+    fn spawn_account_sync(
+        &self,
+        account_id: i64,
+        mode: PermitAcquisition,
+    ) -> AppResult<TriggerOutcome> {
         if self.shutdown.is_cancelled() {
             return Ok(TriggerOutcome::ShuttingDown);
         }
@@ -266,15 +328,30 @@ impl Inner {
         let Ok(acct_guard) = acct_lock.try_lock_owned() else {
             return Ok(TriggerOutcome::AlreadyRunning);
         };
-        let Ok(permit) = Arc::clone(&self.concurrency_sem).try_acquire_owned() else {
-            drop(acct_guard);
-            return Ok(TriggerOutcome::Busy);
+        let initial_permit = match Arc::clone(&self.concurrency_sem).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => match mode {
+                PermitAcquisition::Immediate => {
+                    drop(acct_guard);
+                    return Ok(TriggerOutcome::Busy);
+                }
+                PermitAcquisition::Wait => None,
+            },
         };
 
-        let inner = Arc::clone(self);
+        let syncer = Arc::clone(&self.syncer);
+        let concurrency_sem = Arc::clone(&self.concurrency_sem);
         let cancel = self.shutdown.child_token();
         let spawned = self.spawn_tracked(async move {
-            run_account_sync_task(inner, account_id, acct_guard, permit, cancel).await
+            run_account_sync_task(
+                syncer,
+                concurrency_sem,
+                account_id,
+                acct_guard,
+                initial_permit,
+                cancel,
+            )
+            .await
         });
         if spawned {
             Ok(TriggerOutcome::Started)
@@ -282,17 +359,68 @@ impl Inner {
             Ok(TriggerOutcome::ShuttingDown)
         }
     }
+
+    fn dispatch_eligible_accounts(&self, accounts: &[Account]) -> AppResult<TriggerAllSummary> {
+        let mut summary = TriggerAllSummary::default();
+        if self.shutdown.is_cancelled() {
+            summary.shutting_down = true;
+            return Ok(summary);
+        }
+        let existing_ids: HashSet<i64> = accounts.iter().map(|a| a.id).collect();
+        self.prune_account_locks(&existing_ids);
+
+        for account in accounts {
+            if account.status == AccountStatus::NeedsRelink {
+                summary.skipped_needs_relink += 1;
+                continue;
+            }
+            match self.spawn_account_sync(account.id, PermitAcquisition::Wait)? {
+                TriggerOutcome::Started => summary.started += 1,
+                TriggerOutcome::AlreadyRunning => summary.already_running += 1,
+                TriggerOutcome::Busy => summary.busy += 1,
+                TriggerOutcome::ShuttingDown => {
+                    summary.shutting_down = true;
+                    break;
+                }
+            }
+        }
+        Ok(summary)
+    }
 }
 
 async fn run_account_sync_task(
-    inner: Arc<Inner>,
+    syncer: Arc<dyn AccountSyncer>,
+    concurrency_sem: Arc<Semaphore>,
     account_id: i64,
     _acct_guard: OwnedMutexGuard<()>,
-    _permit: OwnedSemaphorePermit,
+    initial_permit: Option<OwnedSemaphorePermit>,
     cancel: CancellationToken,
 ) -> WorkerTaskKind {
+    let _permit = match initial_permit {
+        Some(permit) => permit,
+        None => {
+            tracing::debug!(
+                account_id,
+                "background library sync waiting for concurrency permit"
+            );
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    tracing::debug!(
+                        account_id,
+                        "queued background library sync cancelled before start"
+                    );
+                    return WorkerTaskKind::AccountSync { account_id };
+                }
+                res = concurrency_sem.acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => return WorkerTaskKind::AccountSync { account_id },
+                }
+            }
+        }
+    };
     tracing::info!(account_id, "starting background library sync");
-    match inner.syncer.sync_account(account_id, cancel).await {
+    match syncer.sync_account(account_id, cancel).await {
         Ok(report) => {
             tracing::info!(
                 account_id,
@@ -362,22 +490,49 @@ impl SyncWorker {
         {
             return;
         }
-        let inner = Arc::clone(&self.inner);
-        let worker = self.clone();
+        let weak = Arc::downgrade(&self.inner);
+        let shutdown = self.inner.shutdown.clone();
         if !self.inner.spawn_tracked(async move {
             loop {
+                let Some(inner) = weak.upgrade() else {
+                    tracing::debug!("periodic sync scheduler exiting: worker dropped");
+                    break;
+                };
                 let delay = inner.next_sleep_duration();
+                // Drop strong Arc before awaiting so dropping SyncWorker breaks
+                // cleanly with no Inner -> JoinSet -> task -> Arc<Inner> cycle.
+                drop(inner);
+
                 tokio::select! {
-                    () = inner.shutdown.cancelled() => {
+                    biased;
+                    () = shutdown.cancelled() => {
                         tracing::debug!("periodic sync scheduler exiting on shutdown");
                         break;
                     }
                     () = tokio::time::sleep(delay) => {}
                 }
-                if inner.shutdown.is_cancelled() {
+                if shutdown.is_cancelled() {
                     break;
                 }
-                match worker.trigger_all_eligible().await {
+                let db = {
+                    let Some(inner) = weak.upgrade() else {
+                        tracing::debug!("periodic sync scheduler exiting: worker dropped");
+                        break;
+                    };
+                    inner.db.clone()
+                };
+                let accounts = match db.list_accounts().await {
+                    Ok(accounts) => accounts,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "periodic sync tick failed to list accounts");
+                        continue;
+                    }
+                };
+                let Some(inner) = weak.upgrade() else {
+                    tracing::debug!("periodic sync scheduler exiting: worker dropped");
+                    break;
+                };
+                match inner.dispatch_eligible_accounts(&accounts) {
                     Ok(summary) => {
                         tracing::debug!(
                             started = summary.started,
@@ -388,7 +543,7 @@ impl SyncWorker {
                         );
                     }
                     Err(err) => {
-                        tracing::warn!(error = %err, "periodic sync tick failed to list accounts");
+                        tracing::warn!(error = %err, "periodic sync tick failed to dispatch");
                     }
                 }
             }
@@ -410,17 +565,23 @@ impl SyncWorker {
             return;
         }
         let interval = interval.max(Duration::from_secs(1));
-        let inner = Arc::clone(&self.inner);
+        let weak = Arc::downgrade(&self.inner);
+        let shutdown = self.inner.shutdown.clone();
         if !self.inner.spawn_tracked(async move {
             loop {
+                if weak.strong_count() == 0 {
+                    tracing::debug!("periodic cache janitor exiting: worker dropped");
+                    break;
+                }
                 tokio::select! {
-                    () = inner.shutdown.cancelled() => {
+                    biased;
+                    () = shutdown.cancelled() => {
                         tracing::debug!("periodic cache janitor exiting on shutdown");
                         break;
                     }
                     () = tokio::time::sleep(interval) => {}
                 }
-                if inner.shutdown.is_cancelled() {
+                if shutdown.is_cancelled() || weak.strong_count() == 0 {
                     break;
                 }
                 match cache.gc().await {
@@ -453,36 +614,29 @@ impl SyncWorker {
             return Ok(TriggerOutcome::ShuttingDown);
         }
         if self.inner.db.get_account(account_id).await?.is_none() {
+            self.inner.remove_idle_account_lock(account_id);
             return Err(AppError::NotFound);
         }
-        self.inner.try_spawn_account_sync(account_id)
+        self.inner
+            .spawn_account_sync(account_id, PermitAcquisition::Immediate)
     }
 
-    /// Trigger an immediate background sync for every linked account whose
-    /// status is not `needs_relink`.
+    /// Trigger a background sync for every linked account whose status is not
+    /// `needs_relink`. Up to `MAX_CONCURRENT_SYNCS` run concurrently; any
+    /// additional eligible accounts hold their per-account lock and wait
+    /// cancellably for a semaphore permit so none are starved.
     pub async fn trigger_all_eligible(&self) -> AppResult<TriggerAllSummary> {
-        let mut summary = TriggerAllSummary::default();
         if self.inner.shutdown.is_cancelled() {
-            summary.shutting_down = true;
-            return Ok(summary);
+            return Ok(TriggerAllSummary {
+                started: 0,
+                already_running: 0,
+                skipped_needs_relink: 0,
+                busy: 0,
+                shutting_down: true,
+            });
         }
         let accounts = self.inner.db.list_accounts().await?;
-        for account in accounts {
-            if account.status == AccountStatus::NeedsRelink {
-                summary.skipped_needs_relink += 1;
-                continue;
-            }
-            match self.inner.try_spawn_account_sync(account.id)? {
-                TriggerOutcome::Started => summary.started += 1,
-                TriggerOutcome::AlreadyRunning => summary.already_running += 1,
-                TriggerOutcome::Busy => summary.busy += 1,
-                TriggerOutcome::ShuttingDown => {
-                    summary.shutting_down = true;
-                    break;
-                }
-            }
-        }
-        Ok(summary)
+        self.inner.dispatch_eligible_accounts(&accounts)
     }
 
     /// True if `account_id` currently has an active sync holding its per-account lock.
@@ -529,6 +683,7 @@ impl SyncWorker {
                 Ok(None) => break,
                 Err(_) => {
                     report.timed_out = true;
+                    let aborted_accounts = self.inner.in_flight_account_ids();
                     tracing::warn!(
                         remaining_tasks = set.len(),
                         "sync worker shutdown drain deadline expired; aborting remaining tasks"
@@ -536,6 +691,20 @@ impl SyncWorker {
                     set.abort_all();
                     while let Some(res) = set.join_next().await {
                         self.inner.observe_join_result(res, Some(&mut report));
+                    }
+                    for account_id in aborted_accounts {
+                        if let Err(err) = self
+                            .inner
+                            .db
+                            .reset_account_status_if_syncing(account_id)
+                            .await
+                        {
+                            tracing::warn!(
+                                account_id,
+                                error = %err,
+                                "failed to reset stale syncing status after task abort"
+                            );
+                        }
                     }
                     break;
                 }
@@ -836,5 +1005,390 @@ mod tests {
         assert!(!report.timed_out);
         assert_eq!(report.panicked, 1);
         assert_eq!(worker.panicked_task_count(), 1);
+    }
+
+    struct BatchGatedSyncer {
+        started: Notify,
+        release_open: AtomicBool,
+        release: Notify,
+        active: AtomicUsize,
+        max_concurrent: AtomicUsize,
+        synced: Mutex<Vec<i64>>,
+        completed: Notify,
+    }
+
+    impl BatchGatedSyncer {
+        fn new() -> Self {
+            Self {
+                started: Notify::new(),
+                release_open: AtomicBool::new(false),
+                release: Notify::new(),
+                active: AtomicUsize::new(0),
+                max_concurrent: AtomicUsize::new(0),
+                synced: Mutex::new(Vec::new()),
+                completed: Notify::new(),
+            }
+        }
+
+        fn open_gate(&self) {
+            self.release_open.store(true, Ordering::SeqCst);
+            self.release.notify_waiters();
+        }
+
+        fn synced_ids(&self) -> Vec<i64> {
+            self.synced.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl AccountSyncer for BatchGatedSyncer {
+        async fn sync_account(
+            &self,
+            account_id: i64,
+            cancel: CancellationToken,
+        ) -> AppResult<SyncReport> {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+            self.started.notify_waiters();
+            while !self.release_open.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+                tokio::select! {
+                    () = self.release.notified() => {}
+                    () = cancel.cancelled() => break,
+                }
+            }
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            self.synced.lock().expect("lock").push(account_id);
+            self.completed.notify_waiters();
+            Ok(SyncReport::default())
+        }
+    }
+
+    struct StatusHangingSyncer {
+        db: Db,
+        started: Notify,
+    }
+
+    #[async_trait]
+    impl AccountSyncer for StatusHangingSyncer {
+        async fn sync_account(
+            &self,
+            account_id: i64,
+            _cancel: CancellationToken,
+        ) -> AppResult<SyncReport> {
+            self.db
+                .set_account_status(account_id, AccountStatus::Syncing)
+                .await?;
+            self.started.notify_waiters();
+            std::future::pending::<()>().await;
+            Ok(SyncReport::default())
+        }
+    }
+
+    struct NoopOrigin;
+
+    #[async_trait]
+    impl crate::providers::ImageOrigin for NoopOrigin {
+        async fn fetch_image(
+            &self,
+            _item: &crate::providers::MediaRef,
+            _size: crate::providers::SizeBucket,
+            _max_bytes: u64,
+            _out: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+        ) -> Result<crate::providers::FetchMeta, crate::providers::OriginError> {
+            Err(crate::providers::OriginError::Upstream(
+                "unused in test".to_string(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn periodic_tick_syncs_all_accounts_beyond_concurrency_cap_without_starvation() {
+        let (db, ids) = seed_db(6).await;
+        assert!(ids.len() > MAX_CONCURRENT_SYNCS);
+
+        tokio::time::pause();
+
+        let syncer = Arc::new(BatchGatedSyncer::new());
+        let worker = SyncWorker::with_jitter(
+            db,
+            syncer.clone(),
+            Duration::from_secs(60),
+            Arc::new(FixedJitter(Duration::ZERO)),
+        );
+        worker.start_periodic();
+        // Let the spawned scheduler task run to its first sleep(60s) at T=0
+        // before advancing paused time.
+        tokio::task::yield_now().await;
+
+        // Advance one periodic tick, then resume real time immediately so
+        // paused-time auto-advance cannot trip sqlx's acquire timeout under load
+        // while the scheduler queries SQLite or arms its next 60s sleep.
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+        while syncer.active.load(Ordering::SeqCst) < MAX_CONCURRENT_SYNCS {
+            syncer.started.notified().await;
+        }
+        tokio::task::yield_now().await;
+
+        assert_eq!(syncer.active.load(Ordering::SeqCst), MAX_CONCURRENT_SYNCS);
+        assert_eq!(
+            syncer.max_concurrent.load(Ordering::SeqCst),
+            MAX_CONCURRENT_SYNCS
+        );
+        // Every eligible account is locked (running or queued), so duplicate
+        // triggers are rejected as AlreadyRunning.
+        for &id in &ids {
+            assert!(worker.is_account_syncing(id));
+            assert_eq!(
+                worker.trigger_account(id).await.expect("dup trigger"),
+                TriggerOutcome::AlreadyRunning
+            );
+        }
+
+        // Release the gate: accounts 5..=6 must acquire permits and complete
+        // within the same single tick without exceeding MAX_CONCURRENT_SYNCS.
+        syncer.open_gate();
+        while syncer.synced_ids().len() < ids.len() {
+            syncer.completed.notified().await;
+        }
+
+        let report = worker
+            .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await;
+        assert!(!report.timed_out);
+        assert_eq!(report.panicked, 0);
+        assert_eq!(
+            syncer.max_concurrent.load(Ordering::SeqCst),
+            MAX_CONCURRENT_SYNCS
+        );
+
+        let mut synced = syncer.synced_ids();
+        synced.sort_unstable();
+        assert_eq!(synced, ids);
+    }
+
+    #[tokio::test]
+    async fn queued_syncs_cancel_cleanly_on_shutdown_without_invoking_syncer() {
+        let (db, ids) = seed_db(6).await;
+        let syncer = Arc::new(BatchGatedSyncer::new());
+        let worker = SyncWorker::with_jitter(
+            db,
+            syncer.clone(),
+            Duration::from_secs(60),
+            Arc::new(FixedJitter(Duration::ZERO)),
+        );
+
+        let summary = worker.trigger_all_eligible().await.expect("trigger all");
+        assert_eq!(summary.started, 6);
+        assert_eq!(summary.busy, 0);
+
+        while syncer.active.load(Ordering::SeqCst) < MAX_CONCURRENT_SYNCS {
+            syncer.started.notified().await;
+        }
+        tokio::task::yield_now().await;
+
+        // Shutdown while the first 4 are running and the last 2 are waiting
+        // for semaphore permits: the queued 2 must exit without ever starting.
+        let report = worker
+            .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await;
+        assert!(!report.timed_out);
+        assert_eq!(report.panicked, 0);
+        assert_eq!(syncer.synced_ids().len(), MAX_CONCURRENT_SYNCS);
+        for &id in &ids {
+            assert!(!worker.is_account_syncing(id));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_worker_without_shutdown_breaks_scheduler_and_janitor_cycles() {
+        let (db, _ids) = seed_db(1).await;
+        let cache_dir =
+            std::env::temp_dir().join(format!("lumen-sync-worker-drop-{}", std::process::id()));
+        let cache = PassThroughCache::new(
+            db.clone(),
+            Arc::new(NoopOrigin),
+            cache_dir,
+            crate::config::CacheConfig::default(),
+        );
+
+        tokio::time::pause();
+
+        let syncer = Arc::new(CountingSyncer::new());
+        let worker = SyncWorker::with_jitter(
+            db,
+            syncer.clone(),
+            Duration::from_secs(60),
+            Arc::new(FixedJitter(Duration::ZERO)),
+        );
+        worker.start_periodic();
+        worker.start_cache_janitor(cache, Duration::from_secs(60));
+
+        // Neither the scheduler nor the cache janitor may retain a strong
+        // Arc<Inner>; only `worker` itself owns one.
+        let weak = Arc::downgrade(&worker.inner);
+        assert_eq!(Arc::strong_count(&worker.inner), 1);
+
+        drop(worker);
+        assert!(
+            weak.upgrade().is_none(),
+            "Inner must drop immediately when SyncWorker is dropped without shutdown_until"
+        );
+
+        // Advancing well past the periodic interval must never fire a tick.
+        tokio::time::advance(Duration::from_secs(600)).await;
+        tokio::task::yield_now().await;
+        assert!(syncer.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_abort_resets_stale_syncing_status_without_touching_needs_relink() {
+        let (db, ids) = seed_db(2).await;
+        db.set_account_status(ids[1], AccountStatus::NeedsRelink)
+            .await
+            .expect("mark relink");
+
+        let syncer = Arc::new(StatusHangingSyncer {
+            db: db.clone(),
+            started: Notify::new(),
+        });
+        let worker = SyncWorker::with_jitter(
+            db.clone(),
+            syncer.clone(),
+            Duration::from_secs(60),
+            Arc::new(FixedJitter(Duration::ZERO)),
+        );
+
+        let started = syncer.started.notified();
+        assert_eq!(
+            worker.trigger_account(ids[0]).await.expect("trigger"),
+            TriggerOutcome::Started
+        );
+        started.await;
+        assert_eq!(
+            db.get_account(ids[0])
+                .await
+                .expect("get")
+                .expect("some")
+                .status,
+            AccountStatus::Syncing
+        );
+
+        tokio::time::pause();
+        let report = worker
+            .shutdown_until(tokio::time::Instant::now() + Duration::from_millis(200))
+            .await;
+        assert!(report.timed_out);
+        assert_eq!(report.aborted, 1);
+
+        // Aborted account must not remain stuck in `syncing`, while an
+        // unrelated `needs_relink` account stays `needs_relink`.
+        assert_eq!(
+            db.get_account(ids[0])
+                .await
+                .expect("get")
+                .expect("some")
+                .status,
+            AccountStatus::Ok
+        );
+        assert_eq!(
+            db.get_account(ids[1])
+                .await
+                .expect("get")
+                .expect("some")
+                .status,
+            AccountStatus::NeedsRelink
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_account_locks_are_pruned_on_dispatch_and_not_found() {
+        let (db, ids) = seed_db(2).await;
+        let syncer = Arc::new(CountingSyncer::new());
+        let worker = SyncWorker::with_jitter(
+            db.clone(),
+            syncer.clone(),
+            Duration::from_secs(60),
+            Arc::new(FixedJitter(Duration::ZERO)),
+        );
+
+        let summary = worker.trigger_all_eligible().await.expect("trigger all");
+        assert_eq!(summary.started, 2);
+        while syncer.calls().len() < 2 {
+            syncer.notify.notified().await;
+        }
+        for &id in &ids {
+            while worker.is_account_syncing(id) {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert_eq!(worker.inner.account_locks.lock().expect("lock").len(), 2);
+
+        // Delete account 1 from DB; next trigger_all_eligible prunes its lock.
+        sqlx::query("DELETE FROM accounts WHERE id = ?")
+            .bind(ids[1])
+            .execute(db.pool())
+            .await
+            .expect("delete account 1");
+
+        let summary2 = worker.trigger_all_eligible().await.expect("trigger again");
+        assert_eq!(summary2.started, 1);
+        while syncer.calls().len() < 3 {
+            syncer.notify.notified().await;
+        }
+        while worker.is_account_syncing(ids[0]) {
+            tokio::task::yield_now().await;
+        }
+        {
+            let locks = worker.inner.account_locks.lock().expect("lock");
+            assert!(locks.contains_key(&ids[0]));
+            assert!(!locks.contains_key(&ids[1]));
+        }
+
+        // Delete account 0; trigger_account returns NotFound and prunes its lock.
+        sqlx::query("DELETE FROM accounts WHERE id = ?")
+            .bind(ids[0])
+            .execute(db.pool())
+            .await
+            .expect("delete account 0");
+        let err = worker
+            .trigger_account(ids[0])
+            .await
+            .expect_err("deleted account must return NotFound");
+        assert!(matches!(err, AppError::NotFound));
+        assert!(worker.inner.account_locks.lock().expect("lock").is_empty());
+
+        // Single-account on-demand trigger still fails fast with Busy when all
+        // MAX_CONCURRENT_SYNCS permits are occupied.
+        let (busy_db, busy_ids) = seed_db(MAX_CONCURRENT_SYNCS + 1).await;
+        let busy_syncer = Arc::new(BatchGatedSyncer::new());
+        let busy_worker = SyncWorker::with_jitter(
+            busy_db,
+            busy_syncer.clone(),
+            Duration::from_secs(60),
+            Arc::new(FixedJitter(Duration::ZERO)),
+        );
+        for &id in &busy_ids[..MAX_CONCURRENT_SYNCS] {
+            assert_eq!(
+                busy_worker.trigger_account(id).await.expect("trigger"),
+                TriggerOutcome::Started
+            );
+        }
+        assert_eq!(
+            busy_worker
+                .trigger_account(busy_ids[MAX_CONCURRENT_SYNCS])
+                .await
+                .expect("busy trigger"),
+            TriggerOutcome::Busy
+        );
+        let busy_report = busy_worker
+            .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await;
+        assert!(!busy_report.timed_out);
+
+        let report = worker
+            .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await;
+        assert!(!report.timed_out);
     }
 }

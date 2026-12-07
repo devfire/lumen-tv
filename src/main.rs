@@ -182,6 +182,13 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             )?);
             let db = Db::open(&cfg.db_path()).await?;
             db.migrate().await?;
+            let reset_syncing = db.reset_stale_syncing_accounts().await?;
+            if reset_syncing > 0 {
+                tracing::warn!(
+                    reset_accounts = reset_syncing,
+                    "reset stale syncing account status(es) to ok on startup"
+                );
+            }
             let auth = GoogleAuth::new()?;
             let api = GoogleApi::new()?;
             let origin = Arc::new(GoogleImageOrigin::new(

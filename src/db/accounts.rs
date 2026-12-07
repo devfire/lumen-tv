@@ -236,6 +236,31 @@ impl Db {
         Ok(())
     }
 
+    /// Reset any accounts left in [`AccountStatus::Syncing`] (for example after
+    /// a crash, hard kill, or aborted shutdown drain) back to
+    /// [`AccountStatus::Ok`]. Leaves `ok` and `needs_relink` untouched.
+    pub async fn reset_stale_syncing_accounts(&self) -> AppResult<u64> {
+        let res = sqlx::query("UPDATE accounts SET status = ? WHERE status = ?")
+            .bind(AccountStatus::Ok.as_str())
+            .bind(AccountStatus::Syncing.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Reset a single account from [`AccountStatus::Syncing`] back to
+    /// [`AccountStatus::Ok`], leaving `ok` and `needs_relink` untouched.
+    /// Returns `true` if the row was updated.
+    pub async fn reset_account_status_if_syncing(&self, account_id: i64) -> AppResult<bool> {
+        let res = sqlx::query("UPDATE accounts SET status = ? WHERE id = ? AND status = ?")
+            .bind(AccountStatus::Ok.as_str())
+            .bind(account_id)
+            .bind(AccountStatus::Syncing.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// Dashboard overview joining each account with its `sync_state` and media
     /// item count.
     pub async fn list_account_dashboard(&self) -> AppResult<Vec<AccountDashboardRow>> {
@@ -467,5 +492,87 @@ mod tests {
         }
         let err = "bogus".parse::<AccountStatus>().expect_err("unknown status");
         assert!(matches!(err, AppError::Internal(_)));
+    }
+
+    #[tokio::test]
+    async fn reset_stale_syncing_accounts_resets_only_syncing_rows() {
+        let (db, key) = test_db().await;
+        let ok_acct = db
+            .upsert_google_account(&key, "ok@b.c", &SecretText::new("m1"), "android-1")
+            .await
+            .expect("ok");
+        let syncing_acct = db
+            .upsert_google_account(&key, "syncing@b.c", &SecretText::new("m2"), "android-2")
+            .await
+            .expect("syncing");
+        let relink_acct = db
+            .upsert_google_account(&key, "relink@b.c", &SecretText::new("m3"), "android-3")
+            .await
+            .expect("relink");
+
+        db.set_account_status(syncing_acct.id, AccountStatus::Syncing)
+            .await
+            .expect("set syncing");
+        db.set_account_status(relink_acct.id, AccountStatus::NeedsRelink)
+            .await
+            .expect("set relink");
+
+        assert_eq!(db.reset_stale_syncing_accounts().await.expect("reset"), 1);
+        assert_eq!(
+            db.get_account(ok_acct.id)
+                .await
+                .expect("get")
+                .expect("some")
+                .status,
+            AccountStatus::Ok
+        );
+        assert_eq!(
+            db.get_account(syncing_acct.id)
+                .await
+                .expect("get")
+                .expect("some")
+                .status,
+            AccountStatus::Ok
+        );
+        assert_eq!(
+            db.get_account(relink_acct.id)
+                .await
+                .expect("get")
+                .expect("some")
+                .status,
+            AccountStatus::NeedsRelink
+        );
+        assert_eq!(
+            db.reset_stale_syncing_accounts().await.expect("idempotent"),
+            0
+        );
+
+        // Single-account helper only updates rows currently in `syncing`.
+        db.set_account_status(syncing_acct.id, AccountStatus::Syncing)
+            .await
+            .expect("set syncing again");
+        assert!(
+            db.reset_account_status_if_syncing(syncing_acct.id)
+                .await
+                .expect("reset single")
+        );
+        assert!(
+            !db.reset_account_status_if_syncing(ok_acct.id)
+                .await
+                .expect("ok untouched")
+        );
+        assert!(
+            !db.reset_account_status_if_syncing(relink_acct.id)
+                .await
+                .expect("relink untouched")
+        );
+        assert_eq!(
+            db.get_account(relink_acct.id)
+                .await
+                .expect("get")
+                .expect("some")
+                .status,
+            AccountStatus::NeedsRelink
+        );
     }
 }
