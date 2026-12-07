@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlx::Row;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::providers::google::parse::MediaItem;
 
 use super::Db;
@@ -47,7 +47,10 @@ impl SyncState {
             Self::Initializing {
                 resume_token,
                 pending_sync_token,
-            } => (pending_sync_token.as_deref(), Some(resume_token.as_str())),
+            } => (
+                pending_sync_token.as_deref().filter(|s| !s.is_empty()),
+                Some(resume_token.as_str()),
+            ),
             Self::Ready { sync_token } => (Some(sync_token.as_str()), None),
         }
     }
@@ -78,20 +81,35 @@ impl Db {
         let Some(row) = row else {
             return Ok(SyncState::Uninitialized);
         };
-        let status: String = row.get("status");
-        let sync_token: Option<String> = row.get("sync_token");
-        let resume_token: Option<String> = row.get("resume_token");
-        Ok(match status.as_str() {
-            "initializing" => SyncState::Initializing {
-                resume_token: resume_token.unwrap_or_default(),
-                pending_sync_token: sync_token.filter(|s| !s.is_empty()),
-            },
-            "ready" => SyncState::Ready {
-                sync_token: sync_token.unwrap_or_default(),
-            },
-            "needs_resync" => SyncState::NeedsResync,
-            _ => SyncState::Uninitialized,
-        })
+        let status: String = row.try_get("status")?;
+        let sync_token: Option<String> = row.try_get("sync_token")?;
+        let resume_token: Option<String> = row.try_get("resume_token")?;
+        match status.as_str() {
+            "uninitialized" => Ok(SyncState::Uninitialized),
+            "initializing" => {
+                let resume_token = resume_token.filter(|s| !s.is_empty()).ok_or_else(|| {
+                    AppError::Internal(format!(
+                        "corrupt sync_state for account {account_id}: status 'initializing' missing resume_token"
+                    ))
+                })?;
+                Ok(SyncState::Initializing {
+                    resume_token,
+                    pending_sync_token: sync_token.filter(|s| !s.is_empty()),
+                })
+            }
+            "ready" => {
+                let sync_token = sync_token.filter(|s| !s.is_empty()).ok_or_else(|| {
+                    AppError::Internal(format!(
+                        "corrupt sync_state for account {account_id}: status 'ready' missing sync_token"
+                    ))
+                })?;
+                Ok(SyncState::Ready { sync_token })
+            }
+            "needs_resync" => Ok(SyncState::NeedsResync),
+            other => Err(AppError::Internal(format!(
+                "corrupt sync_state for account {account_id}: unknown status '{other}'"
+            ))),
+        }
     }
 
     /// Apply one fetched page and advance the state, atomically.
@@ -102,6 +120,23 @@ impl Db {
         deletions: &[String],
         next: &SyncState,
     ) -> AppResult<()> {
+        match next {
+            SyncState::Ready { sync_token } if sync_token.is_empty() => {
+                return Err(AppError::Internal(
+                    "cannot persist sync_state 'ready' with empty sync_token".to_string(),
+                ));
+            }
+            SyncState::Initializing { resume_token, .. } if resume_token.is_empty() => {
+                return Err(AppError::Internal(
+                    "cannot persist sync_state 'initializing' with empty resume_token".to_string(),
+                ));
+            }
+            SyncState::Uninitialized
+            | SyncState::Initializing { .. }
+            | SyncState::Ready { .. }
+            | SyncState::NeedsResync => {}
+        }
+
         let mut tx = self.pool.begin().await?;
 
         for item in items {
@@ -270,5 +305,122 @@ mod tests {
                 sync_token: "S1".to_string()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn load_sync_state_rejects_missing_tokens_and_unknown_status() {
+        let (db, id) = test_db().await;
+
+        // Missing row -> Uninitialized.
+        assert_eq!(
+            db.load_sync_state(id).await.expect("missing"),
+            SyncState::Uninitialized
+        );
+
+        // Explicit uninitialized and needs_resync rows succeed.
+        for (status, expected) in [
+            ("uninitialized", SyncState::Uninitialized),
+            ("needs_resync", SyncState::NeedsResync),
+        ] {
+            sqlx::query(
+                "INSERT INTO sync_state (account_id, status, sync_token, resume_token) \
+                 VALUES (?, ?, NULL, NULL) \
+                 ON CONFLICT (account_id) DO UPDATE SET \
+                     status = excluded.status, sync_token = NULL, resume_token = NULL",
+            )
+            .bind(id)
+            .bind(status)
+            .execute(db.pool())
+            .await
+            .expect("seed status");
+            assert_eq!(db.load_sync_state(id).await.expect(status), expected);
+        }
+
+        // 'ready' with NULL or empty sync_token is rejected.
+        for bad_token in [None, Some("")] {
+            sqlx::query(
+                "UPDATE sync_state SET status = 'ready', sync_token = ?, resume_token = NULL \
+                 WHERE account_id = ?",
+            )
+            .bind(bad_token)
+            .bind(id)
+            .execute(db.pool())
+            .await
+            .expect("seed bad ready");
+            let err = db
+                .load_sync_state(id)
+                .await
+                .expect_err("ready without sync_token must fail");
+            assert!(err.to_string().contains("missing sync_token"), "{err}");
+        }
+
+        // 'initializing' with NULL or empty resume_token is rejected.
+        for bad_token in [None, Some("")] {
+            sqlx::query(
+                "UPDATE sync_state SET status = 'initializing', sync_token = 'S1', resume_token = ? \
+                 WHERE account_id = ?",
+            )
+            .bind(bad_token)
+            .bind(id)
+            .execute(db.pool())
+            .await
+            .expect("seed bad initializing");
+            let err = db
+                .load_sync_state(id)
+                .await
+                .expect_err("initializing without resume_token must fail");
+            assert!(err.to_string().contains("missing resume_token"), "{err}");
+        }
+
+        // Unknown status (bypassing SQLite CHECK) surfaces an error instead of falling back.
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(db.pool())
+            .await
+            .expect("disable check");
+        sqlx::query("UPDATE sync_state SET status = 'bogus' WHERE account_id = ?")
+            .bind(id)
+            .execute(db.pool())
+            .await
+            .expect("seed bogus status");
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(db.pool())
+            .await
+            .expect("enable check");
+        let err = db
+            .load_sync_state(id)
+            .await
+            .expect_err("unknown status must fail");
+        assert!(err.to_string().contains("unknown status"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn apply_sync_page_rejects_empty_required_tokens() {
+        let (db, id) = test_db().await;
+        let err = db
+            .apply_sync_page(
+                id,
+                &[],
+                &[],
+                &SyncState::Ready {
+                    sync_token: String::new(),
+                },
+            )
+            .await
+            .expect_err("empty ready sync_token must fail");
+        assert!(err.to_string().contains("empty sync_token"), "{err}");
+
+        let err = db
+            .apply_sync_page(
+                id,
+                &[],
+                &[],
+                &SyncState::Initializing {
+                    resume_token: String::new(),
+                    pending_sync_token: Some("S1".to_string()),
+                },
+            )
+            .await
+            .expect_err("empty initializing resume_token must fail");
+        assert!(err.to_string().contains("empty resume_token"), "{err}");
     }
 }

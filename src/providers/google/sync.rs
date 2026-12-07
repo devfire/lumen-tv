@@ -7,6 +7,8 @@
 //! cycle claims more data (`trigger_next`) but the sync token did not
 //! change.
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 
 use crate::db::Db;
@@ -140,31 +142,28 @@ impl Ctx<'_> {
         mut resume: String,
         mut pending_sync: Option<String>,
     ) -> AppResult<()> {
+        let mut seen_resumes = HashSet::new();
         if fresh {
             self.check_page_budget()?;
             let page = self.source.state("").await?;
             if !page.sync_token.is_empty() {
                 pending_sync = Some(page.sync_token.clone());
             }
-            resume = self
-                .apply_init_page(&page, "", pending_sync.clone())
-                .await?;
+            resume = self.apply_init_page(&page, pending_sync.clone()).await?;
             if resume.is_empty() {
                 return self.finish_init(pending_sync);
             }
         }
         loop {
+            seen_resumes.insert(resume.clone());
             self.check_page_budget()?;
             let page = self.source.page_init(&resume).await?;
-            let sent = std::mem::replace(&mut resume, page.resume_token.clone());
-            if !page.resume_token.is_empty() && page.resume_token == sent {
+            if !page.resume_token.is_empty() && seen_resumes.contains(&page.resume_token) {
                 return Err(AppError::Upstream(
                     "sync aborted: resume token did not advance".to_string(),
                 ));
             }
-            resume = self
-                .apply_init_page(&page, &sent, pending_sync.clone())
-                .await?;
+            resume = self.apply_init_page(&page, pending_sync.clone()).await?;
             if resume.is_empty() {
                 return self.finish_init(pending_sync);
             }
@@ -175,12 +174,13 @@ impl Ctx<'_> {
     async fn apply_init_page(
         &mut self,
         page: &LibraryPage,
-        _sent_resume: &str,
         pending_sync: Option<String>,
     ) -> AppResult<String> {
+        let pending_sync = pending_sync.filter(|s| !s.is_empty());
         let next = if page.resume_token.is_empty() {
-            SyncState::Ready {
-                sync_token: pending_sync.clone().unwrap_or_default(),
+            match pending_sync {
+                Some(sync_token) => SyncState::Ready { sync_token },
+                None => SyncState::NeedsResync,
             }
         } else {
             SyncState::Initializing {
@@ -217,28 +217,43 @@ impl Ctx<'_> {
                 page.sync_token.clone()
             };
             let mut resume = page.resume_token.clone();
+            // Keep the old sync token persisted until the cycle's final page
+            // (`resume.is_empty()`) so a crash or mid-cycle error replays from
+            // `sync_token` instead of skipping unfetched pages.
+            let committed_sync = if resume.is_empty() {
+                &new_sync
+            } else {
+                &sync_token
+            };
             self.apply(
                 &page,
                 &SyncState::Ready {
-                    sync_token: new_sync.clone(),
+                    sync_token: committed_sync.clone(),
                 },
             )
             .await?;
 
             // Page within the cycle using the *old* sync token as context.
+            let mut seen_resumes = HashSet::new();
             while !resume.is_empty() {
+                seen_resumes.insert(resume.clone());
                 self.check_page_budget()?;
                 let p = self.source.page(&resume, &sync_token).await?;
-                if !p.resume_token.is_empty() && p.resume_token == resume {
+                if !p.resume_token.is_empty() && seen_resumes.contains(&p.resume_token) {
                     return Err(AppError::Upstream(
                         "sync aborted: resume token did not advance".to_string(),
                     ));
                 }
                 resume = p.resume_token.clone();
+                let committed_sync = if resume.is_empty() {
+                    &new_sync
+                } else {
+                    &sync_token
+                };
                 self.apply(
                     &p,
                     &SyncState::Ready {
-                        sync_token: new_sync.clone(),
+                        sync_token: committed_sync.clone(),
                     },
                 )
                 .await?;
@@ -275,6 +290,8 @@ mod tests {
         states: Mutex<VecDeque<AppResult<LibraryPage>>>,
         inits: Mutex<VecDeque<AppResult<LibraryPage>>>,
         pages: Mutex<VecDeque<AppResult<LibraryPage>>>,
+        state_calls: Mutex<Vec<String>>,
+        page_calls: Mutex<Vec<(String, String)>>,
     }
 
     impl FakeSource {
@@ -289,13 +306,18 @@ mod tests {
 
     #[async_trait]
     impl LibrarySource for FakeSource {
-        async fn state(&self, _sync: &str) -> AppResult<LibraryPage> {
+        async fn state(&self, sync: &str) -> AppResult<LibraryPage> {
+            self.state_calls.lock().expect("l").push(sync.to_string());
             Self::take(&self.states)
         }
         async fn page_init(&self, _resume: &str) -> AppResult<LibraryPage> {
             Self::take(&self.inits)
         }
-        async fn page(&self, _resume: &str, _sync: &str) -> AppResult<LibraryPage> {
+        async fn page(&self, resume: &str, sync: &str) -> AppResult<LibraryPage> {
+            self.page_calls
+                .lock()
+                .expect("l")
+                .push((resume.to_string(), sync.to_string()));
             Self::take(&self.pages)
         }
     }
@@ -481,6 +503,216 @@ mod tests {
             db.load_sync_state(id).await.expect("state"),
             SyncState::Ready {
                 sync_token: "S2".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_mid_delta_resumes_without_losing_pages() {
+        let (db, id) = test_db().await;
+        db.apply_sync_page(
+            id,
+            &[item("OLD")],
+            &[],
+            &SyncState::Ready {
+                sync_token: "S1".to_string(),
+            },
+        )
+        .await
+        .expect("seed ready");
+
+        // Run 1: page 1 and page 2 succeed, page 3 fails with an upstream error.
+        let fake1 = FakeSource::default();
+        fake1
+            .states
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K1")], "R1", "S2")));
+        fake1
+            .pages
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K2")], "R2", "")));
+        fake1
+            .pages
+            .lock()
+            .expect("l")
+            .push_back(Err(AppError::Upstream("503".to_string())));
+
+        assert!(sync_account(&db, &fake1, id).await.is_err());
+        // Sync token must NOT advance to S2 while pages remain unfetched.
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S1".to_string()
+            }
+        );
+
+        // Run 2: replays from S1 and fetches all 3 pages including page 3's item & deletion.
+        let fake2 = FakeSource::default();
+        fake2
+            .states
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K1")], "R1", "S2")));
+        fake2
+            .pages
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K2")], "R2", "")));
+        let mut p3 = page(vec![item("K3")], "", "");
+        p3.deletions = vec!["OLD".to_string()];
+        fake2.pages.lock().expect("l").push_back(Ok(p3));
+
+        let report = sync_account(&db, &fake2, id).await.expect("resume delta");
+        assert_eq!(report.pages, 3);
+        assert_eq!(report.deletions, 1);
+        assert_eq!(*fake2.state_calls.lock().expect("l"), vec!["S1"]);
+        assert_eq!(
+            *fake2.page_calls.lock().expect("l"),
+            vec![
+                ("R1".to_string(), "S1".to_string()),
+                ("R2".to_string(), "S1".to_string()),
+            ]
+        );
+        assert_eq!(item_count(&db, id).await, 3);
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S2".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn init_without_sync_token_persists_needs_resync_and_resyncs_next_run() {
+        let (db, id) = test_db().await;
+        // Multi-page init with empty sync_token.
+        let fake1 = FakeSource::default();
+        fake1
+            .states
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K1")], "R1", "")));
+        fake1
+            .inits
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K2")], "", "")));
+        let err = sync_account(&db, &fake1, id)
+            .await
+            .expect_err("missing sync token must fail");
+        assert!(err.to_string().contains("without a sync token"), "{err}");
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::NeedsResync
+        );
+
+        // Next run must enter init (calling page_init, NOT delta's page).
+        let fake2 = FakeSource::default();
+        fake2
+            .states
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K1")], "R2", "S1")));
+        fake2
+            .inits
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K3")], "", "")));
+        let report = sync_account(&db, &fake2, id).await.expect("resync");
+        assert_eq!(report.pages, 2);
+        assert_eq!(*fake2.state_calls.lock().expect("l"), vec![""]);
+        assert!(fake2.page_calls.lock().expect("l").is_empty());
+        assert_eq!(item_count(&db, id).await, 3);
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S1".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn init_single_page_without_sync_token_persists_needs_resync() {
+        let (db, id) = test_db().await;
+        let fake = FakeSource::default();
+        fake.states
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K1")], "", "")));
+        let err = sync_account(&db, &fake, id)
+            .await
+            .expect_err("missing sync token must fail");
+        assert!(err.to_string().contains("without a sync token"), "{err}");
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::NeedsResync
+        );
+    }
+
+    #[tokio::test]
+    async fn init_multi_step_resume_cycle_aborts_immediately() {
+        let (db, id) = test_db().await;
+        let fake = FakeSource::default();
+        fake.states
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![], "R1", "S1")));
+        fake.inits
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![], "R2", "")));
+        fake.inits
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![], "R1", "")));
+        let err = sync_account(&db, &fake, id)
+            .await
+            .expect_err("A->B->A cycle must abort");
+        assert!(
+            err.to_string().contains("resume token did not advance"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delta_multi_step_resume_cycle_aborts_and_preserves_sync_token() {
+        let (db, id) = test_db().await;
+        db.apply_sync_page(
+            id,
+            &[],
+            &[],
+            &SyncState::Ready {
+                sync_token: "S1".to_string(),
+            },
+        )
+        .await
+        .expect("seed ready");
+        let fake = FakeSource::default();
+        fake.states
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![], "R1", "S2")));
+        fake.pages
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![], "R2", "")));
+        fake.pages
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![], "R1", "")));
+        let err = sync_account(&db, &fake, id)
+            .await
+            .expect_err("A->B->A cycle in delta must abort");
+        assert!(
+            err.to_string().contains("resume token did not advance"),
+            "{err}"
+        );
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S1".to_string()
             }
         );
     }
