@@ -166,7 +166,11 @@ pub async fn next_slide(
     let picked = select_at_positions(&mut ids, device.slideshow_seed, &wanted);
     let picked_ids: Vec<i64> = picked.iter().map(|&(_, id)| id).collect();
     let records = db.get_media_items_by_ids(&picked_ids).await?;
-    let mut by_id: HashMap<i64, MediaRecord> = records.into_iter().map(|r| (r.id, r)).collect();
+    let mut by_id: HashMap<i64, MediaRecord> = records
+        .into_iter()
+        .filter(MediaRecord::is_slideshow_eligible)
+        .map(|r| (r.id, r))
+        .collect();
 
     let mut picked_iter = picked.into_iter();
     let Some((cur_pos, cur_id)) = picked_iter.next() else {
@@ -214,6 +218,9 @@ pub async fn prev_slide(
     let Some(item) = db.get_media_item(cur_id).await? else {
         return Ok(None);
     };
+    if !item.is_slideshow_eligible() {
+        return Ok(None);
+    }
 
     let total = u64::try_from(count).unwrap_or(u64::MAX);
     let cur_pos_u64 = u64::try_from(cur_pos).unwrap_or(0);
@@ -244,7 +251,11 @@ pub async fn peek_slides(
     let picked = select_at_positions(&mut ids, device.slideshow_seed, &positions);
     let picked_ids: Vec<i64> = picked.iter().map(|&(_, id)| id).collect();
     let records = db.get_media_items_by_ids(&picked_ids).await?;
-    let by_id: HashMap<i64, MediaRecord> = records.into_iter().map(|r| (r.id, r)).collect();
+    let by_id: HashMap<i64, MediaRecord> = records
+        .into_iter()
+        .filter(MediaRecord::is_slideshow_eligible)
+        .map(|r| (r.id, r))
+        .collect();
 
     let mut entries = Vec::with_capacity(picked.len());
     for (p, id) in picked {

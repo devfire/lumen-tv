@@ -36,6 +36,31 @@ pub struct MediaRecord {
     pub is_locked: bool,
 }
 
+/// SQL `WHERE` predicate (on table alias `m`) matching [`MediaRecord::is_slideshow_eligible`].
+///
+/// Defined as a macro so queries stay `&'static str` (satisfying `sqlx::SqlSafeStr`
+/// with zero runtime allocation). Keep in lockstep with
+/// [`MediaRecord::is_slideshow_eligible`]; unit tests verify both agree across
+/// every combination of `(kind, is_trashed, is_archived, is_locked)`.
+macro_rules! slideshow_eligible_sql {
+    () => {
+        "m.kind = 'photo' AND m.is_trashed = 0 AND m.is_archived = 0 AND m.is_locked = 0"
+    };
+}
+
+impl MediaRecord {
+    /// Whether this media item is eligible for slideshow playback and image
+    /// serving (before device→account access checks and deduplication).
+    #[must_use]
+    pub fn is_slideshow_eligible(&self) -> bool {
+        let is_photo = match self.kind {
+            MediaKind::Photo => true,
+            MediaKind::Video | MediaKind::Other => false,
+        };
+        is_photo && !self.is_trashed && !self.is_archived && !self.is_locked
+    }
+}
+
 fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<MediaRecord> {
     let id: i64 = row.try_get("id")?;
     let provider_raw: String = row.try_get("provider")?;
@@ -106,7 +131,7 @@ impl Db {
     /// Return the row ids of all eligible deduplicated photos visible to
     /// `device_id` (one representative per `(account_id, dedup_key)` group).
     pub async fn list_eligible_photo_ids(&self, device_id: i64) -> AppResult<Vec<i64>> {
-        let ids: Vec<i64> = sqlx::query_scalar(
+        let ids: Vec<i64> = sqlx::query_scalar(concat!(
             "WITH ranked AS ( \
                  SELECT \
                      m.id, \
@@ -121,13 +146,11 @@ impl Db {
                  FROM media_items m \
                  INNER JOIN device_accounts da \
                      ON da.account_id = m.account_id AND da.device_id = ? \
-                 WHERE m.kind = 'photo' \
-                   AND m.is_trashed = 0 \
-                   AND m.is_archived = 0 \
-                   AND m.is_locked = 0 \
-             ) \
+                 WHERE ",
+            slideshow_eligible_sql!(),
+            " ) \
              SELECT id FROM ranked WHERE rn = 1",
-        )
+        ))
         .bind(device_id)
         .fetch_all(&self.pool)
         .await?;
@@ -136,20 +159,18 @@ impl Db {
 
     /// Exact count of eligible deduplicated photos visible to `device_id`.
     pub async fn count_eligible_photos(&self, device_id: i64) -> AppResult<u64> {
-        let count: i64 = sqlx::query_scalar(
+        let count: i64 = sqlx::query_scalar(concat!(
             "SELECT COUNT(*) FROM ( \
                  SELECT 1 \
                  FROM media_items m \
                  INNER JOIN device_accounts da \
                      ON da.account_id = m.account_id AND da.device_id = ? \
-                 WHERE m.kind = 'photo' \
-                   AND m.is_trashed = 0 \
-                   AND m.is_archived = 0 \
-                   AND m.is_locked = 0 \
-                 GROUP BY m.account_id, \
+                 WHERE ",
+            slideshow_eligible_sql!(),
+            " GROUP BY m.account_id, \
                      CASE WHEN m.dedup_key = '' THEN m.provider_key ELSE m.dedup_key END \
              )",
-        )
+        ))
         .bind(device_id)
         .fetch_one(&self.pool)
         .await?;
@@ -484,6 +505,75 @@ mod tests {
         assert!(
             matches!(err, AppError::Internal(ref msg) if msg.contains("unknown media kind")),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn is_slideshow_eligible_matches_sql_filter_across_all_combinations() {
+        let db = Db::open_in_memory().await.expect("db");
+        db.migrate().await.expect("migrate");
+        let a1 = insert_account(&db, "matrix@example.com").await;
+        let (device, _tok) = db
+            .create_device_direct("TV", &[a1], 1_000)
+            .await
+            .expect("device");
+
+        let mut expected_eligible_ids = Vec::new();
+        let mut idx = 0usize;
+        for kind in [MediaKind::Photo, MediaKind::Video, MediaKind::Other] {
+            for is_trashed in [false, true] {
+                for is_archived in [false, true] {
+                    for is_locked in [false, true] {
+                        idx += 1;
+                        let key = format!("mk-{idx}");
+                        let dedup = format!("dedup-{idx}");
+                        let id = insert_media(
+                            &db,
+                            a1,
+                            &key,
+                            &dedup,
+                            kind.as_str(),
+                            Some(1920),
+                            Some(1080),
+                            1,
+                            is_trashed,
+                            is_archived,
+                            is_locked,
+                        )
+                        .await;
+                        let rec = db
+                            .get_media_item(id)
+                            .await
+                            .expect("get media")
+                            .expect("media exists");
+                        let should_be_eligible = kind == MediaKind::Photo
+                            && !is_trashed
+                            && !is_archived
+                            && !is_locked;
+                        assert_eq!(
+                            rec.is_slideshow_eligible(),
+                            should_be_eligible,
+                            "mismatch for kind={kind:?} trashed={is_trashed} archived={is_archived} locked={is_locked}",
+                        );
+                        if should_be_eligible {
+                            expected_eligible_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        assert_eq!(expected_eligible_ids.len(), 1);
+        let sql_ids = db
+            .list_eligible_photo_ids(device.id)
+            .await
+            .expect("list eligible");
+        assert_eq!(sql_ids, expected_eligible_ids);
+        assert_eq!(
+            db.count_eligible_photos(device.id)
+                .await
+                .expect("count eligible"),
+            1
         );
     }
 }

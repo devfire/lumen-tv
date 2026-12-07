@@ -770,6 +770,176 @@ async fn error_envelopes_buckets_unknown_query_and_locked_item() {
 }
 
 #[tokio::test]
+async fn image_endpoint_rejects_trashed_archived_locked_and_non_photo_items() {
+    let db = Db::open_in_memory().await.expect("db");
+    db.migrate().await.expect("migrate");
+    let account_id = sqlx::query(
+        "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'privacy@example.com', 0)",
+    )
+    .execute(db.pool())
+    .await
+    .expect("acct")
+    .last_insert_rowid();
+
+    let (_device, token) = db
+        .create_device_direct("Living Room TV", &[account_id], 0)
+        .await
+        .expect("device");
+    let auth = format!("Bearer {}", token.expose());
+
+    struct SeedItem {
+        label: &'static str,
+        kind: &'static str,
+        is_trashed: i64,
+        is_archived: i64,
+        is_locked: i64,
+    }
+
+    let ineligible = [
+        SeedItem {
+            label: "trashed",
+            kind: "photo",
+            is_trashed: 1,
+            is_archived: 0,
+            is_locked: 0,
+        },
+        SeedItem {
+            label: "archived",
+            kind: "photo",
+            is_trashed: 0,
+            is_archived: 1,
+            is_locked: 0,
+        },
+        SeedItem {
+            label: "locked",
+            kind: "photo",
+            is_trashed: 0,
+            is_archived: 0,
+            is_locked: 1,
+        },
+        SeedItem {
+            label: "video",
+            kind: "video",
+            is_trashed: 0,
+            is_archived: 0,
+            is_locked: 0,
+        },
+        SeedItem {
+            label: "other",
+            kind: "other",
+            is_trashed: 0,
+            is_archived: 0,
+            is_locked: 0,
+        },
+    ];
+
+    let mut ineligible_ids = Vec::new();
+    for item in &ineligible {
+        let id = sqlx::query(
+            "INSERT INTO media_items \
+             (account_id, provider, provider_key, dedup_key, kind, width, height, content_version, \
+              is_trashed, is_archived, is_locked) \
+             VALUES (?, 'google', ?, ?, ?, 1920, 1080, 1, ?, ?, ?)",
+        )
+        .bind(account_id)
+        .bind(format!("KEY_{}", item.label))
+        .bind(format!("DEDUP_{}", item.label))
+        .bind(item.kind)
+        .bind(item.is_trashed)
+        .bind(item.is_archived)
+        .bind(item.is_locked)
+        .execute(db.pool())
+        .await
+        .expect("insert ineligible media")
+        .last_insert_rowid();
+        ineligible_ids.push((item.label, id));
+    }
+
+    let eligible_id = sqlx::query(
+        "INSERT INTO media_items \
+         (account_id, provider, provider_key, dedup_key, kind, width, height, content_version) \
+         VALUES (?, 'google', 'KEY_eligible', 'DEDUP_eligible', 'photo', 1920, 1080, 1)",
+    )
+    .bind(account_id)
+    .execute(db.pool())
+    .await
+    .expect("insert eligible media")
+    .last_insert_rowid();
+
+    let dir = TestDir::new("http-ineligible");
+    let origin = Arc::new(FakeOrigin::new(vec![FakeReply::Bytes {
+        bytes: b"eligible-jpeg-bytes".to_vec(),
+        content_type: "image/jpeg".to_string(),
+    }]));
+    let cache = PassThroughCache::new(
+        db.clone(),
+        origin.clone(),
+        dir.path().to_path_buf(),
+        test_cache_config(),
+    );
+    let state = AppState::new(db.clone(), cache);
+
+    // Every ineligible item returns 404 not_found without ever touching the origin.
+    for (label, id) in &ineligible_ids {
+        let res = router(state.clone())
+            .oneshot(
+                Request::get(format!("/v1/media/{id}/image?size=1080p"))
+                    .header(AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "ineligible item {label:?} must return 404"
+        );
+        assert_eq!(body_json(res).await["error"]["code"], "not_found");
+    }
+    assert_eq!(origin.calls(), 0);
+
+    // Eligible photo is served and cached normally.
+    let eligible_uri = format!("/v1/media/{eligible_id}/image?size=1080p");
+    let ok_res = router(state.clone())
+        .oneshot(
+            Request::get(&eligible_uri)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("eligible resp");
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    let etag = ok_res.headers()[ETAG].to_str().expect("etag").to_string();
+    assert_eq!(body_bytes(ok_res).await, b"eligible-jpeg-bytes");
+    assert_eq!(origin.calls(), 1);
+
+    // Once a previously cached photo is trashed, it must immediately return 404
+    // (even on a conditional GET with the previously valid ETag) and never serve
+    // cached bytes or return 304.
+    sqlx::query("UPDATE media_items SET is_trashed = 1 WHERE id = ?")
+        .bind(eligible_id)
+        .execute(db.pool())
+        .await
+        .expect("trash photo");
+
+    let trashed_res = router(state)
+        .oneshot(
+            Request::get(&eligible_uri)
+                .header(AUTHORIZATION, &auth)
+                .header(IF_NONE_MATCH, &etag)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("trashed resp");
+    assert_eq!(trashed_res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(trashed_res).await["error"]["code"], "not_found");
+    assert_eq!(origin.calls(), 1);
+}
+
+#[tokio::test]
 async fn google_image_origin_fetches_scaled_thumbnail_and_marks_relink_on_bad_auth() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

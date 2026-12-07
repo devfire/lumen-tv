@@ -251,7 +251,7 @@ pub async fn get_media_image(
         .get_media_item(media_id)
         .await?
         .ok_or(AppError::NotFound)?;
-    if record.is_locked {
+    if !record.is_slideshow_eligible() {
         return Err(AppError::NotFound);
     }
     if !state
