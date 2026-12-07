@@ -1,8 +1,8 @@
 //! Lumen TV backend CLI.
 //!
-//! Step 1 surface: `init` (create data dir, config, secret key, database) and
-//! `doctor` (load config, open DB, report counts). `google link/sync`,
-//! `serve` and `cache gc` arrive in Steps 2-4 of PLAN.md.
+//! `init` (create data dir, config, secret key, database), `doctor` (load
+//! config, open DB, report counts) and `google link` (Step 2) are live;
+//! `google sync`, `serve` and `cache gc` arrive in Steps 3-5 of PLAN.md.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,6 +11,11 @@ use clap::{Parser, Subcommand};
 use lumen_tv::config::Config;
 use lumen_tv::crypto::MasterKey;
 use lumen_tv::db::Db;
+use lumen_tv::db::accounts::AccountStatus;
+use lumen_tv::error::AppError;
+use lumen_tv::providers::google::api::GoogleApi;
+use lumen_tv::providers::google::auth::{AccountAuth, GoogleAuth, generate_android_id};
+use lumen_tv::providers::google::sync::{GoogleLibrary, sync_account};
 
 #[derive(Parser)]
 #[command(name = "lumen", about = "Lumen TV photo slideshow backend")]
@@ -29,6 +34,30 @@ enum Command {
     Init,
     /// Verify configuration and database, then print row counts.
     Doctor,
+    /// Google Photos account commands.
+    Google {
+        #[command(subcommand)]
+        action: GoogleCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum GoogleCommand {
+    /// Link a Google account from a single-use EmbeddedSetup oauth_token
+    /// cookie (see README/PLAN.md for how to obtain it). The token is
+    /// exchanged exactly once; prefer LUMEN_OAUTH_TOKEN over the flag so
+    /// the secret does not land in shell history.
+    Link {
+        #[arg(long, env = "LUMEN_OAUTH_TOKEN", hide_env_values = true)]
+        oauth_token: Option<String>,
+    },
+    /// Sync linked Google accounts (init or delta) and print counts.
+    /// Resumes from the last committed page after a crash.
+    Sync {
+        /// Only sync this account id (default: all linked accounts).
+        #[arg(long)]
+        account_id: Option<i64>,
+    },
 }
 
 fn default_config_path() -> PathBuf {
@@ -99,6 +128,129 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             );
             Ok(())
         }
+        Command::Google { action } => match action {
+            GoogleCommand::Link { oauth_token } => {
+                let oauth_token = oauth_token.ok_or_else(|| {
+                    AppError::BadRequest(
+                        "pass --oauth-token <cookie> or set LUMEN_OAUTH_TOKEN".to_string(),
+                    )
+                })?;
+                let cfg = Config::load(&config_path)?;
+                cfg.validate()?;
+                let db = Db::open(&cfg.db_path()).await?;
+                db.migrate().await?;
+                let key =
+                    MasterKey::load_or_create(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
+
+                let auth = GoogleAuth::new()?;
+                // The cookie is single-use: exchange exactly once, then
+                // persist the master token before doing anything else.
+                let candidate_android_id = generate_android_id()?;
+                let cred = auth
+                    .exchange_oauth_token(&oauth_token, &candidate_android_id)
+                    .await
+                    .map_err(|e| AppError::Upstream(e.to_string()))?;
+                let account = db
+                    .upsert_google_account(
+                        &key,
+                        &cred.email,
+                        &cred.master_token,
+                        &candidate_android_id,
+                    )
+                    .await?;
+                let android_id = account.android_id.clone().ok_or_else(|| {
+                    AppError::Internal("stored account has no android_id".to_string())
+                })?;
+
+                // Validate the stored credential by minting a bearer token
+                // with the *persisted* android_id.
+                if let Err(e) = auth
+                    .mint_bearer(&cred.email, &cred.master_token, &android_id)
+                    .await
+                {
+                    if e.is_relink() {
+                        db.set_account_status(account.id, AccountStatus::NeedsRelink)
+                            .await?;
+                    }
+                    return Err(AppError::from(e));
+                }
+                println!(
+                    "linked Google account: {} (account id {})",
+                    cred.email, account.id
+                );
+                Ok(())
+            }
+            GoogleCommand::Sync { account_id } => {
+                let cfg = Config::load(&config_path)?;
+                cfg.validate()?;
+                let db = Db::open(&cfg.db_path()).await?;
+                db.migrate().await?;
+                let key =
+                    MasterKey::load_or_create(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
+
+                let accounts = db.list_accounts().await?;
+                let accounts: Vec<_> = accounts
+                    .into_iter()
+                    .filter(|a| account_id.is_none_or(|want| a.id == want))
+                    .collect();
+                if accounts.is_empty() {
+                    return Err(AppError::BadRequest(
+                        "no linked Google account to sync (run `lumen google link` first)"
+                            .to_string(),
+                    ));
+                }
+
+                let auth = GoogleAuth::new()?;
+                let api = GoogleApi::new()?;
+                let mut failures = 0usize;
+                for account in &accounts {
+                    let email = account.email.as_deref().unwrap_or("?");
+                    let result: Result<lumen_tv::providers::google::sync::SyncReport, AppError> =
+                        async {
+                            let master = account.master_token(&key)?;
+                            let android_id = account.android_id.clone().ok_or_else(|| {
+                                AppError::Internal("stored account has no android_id".to_string())
+                            })?;
+                            let account_auth = AccountAuth::new(
+                                auth.clone(),
+                                email.to_string(),
+                                master,
+                                android_id,
+                            );
+                            db.set_account_status(account.id, AccountStatus::Syncing)
+                                .await?;
+                            let source = GoogleLibrary::new(&api, &account_auth);
+                            sync_account(&db, &source, account.id).await
+                        }
+                        .await;
+                    match result {
+                        Ok(report) => {
+                            db.set_account_status(account.id, AccountStatus::Ok).await?;
+                            println!(
+                                "synced {email}: pages={} items={} deletions={} state={}",
+                                report.pages, report.items, report.deletions, report.state
+                            );
+                        }
+                        Err(e) => {
+                            failures += 1;
+                            if e.code() == "needs_relink" {
+                                db.set_account_status(account.id, AccountStatus::NeedsRelink)
+                                    .await?;
+                            } else {
+                                db.set_account_status(account.id, AccountStatus::Ok).await?;
+                            }
+                            eprintln!("sync failed for {email}: {e}");
+                        }
+                    }
+                }
+                if failures > 0 {
+                    return Err(AppError::Upstream(format!(
+                        "{failures} account(s) failed to sync"
+                    )));
+                }
+                Ok(())
+            }
+        },
     }
 }
 

@@ -14,6 +14,8 @@ use sqlx::{Row, SqlitePool};
 
 use crate::error::AppResult;
 
+pub mod accounts;
+pub mod sync;
 #[derive(Clone)]
 pub struct Db {
     pool: SqlitePool,

@@ -1,0 +1,630 @@
+//! Google account auth: EmbeddedSetup `oauth_token` -> master token ->
+//! Photos bearer token.
+//!
+//! Transcribed from gotohp `core/googleauth.go` / `core/api.go` and gpmc
+//! `gpmc/api.py` (see PLAN.md "Reference sources") and verified live by the
+//! Step 0 spike.
+//!
+//! Rules that are load-bearing:
+//! - The `oauth_token` cookie is **single-use**: the exchange is never
+//!   retried, and callers must persist the master token immediately.
+//! - Google reports auth failures as a non-2xx status **with**
+//!   `Error=<code>` in the form-encoded body; the body code is the
+//!   authoritative signal, not the status.
+//! - No redirects are followed on auth endpoints and response bodies are
+//!   capped at 64 KiB, so a hijacked/redirected response cannot smuggle a
+//!   token or exhaust memory.
+//! - Bearer refresh is single-flight per account: the mutex is held across
+//!   the mint, so N concurrent callers share exactly one upstream request.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::Mutex;
+
+use crate::crypto::SecretText;
+use crate::error::AppError;
+
+/// POST target for the EmbeddedSetup `oauth_token` exchange.
+const EMBEDDED_SETUP_AUTH_ENDPOINT: &str = "https://android.clients.google.com/auth";
+/// POST target for minting a Photos bearer token from a master token.
+const BEARER_ENDPOINT: &str = "https://android.googleapis.com/auth";
+
+const GOOGLE_PLAY_SERVICES_SIG: &str = "38918a453d07199354f8b19af05ec6562ced5788";
+const GOOGLE_PHOTOS_PACKAGE: &str = "com.google.android.apps.photos";
+const GOOGLE_PHOTOS_SIG: &str = "24bb24c05e47e0aefa68a58a766179d9b613a600";
+const GOOGLE_PHOTOS_SERVICE: &str = "oauth2:openid https://www.googleapis.com/auth/mobileapps.native https://www.googleapis.com/auth/photos.native";
+const AUTH_USER_AGENT: &str = "GoogleAuth/1.4 (Pixel XL PQ2A.190205.001); gzip";
+
+/// Auth responses are tiny `key=value` documents; anything bigger is wrong.
+const MAX_AUTH_BODY: usize = 64 * 1024;
+/// Treat a bearer as stale this long before its nominal expiry.
+const EXPIRY_SKEW_SECS: i64 = 60;
+
+/// Failure modes of the Google auth endpoints. `BadAuthentication` and
+/// `NeedsBrowser` are the two codes that mean "this account must be
+/// relinked"; everything else is an upstream/transient problem.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AuthError {
+    #[error(
+        "Google rejected the credential (BadAuthentication); obtain a fresh oauth_token and relink"
+    )]
+    BadAuthentication,
+    #[error("Google requires a fresh sign-in (NeedsBrowser); relink the account")]
+    NeedsBrowser,
+    #[error("Google rejected the device verification data (MissingDroidguard)")]
+    MissingDroidguard,
+    #[error("Google authentication failed with error code {0}")]
+    OtherCode(String),
+    #[error("Google auth endpoint returned HTTP {0} without an error code")]
+    Http(u16),
+    #[error("Google auth response malformed: {0}")]
+    Malformed(&'static str),
+    #[error("Google auth response exceeded the {MAX_AUTH_BODY}-byte cap")]
+    TooLarge,
+    #[error("Google auth request failed: {0}")]
+    Transport(String),
+}
+
+impl AuthError {
+    /// True when the stored credential is dead and only a relink helps.
+    pub fn is_relink(&self) -> bool {
+        matches!(self, Self::BadAuthentication | Self::NeedsBrowser)
+    }
+}
+
+impl From<AuthError> for AppError {
+    fn from(e: AuthError) -> Self {
+        if e.is_relink() {
+            Self::NeedsRelink
+        } else {
+            Self::Upstream(e.to_string())
+        }
+    }
+}
+
+pub type AuthResult<T> = Result<T, AuthError>;
+
+/// Auth endpoint URLs; configurable so tests can point at wiremock.
+#[derive(Debug, Clone)]
+pub struct AuthEndpoints {
+    pub embedded_setup: String,
+    pub bearer: String,
+}
+
+impl Default for AuthEndpoints {
+    fn default() -> Self {
+        Self {
+            embedded_setup: EMBEDDED_SETUP_AUTH_ENDPOINT.to_string(),
+            bearer: BEARER_ENDPOINT.to_string(),
+        }
+    }
+}
+
+impl AuthEndpoints {
+    /// `<base>/embedded` + `<base>/bearer` — for tests.
+    pub fn under_base(base: &str) -> Self {
+        let base = base.trim_end_matches('/');
+        Self {
+            embedded_setup: format!("{base}/embedded"),
+            bearer: format!("{base}/bearer"),
+        }
+    }
+}
+
+/// Result of the one-shot `oauth_token` exchange: who the account is and
+/// the long-lived master token to persist (encrypted).
+pub struct MasterCredential {
+    pub email: String,
+    pub master_token: SecretText,
+}
+
+impl fmt::Debug for MasterCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MasterCredential")
+            .field("email", &self.email)
+            .field("master_token", &self.master_token)
+            .finish()
+    }
+}
+
+/// A minted Photos bearer token and its absolute expiry (unix seconds).
+#[derive(Clone)]
+pub struct BearerToken {
+    pub token: SecretText,
+    pub expiry_unix: i64,
+}
+
+impl fmt::Debug for BearerToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BearerToken")
+            .field("token", &self.token)
+            .field("expiry_unix", &self.expiry_unix)
+            .finish()
+    }
+}
+
+impl BearerToken {
+    fn is_fresh(&self, now_unix: i64) -> bool {
+        self.expiry_unix > now_unix.saturating_add(EXPIRY_SKEW_SECS)
+    }
+}
+
+fn now_unix() -> i64 {
+    // SystemTime before the epoch is not reachable in practice; fall back
+    // to 0 (every token looks expired, refresh proceeds) rather than panic.
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Generate the per-account Android ID (16 lowercase hex chars). Generated
+/// once at link time and persisted with the account; never regenerated on
+/// relink, so Google keeps seeing the same "device".
+pub fn generate_android_id() -> Result<String, AppError> {
+    let mut raw = [0u8; 8];
+    getrandom::fill(&mut raw).map_err(|_| AppError::Crypto("rng failure"))?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Build the HTTP client for auth calls: no redirects, 5s connect, 30s
+/// total (PLAN.md resilience defaults).
+pub fn http_client() -> Result<reqwest::Client, AppError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| AppError::Internal(format!("failed to build HTTP client: {e}")))
+}
+
+/// Stateless Google auth calls. Hold one per process; per-account bearer
+/// caching lives in [`AccountAuth`].
+#[derive(Clone)]
+pub struct GoogleAuth {
+    client: reqwest::Client,
+    endpoints: AuthEndpoints,
+}
+
+impl GoogleAuth {
+    pub fn new() -> Result<Self, AppError> {
+        Ok(Self {
+            client: http_client()?,
+            endpoints: AuthEndpoints::default(),
+        })
+    }
+
+    pub fn with_parts(client: reqwest::Client, endpoints: AuthEndpoints) -> Self {
+        Self { client, endpoints }
+    }
+
+    /// Exchange a single-use EmbeddedSetup `oauth_token` cookie for the
+    /// account email + master token. **Never retried** anywhere: replaying
+    /// a consumed cookie yields `BadAuthentication`.
+    pub async fn exchange_oauth_token(
+        &self,
+        oauth_token: &str,
+        android_id: &str,
+    ) -> AuthResult<MasterCredential> {
+        let oauth_token = oauth_token.trim();
+        let oauth_token = oauth_token
+            .strip_prefix("oauth_token=")
+            .unwrap_or(oauth_token);
+        if !(16..=8192).contains(&oauth_token.len()) || oauth_token.contains(['\r', '\n']) {
+            return Err(AuthError::Malformed(
+                "oauth_token looks invalid (expected the oauth_token cookie value, 16..=8192 chars)",
+            ));
+        }
+        let form: &[(&str, &str)] = &[
+            ("accountType", "HOSTED_OR_GOOGLE"),
+            ("Email", "oauth-token@example.com"),
+            ("has_permission", "1"),
+            ("add_account", "1"),
+            ("ACCESS_TOKEN", "1"),
+            ("Token", oauth_token),
+            ("service", "ac2dm"),
+            ("source", "android"),
+            ("androidId", android_id),
+            ("device_country", "us"),
+            ("operatorCountry", "us"),
+            ("lang", "en"),
+            ("sdk_version", "17"),
+            ("google_play_services_version", "240913000"),
+            ("client_sig", GOOGLE_PLAY_SERVICES_SIG),
+            ("callerSig", GOOGLE_PLAY_SERVICES_SIG),
+            ("droidguard_results", "dummy123"),
+        ];
+        let values = self.post_form(&self.endpoints.embedded_setup, form).await?;
+        parse_master(&values)
+    }
+
+    /// Mint a Photos bearer token from a stored master token.
+    pub async fn mint_bearer(
+        &self,
+        email: &str,
+        master_token: &SecretText,
+        android_id: &str,
+    ) -> AuthResult<BearerToken> {
+        let form: &[(&str, &str)] = &[
+            ("androidId", android_id),
+            ("app", GOOGLE_PHOTOS_PACKAGE),
+            ("callerPkg", GOOGLE_PHOTOS_PACKAGE),
+            ("callerSig", GOOGLE_PHOTOS_SIG),
+            ("client_sig", GOOGLE_PHOTOS_SIG),
+            ("device_country", "us"),
+            ("Email", email),
+            ("google_play_services_version", "240913000"),
+            ("lang", "en_US"),
+            ("oauth2_foreground", "1"),
+            ("operatorCountry", "us"),
+            ("sdk_version", "33"),
+            ("service", GOOGLE_PHOTOS_SERVICE),
+            ("source", "android"),
+            ("Token", master_token.expose()),
+        ];
+        let values = self.post_form(&self.endpoints.bearer, form).await?;
+        parse_bearer(&values)
+    }
+
+    /// POST a form and parse the `key=value` response. An `Error=` field in
+    /// the body wins over the HTTP status (Google sends 403 +
+    /// `Error=BadAuthentication`); a non-2xx without a code — including a
+    /// redirect we refused to follow — is an error, and any token fields in
+    /// such a body are ignored.
+    async fn post_form(
+        &self,
+        url: &str,
+        form: &[(&str, &str)],
+    ) -> AuthResult<BTreeMap<String, String>> {
+        let mut req = self
+            .client
+            .post(url)
+            .header("User-Agent", AUTH_USER_AGENT)
+            .form(form);
+        // The bearer endpoint additionally binds the request to the device.
+        if url == self.endpoints.bearer
+            && let Some((_, android_id)) = form.iter().find(|(k, _)| *k == "androidId")
+        {
+            req = req
+                .header("app", GOOGLE_PHOTOS_PACKAGE)
+                .header("device", *android_id);
+        }
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| AuthError::Transport(e.to_string()))?;
+        let status = resp.status();
+
+        // Read with a hard cap: take at most MAX+1 bytes worth of chunks.
+        let mut body: Vec<u8> = Vec::new();
+        loop {
+            let chunk = resp
+                .chunk()
+                .await
+                .map_err(|e| AuthError::Transport(e.to_string()))?;
+            let Some(chunk) = chunk else { break };
+            if body.len().saturating_add(chunk.len()) > MAX_AUTH_BODY {
+                return Err(AuthError::TooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        let values = parse_kv_body(&String::from_utf8_lossy(&body));
+        if let Some(code) = values.get("Error").filter(|c| !c.is_empty()) {
+            return Err(map_google_error(code));
+        }
+        if !status.is_success() {
+            return Err(AuthError::Http(status.as_u16()));
+        }
+        Ok(values)
+    }
+}
+
+/// Per-account bearer provider with in-memory caching and single-flight
+/// refresh. The mutex is deliberately held across the mint: concurrent
+/// callers wait and then reuse the fresh token instead of minting N times.
+pub struct AccountAuth {
+    auth: GoogleAuth,
+    email: String,
+    master_token: SecretText,
+    android_id: String,
+    cached: Mutex<Option<BearerToken>>,
+}
+
+impl AccountAuth {
+    pub fn new(
+        auth: GoogleAuth,
+        email: String,
+        master_token: SecretText,
+        android_id: String,
+    ) -> Self {
+        Self {
+            auth,
+            email,
+            master_token,
+            android_id,
+            cached: Mutex::new(None),
+        }
+    }
+
+    pub fn email(&self) -> &str {
+        &self.email
+    }
+
+    /// A fresh-enough bearer, minting (once, however many callers race)
+    /// when the cache is empty or within the expiry skew.
+    pub async fn bearer(&self) -> AuthResult<SecretText> {
+        let mut guard = self.cached.lock().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.is_fresh(now_unix())
+        {
+            return Ok(cached.token.clone());
+        }
+        let minted = self
+            .auth
+            .mint_bearer(&self.email, &self.master_token, &self.android_id)
+            .await?;
+        let token = minted.token.clone();
+        *guard = Some(minted);
+        Ok(token)
+    }
+
+    /// Mint unconditionally — the retry-once path after an upstream 401.
+    pub async fn refresh(&self) -> AuthResult<SecretText> {
+        let mut guard = self.cached.lock().await;
+        let minted = self
+            .auth
+            .mint_bearer(&self.email, &self.master_token, &self.android_id)
+            .await?;
+        let token = minted.token.clone();
+        *guard = Some(minted);
+        Ok(token)
+    }
+}
+
+fn parse_kv_body(body: &str) -> BTreeMap<String, String> {
+    body.lines()
+        .filter_map(|line| line.trim().split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn map_google_error(code: &str) -> AuthError {
+    match code {
+        "BadAuthentication" => AuthError::BadAuthentication,
+        "NeedsBrowser" => AuthError::NeedsBrowser,
+        "MissingDroidguard" => AuthError::MissingDroidguard,
+        other => AuthError::OtherCode(other.to_string()),
+    }
+}
+
+fn parse_master(values: &BTreeMap<String, String>) -> AuthResult<MasterCredential> {
+    let master = values
+        .get("Token")
+        .filter(|t| !t.is_empty())
+        .ok_or(AuthError::Malformed(
+            "response did not contain a master token (Token)",
+        ))?;
+    let email = values
+        .get("Email")
+        .filter(|e| e.contains('@'))
+        .ok_or(AuthError::Malformed(
+            "response did not contain a valid account email (Email)",
+        ))?;
+    Ok(MasterCredential {
+        email: email.clone(),
+        master_token: SecretText::new(master.clone()),
+    })
+}
+
+fn parse_bearer(values: &BTreeMap<String, String>) -> AuthResult<BearerToken> {
+    let bearer = values
+        .get("Auth")
+        .filter(|t| !t.is_empty())
+        .ok_or(AuthError::Malformed("bearer response missing Auth"))?;
+    let expiry: i64 = values
+        .get("Expiry")
+        .ok_or(AuthError::Malformed("bearer response missing Expiry"))?
+        .parse()
+        .map_err(|_| AuthError::Malformed("bearer response Expiry not a unix timestamp"))?;
+    Ok(BearerToken {
+        token: SecretText::new(bearer.clone()),
+        expiry_unix: expiry,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    const FUTURE_EXPIRY: i64 = 4_102_444_800; // 2100-01-01
+
+    async fn auth_for(server: &MockServer) -> GoogleAuth {
+        GoogleAuth::with_parts(
+            http_client().expect("client"),
+            AuthEndpoints::under_base(&server.uri()),
+        )
+    }
+
+    #[test]
+    fn kv_body_and_error_mapping() {
+        let values = parse_kv_body("Token=abc\nEmail=a@b.c\n\nJunk\nExpiry=123\n");
+        assert_eq!(values.get("Token").map(String::as_str), Some("abc"));
+        assert_eq!(
+            map_google_error("BadAuthentication"),
+            AuthError::BadAuthentication
+        );
+        assert_eq!(map_google_error("NeedsBrowser"), AuthError::NeedsBrowser);
+        assert!(AuthError::BadAuthentication.is_relink());
+        assert!(!AuthError::MissingDroidguard.is_relink());
+        assert_eq!(
+            AppError::from(AuthError::NeedsBrowser).code(),
+            "needs_relink"
+        );
+    }
+
+    #[test]
+    fn parse_master_requires_token_and_email() {
+        let ok = parse_kv_body("Token=m\nEmail=a@b.c\n");
+        assert_eq!(parse_master(&ok).expect("ok").email, "a@b.c");
+        let no_email = parse_kv_body("Token=m\n");
+        assert!(parse_master(&no_email).is_err());
+        let bad_expiry = parse_kv_body("Auth=b\nExpiry=soon\n");
+        assert!(parse_bearer(&bad_expiry).is_err());
+    }
+
+    #[tokio::test]
+    async fn exchange_success_returns_email_and_master() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embedded"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("Token=master-123\nEmail=user@example.com\n"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let auth = auth_for(&server).await;
+        let cred = auth
+            .exchange_oauth_token("oauth_token=some-cookie-value-1234", "0123456789abcdef")
+            .await
+            .expect("exchange");
+        assert_eq!(cred.email, "user@example.com");
+        assert_eq!(cred.master_token.expose(), "master-123");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn exchange_bad_authentication_maps_to_relink() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embedded"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("Error=BadAuthentication\n"))
+            .mount(&server)
+            .await;
+        let auth = auth_for(&server).await;
+        let err = auth
+            .exchange_oauth_token("some-cookie-value-1234", "0123456789abcdef")
+            .await
+            .expect_err("must fail");
+        assert_eq!(err, AuthError::BadAuthentication);
+    }
+
+    #[tokio::test]
+    async fn redirect_is_not_followed_and_body_token_ignored() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embedded"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", "/embedded")
+                    .set_body_string("Token=smuggled\nEmail=a@b.c\n"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let auth = auth_for(&server).await;
+        let err = auth
+            .exchange_oauth_token("some-cookie-value-1234", "0123456789abcdef")
+            .await
+            .expect_err("redirect must fail");
+        assert_eq!(err, AuthError::Http(302));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn oversize_auth_body_is_rejected() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embedded"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(MAX_AUTH_BODY + 1)))
+            .mount(&server)
+            .await;
+        let auth = auth_for(&server).await;
+        let err = auth
+            .exchange_oauth_token("some-cookie-value-1234", "0123456789abcdef")
+            .await
+            .expect_err("oversize must fail");
+        assert_eq!(err, AuthError::TooLarge);
+    }
+
+    #[tokio::test]
+    async fn bearer_needs_browser_maps_to_relink() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bearer"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("Error=NeedsBrowser\n"))
+            .mount(&server)
+            .await;
+        let auth = auth_for(&server).await;
+        let err = auth
+            .mint_bearer("a@b.c", &SecretText::new("master"), "0123456789abcdef")
+            .await
+            .expect_err("must fail");
+        assert_eq!(err, AuthError::NeedsBrowser);
+    }
+
+    fn bearer_mock(expiry: i64) -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .set_body_string(format!("Auth=bearer-xyz\nExpiry={expiry}\n"))
+            .set_delay(Duration::from_millis(50))
+    }
+
+    #[tokio::test]
+    async fn concurrent_bearer_calls_mint_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bearer"))
+            .respond_with(bearer_mock(FUTURE_EXPIRY))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let account = Arc::new(AccountAuth::new(
+            auth_for(&server).await,
+            "a@b.c".to_string(),
+            SecretText::new("master"),
+            "0123456789abcdef".to_string(),
+        ));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let account = Arc::clone(&account);
+            handles.push(tokio::spawn(async move { account.bearer().await }));
+        }
+        for h in handles {
+            let token = h.await.expect("join").expect("bearer");
+            assert_eq!(token.expose(), "bearer-xyz");
+        }
+        // Second wave is served from cache: still exactly one mint total.
+        account.bearer().await.expect("cached bearer");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn expired_bearer_is_reminted() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bearer"))
+            .respond_with(bearer_mock(1)) // expired in 1970
+            .expect(2)
+            .mount(&server)
+            .await;
+        let account = AccountAuth::new(
+            auth_for(&server).await,
+            "a@b.c".to_string(),
+            SecretText::new("master"),
+            "0123456789abcdef".to_string(),
+        );
+        account.bearer().await.expect("first");
+        account.bearer().await.expect("second remints");
+        server.verify().await;
+    }
+}

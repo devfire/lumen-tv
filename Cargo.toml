@@ -40,3 +40,6 @@ panic = "warn"
 indexing_slicing = "warn"
 as_conversions = "warn"
 
+[dev-dependencies]
+wiremock = "0.6.5"
+
