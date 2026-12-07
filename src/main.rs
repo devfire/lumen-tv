@@ -133,6 +133,7 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
 
             let db = Db::open(&cfg.db_path()).await?;
             db.migrate().await?;
+            db.close().await;
             println!("database ready: {}", cfg.db_path().display());
             println!(
                 "init OK (bind {}, data dir {})",
@@ -144,12 +145,13 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
         Command::Doctor => {
             let cfg = Config::load(&config_path)?;
             cfg.validate()?;
-            let db = Db::open(&cfg.db_path()).await?;
-            db.migrate().await?;
+            // Doctor is strictly read-only and fails closed if the key or DB is absent.
+            let key = MasterKey::load(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
+            let db = Db::open_read_only(&cfg.db_path()).await?;
             db.ping().await?;
             let counts = db.counts().await?;
-            // Loading the key proves the configured secret is usable.
-            let _key = MasterKey::load_or_create(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
+            let verified_credentials = db.verify_account_credentials(&key).await?;
+            db.close().await;
             println!("config OK: {}", config_path.display());
             println!("bind: {}", cfg.server.bind);
             println!(
@@ -160,20 +162,24 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 cfg.cache.max_object_bytes
             );
             println!(
-                "db OK: accounts={} media_items={} devices={} cache_entries={}",
-                counts.accounts, counts.media_items, counts.devices, counts.cache_entries
+                "db OK: accounts={} media_items={} devices={} cache_entries={} verified_credentials={}",
+                counts.accounts,
+                counts.media_items,
+                counts.devices,
+                counts.cache_entries,
+                verified_credentials
             );
             Ok(())
         }
         Command::Serve => {
             let cfg = Config::load(&config_path)?;
             cfg.validate()?;
-            let db = Db::open(&cfg.db_path()).await?;
-            db.migrate().await?;
-            let key = Arc::new(MasterKey::load_or_create(
+            let key = Arc::new(MasterKey::load(
                 cfg.secret_key.as_ref(),
                 &cfg.secret_key_path(),
             )?);
+            let db = Db::open(&cfg.db_path()).await?;
+            db.migrate().await?;
             let auth = GoogleAuth::new()?;
             let api = GoogleApi::new()?;
             let origin = Arc::new(GoogleImageOrigin::new(db.clone(), key, auth, api));
@@ -234,10 +240,9 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 })?;
                 let cfg = Config::load(&config_path)?;
                 cfg.validate()?;
+                let key = MasterKey::load(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
                 let db = Db::open(&cfg.db_path()).await?;
                 db.migrate().await?;
-                let key =
-                    MasterKey::load_or_create(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
 
                 let auth = GoogleAuth::new()?;
                 // The cookie is single-use: exchange exactly once, then
@@ -280,10 +285,9 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             GoogleCommand::Sync { account_id } => {
                 let cfg = Config::load(&config_path)?;
                 cfg.validate()?;
+                let key = MasterKey::load(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
                 let db = Db::open(&cfg.db_path()).await?;
                 db.migrate().await?;
-                let key =
-                    MasterKey::load_or_create(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
 
                 let accounts = db.list_accounts().await?;
                 let accounts: Vec<_> = accounts

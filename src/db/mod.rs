@@ -12,7 +12,7 @@ use std::time::Duration;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 
 pub mod accounts;
 pub mod cache;
@@ -44,6 +44,32 @@ impl Db {
         Ok(Self { pool })
     }
 
+    /// Open an existing SQLite database in read-only mode without creating
+    /// parent directories, creating a missing database file, or changing the
+    /// journal mode.
+    pub async fn open_read_only(path: &Path) -> AppResult<Self> {
+        match std::fs::metadata(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AppError::config(format!(
+                    "database not found at {} (run `lumen init` first)",
+                    path.display()
+                )));
+            }
+            Err(err) => return Err(AppError::Io(err)),
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .create_if_missing(false)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        Ok(Self { pool })
+    }
+
     /// In-memory database for tests.
     pub async fn open_in_memory() -> AppResult<Self> {
         let options = SqliteConnectOptions::new()
@@ -60,6 +86,10 @@ impl Db {
     pub async fn migrate(&self) -> AppResult<()> {
         sqlx::migrate!("./migrations").run(&self.pool).await?;
         Ok(())
+    }
+
+    pub async fn close(&self) {
+        self.pool.close().await;
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -152,5 +182,128 @@ mod tests {
         let counts = db.counts().await.expect("counts");
         assert_eq!(counts.accounts, 1);
         assert_eq!(counts.media_items, 1);
+    }
+
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let mut raw = [0u8; 8];
+            getrandom::fill(&mut raw).expect("rng");
+            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            let path = std::env::temp_dir().join(format!("lumen-db-test-{label}-{hex}"));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn open_read_only_fails_when_missing_and_creates_nothing() {
+        let dir = TestDir::new("ro-missing");
+        let nested = dir.path().join("missing");
+        let db_path = nested.join("lumen.db");
+
+        let err = Db::open_read_only(&db_path)
+            .await
+            .err()
+            .expect("missing db must fail");
+        assert!(
+            matches!(err, AppError::Config(_)),
+            "expected config error, got {err:?}"
+        );
+        assert!(!db_path.exists());
+        assert!(!nested.exists());
+    }
+
+    #[tokio::test]
+    async fn open_read_only_reads_migrated_db_and_rejects_writes() {
+        let dir = TestDir::new("ro-migrated");
+        let db_path = dir.path().join("lumen.db");
+
+        let rw = Db::open(&db_path).await.expect("open rw");
+        rw.migrate().await.expect("migrate");
+        rw.close().await;
+
+        let ro = Db::open_read_only(&db_path).await.expect("open ro");
+        ro.ping().await.expect("ping");
+        let counts = ro.counts().await.expect("counts");
+        assert_eq!(counts.accounts, 0);
+
+        let write_res = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'x@y.z', 1)",
+        )
+        .execute(ro.pool())
+        .await;
+        assert!(
+            write_res.is_err(),
+            "read-only connection must reject writes"
+        );
+        ro.close().await;
+    }
+
+    #[tokio::test]
+    async fn open_read_only_does_not_mutate_unmigrated_db() {
+        let dir = TestDir::new("ro-unmigrated");
+        let db_path = dir.path().join("lumen.db");
+        std::fs::write(&db_path, b"").expect("create empty file");
+
+        let ro = Db::open_read_only(&db_path).await.expect("open empty ro");
+        assert!(
+            ro.counts().await.is_err(),
+            "unmigrated db must fail schema query"
+        );
+        ro.close().await;
+
+        assert_eq!(
+            std::fs::metadata(&db_path).expect("meta").len(),
+            0,
+            "open_read_only must not mutate an empty database file"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_read_only_preserves_delete_journal_mode() {
+        let dir = TestDir::new("ro-delete-mode");
+        let db_path = dir.path().join("lumen.db");
+
+        // Create a migrated DB explicitly in DELETE journal mode.
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Delete);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("open delete-mode db");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrate");
+        pool.close().await;
+
+        let ro = Db::open_read_only(&db_path)
+            .await
+            .expect("open delete-mode db read-only");
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(ro.pool())
+            .await
+            .expect("pragma");
+        assert_eq!(
+            mode.to_lowercase(),
+            "delete",
+            "open_read_only must not switch journal mode"
+        );
+        ro.close().await;
     }
 }

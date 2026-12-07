@@ -6,7 +6,8 @@
 //! ciphertext copied to another row fails to decrypt.
 
 use std::fmt;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD};
@@ -19,6 +20,10 @@ use crate::error::AppError;
 pub const KEY_VERSION: u8 = 1;
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
+/// Maximum size accepted for a master key file (a base64-encoded 32-byte key is
+/// 44 ASCII bytes plus optional trailing whitespace).
+const MAX_KEY_FILE_BYTES: usize = 1024;
+const MAX_KEY_FILE_READ: u64 = 1025; // MAX_KEY_FILE_BYTES + 1
 
 /// A secret string whose `Debug` output is always redacted. Deliberately not
 /// `Serialize`; `Clone` is available because tokens must be handed to HTTP
@@ -126,43 +131,165 @@ impl MasterKey {
     }
 
     /// Load the master key from `LUMEN_SECRET_KEY` if configured, else from the
-    /// key file, creating it (0600) on first use.
+    /// key file at `path`. Fails closed if the file is missing (never creates a
+    /// key on disk).
+    pub fn load(config_key: Option<&SecretText>, path: &Path) -> Result<Self, AppError> {
+        if let Some(k) = config_key {
+            return Self::from_base64(k.expose());
+        }
+        match try_read_key_file(path)? {
+            Some(key) => Ok(key),
+            None => Err(AppError::config(format!(
+                "secret key not found at {} (run `lumen init` or set LUMEN_SECRET_KEY)",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Load the master key from `LUMEN_SECRET_KEY` if configured, else from the
+    /// key file, atomically creating it (0600 on Unix) on first use. Intended
+    /// only for `lumen init`; operational commands must use [`Self::load`].
     pub fn load_or_create(config_key: Option<&SecretText>, path: &Path) -> Result<Self, AppError> {
         if let Some(k) = config_key {
             return Self::from_base64(k.expose());
         }
-        if path.exists() {
-            let raw = std::fs::read_to_string(path)?;
-            return Self::from_base64(&raw);
+        if let Some(key) = try_read_key_file(path)? {
+            return Ok(key);
         }
         let key = Self::generate()?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
-        write_secret_file(path, format!("{}\n", key.to_base64()).as_bytes())?;
-        Ok(key)
+        let encoded = format!("{}\n", key.to_base64());
+        match write_secret_file(path, encoded.as_bytes())? {
+            WriteOutcome::Created => Ok(key),
+            // Another process created the key first; read and return the winning key.
+            WriteOutcome::AlreadyExists => Self::load(None, path),
+        }
     }
 }
 
-fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+enum WriteOutcome {
+    Created,
+    AlreadyExists,
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        // Best-effort cleanup of the temporary staging file.
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn try_read_key_file(path: &Path) -> Result<Option<MasterKey>, AppError> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(AppError::Io(err)),
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_KEY_FILE_READ).read_to_end(&mut buf)?;
+    if buf.len() > MAX_KEY_FILE_BYTES {
+        return Err(AppError::Crypto("secret key file is too large"));
+    }
+    let raw = std::str::from_utf8(&buf)
+        .map_err(|_| AppError::Crypto("secret key file is not valid UTF-8"))?;
+    MasterKey::from_base64(raw).map(Some)
+}
+
+/// Atomically publish `bytes` to `path` with mode `0600` (on Unix) without
+/// overwriting an existing file: stage to a `0600` temp file in the same
+/// directory, enforce permissions on the open fd, `sync_all()`, and atomically
+/// `hard_link` into place.
+fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, AppError> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret.key");
+
+    let (mut file, tmp_path) = {
+        let mut attempt = 0u8;
+        loop {
+            let suffix = random_token(16)?;
+            let candidate = dir.join(format!(".{file_name}.{suffix}.tmp"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => break (f, candidate),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 4 => {
+                    attempt += 1;
+                }
+                Err(err) => return Err(AppError::Io(err)),
+            }
+        }
+    };
+    let _cleanup = TempFileGuard(tmp_path.clone());
+
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(bytes)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        Ok(())
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    #[cfg(not(unix))]
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    match std::fs::hard_link(&tmp_path, path) {
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Ok(dir_file) = std::fs::File::open(dir) {
+                // Best-effort directory fsync so the new link entry is durable.
+                let _ = dir_file.sync_all();
+            }
+            Ok(WriteOutcome::Created)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(WriteOutcome::AlreadyExists)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            // Fallback for filesystems without hard-link support (e.g. FAT).
+            write_secret_file_direct(path, bytes)
+        }
+        Err(err) => Err(AppError::Io(err)),
+    }
+}
+
+fn write_secret_file_direct(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, AppError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        std::fs::write(path, bytes)?;
-        Ok(())
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(WriteOutcome::AlreadyExists);
+        }
+        Err(err) => return Err(AppError::Io(err)),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(WriteOutcome::Created)
 }
 
 /// Random URL-safe token with `nbytes` of entropy (device tokens, codes).
@@ -238,5 +365,183 @@ mod tests {
         assert_eq!(sha256_hex(b"abc").len(), 64);
         assert!(constant_time_eq(b"same", b"same"));
         assert!(!constant_time_eq(b"same", b"diff"));
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let mut raw = [0u8; 8];
+            getrandom::fill(&mut raw).expect("rng");
+            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            let path = std::env::temp_dir().join(format!("lumen-crypto-test-{label}-{hex}"));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn load_fails_when_key_file_is_missing_and_creates_nothing() {
+        let dir = TestDir::new("load-missing");
+        let nested = dir.path().join("nested");
+        let key_path = nested.join("secret.key");
+
+        let err = MasterKey::load(None, &key_path).expect_err("missing key must fail closed");
+        assert!(
+            matches!(err, AppError::Config(_)),
+            "expected config error, got {err:?}"
+        );
+        assert!(!key_path.exists(), "load must not create key file");
+        assert!(!nested.exists(), "load must not create parent directory");
+    }
+
+    #[test]
+    fn load_reads_existing_file_and_env_override() {
+        let dir = TestDir::new("load-existing");
+        let key_path = dir.path().join("secret.key");
+
+        let created = MasterKey::load_or_create(None, &key_path).expect("create");
+        let loaded = MasterKey::load(None, &key_path).expect("load");
+        assert_eq!(created.to_base64(), loaded.to_base64());
+
+        // Env override works even when the on-disk path does not exist and creates nothing.
+        let env_key = MasterKey::generate().expect("env key");
+        let env_secret = SecretText::new(env_key.to_base64());
+        let absent_path = dir.path().join("never-created/secret.key");
+        let from_env = MasterKey::load(Some(&env_secret), &absent_path).expect("load from env");
+        assert_eq!(from_env.to_base64(), env_key.to_base64());
+        assert!(!absent_path.exists());
+    }
+
+    #[test]
+    fn load_or_create_preserves_existing_file_without_overwriting() {
+        let dir = TestDir::new("preserve-existing");
+        let key_path = dir.path().join("secret.key");
+
+        let original = MasterKey::generate().expect("original");
+        std::fs::write(&key_path, format!("{}\n", original.to_base64())).expect("seed");
+
+        let loaded = MasterKey::load_or_create(None, &key_path).expect("load existing");
+        assert_eq!(loaded.to_base64(), original.to_base64());
+        let on_disk = std::fs::read_to_string(&key_path).expect("read");
+        assert_eq!(on_disk.trim(), original.to_base64());
+    }
+
+    #[test]
+    fn load_or_create_creates_0600_file_and_leaves_no_temp_files() {
+        let dir = TestDir::new("create-mode");
+        let sub = dir.path().join("data");
+        let key_path = sub.join("secret.key");
+
+        let created = MasterKey::load_or_create(None, &key_path).expect("create");
+        assert_eq!(
+            std::fs::read_to_string(&key_path).expect("read").trim(),
+            created.to_base64()
+        );
+
+        let entries: Vec<_> = std::fs::read_dir(&sub)
+            .expect("readdir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("secret.key")]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path)
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "secret.key must be 0600");
+        }
+    }
+
+    #[test]
+    fn load_or_create_rejects_corrupt_or_oversized_file_without_overwriting() {
+        let dir = TestDir::new("corrupt-existing");
+        let key_path = dir.path().join("secret.key");
+        std::fs::write(&key_path, "not-valid-base64!!!").expect("write corrupt");
+
+        let err = MasterKey::load_or_create(None, &key_path).expect_err("corrupt key must fail");
+        assert!(matches!(err, AppError::Crypto(_)));
+        assert_eq!(
+            std::fs::read_to_string(&key_path).expect("read"),
+            "not-valid-base64!!!"
+        );
+
+        let big_path = dir.path().join("big.key");
+        std::fs::write(&big_path, vec![b'A'; MAX_KEY_FILE_BYTES + 16]).expect("write big");
+        let err = MasterKey::load(None, &big_path).expect_err("oversized key must fail");
+        assert!(matches!(err, AppError::Crypto(_)));
+    }
+
+    #[test]
+    fn write_secret_file_returns_already_exists_without_overwriting() {
+        let dir = TestDir::new("write-race");
+        let key_path = dir.path().join("secret.key");
+        std::fs::write(&key_path, b"original-key-bytes\n").expect("seed");
+
+        let outcome =
+            write_secret_file(&key_path, b"loser-key-bytes\n").expect("write_secret_file");
+        assert!(matches!(outcome, WriteOutcome::AlreadyExists));
+        assert_eq!(
+            std::fs::read(&key_path).expect("read"),
+            b"original-key-bytes\n"
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("readdir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("secret.key")]);
+    }
+
+    #[test]
+    fn load_or_create_concurrent_race_returns_single_consistent_key() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = TestDir::new("concurrent-create");
+        let key_path = Arc::new(dir.path().join("secret.key"));
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let path = Arc::clone(&key_path);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    MasterKey::load_or_create(None, &path)
+                        .expect("concurrent load_or_create must succeed")
+                        .to_base64()
+                })
+            })
+            .collect();
+
+        let keys: Vec<String> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread join"))
+            .collect();
+        let on_disk = std::fs::read_to_string(key_path.as_ref())
+            .expect("read")
+            .trim()
+            .to_string();
+        for k in &keys {
+            assert_eq!(k, &on_disk, "all racing callers must agree on winning key");
+        }
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("readdir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("secret.key")]);
     }
 }

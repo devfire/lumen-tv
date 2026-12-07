@@ -198,6 +198,20 @@ impl Db {
         Ok(out)
     }
 
+    /// Verify every account with stored encrypted credentials can be decrypted
+    /// with `key`. Read-only; returns the count of accounts verified.
+    pub async fn verify_account_credentials(&self, key: &MasterKey) -> AppResult<usize> {
+        let accounts = self.list_accounts().await?;
+        let mut verified = 0usize;
+        for account in &accounts {
+            if account.secret_enc.is_some() {
+                let _token = account.master_token(key)?;
+                verified += 1;
+            }
+        }
+        Ok(verified)
+    }
+
     pub async fn set_account_status(
         &self,
         account_id: i64,
@@ -286,5 +300,28 @@ mod tests {
             .expect("set");
         let loaded = db.get_account(a.id).await.expect("get").expect("some");
         assert_eq!(loaded.status, AccountStatus::NeedsRelink);
+    }
+
+    #[tokio::test]
+    async fn verify_account_credentials_checks_key_match() {
+        let (db, key) = test_db().await;
+        assert_eq!(db.verify_account_credentials(&key).await.expect("empty"), 0);
+
+        db.upsert_google_account(&key, "a@b.c", &SecretText::new("master-a"), "android-a")
+            .await
+            .expect("insert");
+        assert_eq!(
+            db.verify_account_credentials(&key)
+                .await
+                .expect("right key"),
+            1
+        );
+
+        let wrong_key = MasterKey::generate().expect("wrong key");
+        let err = db
+            .verify_account_credentials(&wrong_key)
+            .await
+            .expect_err("wrong key must fail decryption check");
+        assert!(matches!(err, AppError::Crypto(_)));
     }
 }
