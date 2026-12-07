@@ -1,25 +1,27 @@
 //! Lumen TV backend CLI.
 //!
 //! Commands: `init`, `doctor`, `google link`, `google sync`, `cache gc`,
-//! `pair approve`, and `serve`. Step 6 attaches the admin web UI and
-//! periodic background sync worker onto `serve`.
+//! `pair approve`, and `serve` (TV API, pairing, image proxy, admin web UI,
+//! periodic background sync worker, and cache janitor).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use lumen_tv::cache::{Clock, PassThroughCache, SystemClock, gc_offline};
 use lumen_tv::config::Config;
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::Db;
-use lumen_tv::db::accounts::AccountStatus;
 use lumen_tv::error::AppError;
+use lumen_tv::http::web::{AdminAuth, GoogleAccountLinker};
 use lumen_tv::http::{AppState, serve};
-use lumen_tv::providers::google::GoogleImageOrigin;
 use lumen_tv::providers::google::api::GoogleApi;
-use lumen_tv::providers::google::auth::{AccountAuth, GoogleAuth, generate_android_id};
+use lumen_tv::providers::google::auth::{AccountAuth, GoogleAuth};
 use lumen_tv::providers::google::sync::{GoogleLibrary, sync_account, sync_account_lifecycle};
+use lumen_tv::providers::google::{GoogleImageOrigin, link_google_account};
+use lumen_tv::sync_worker::{DEFAULT_CACHE_GC_INTERVAL, GoogleAccountSyncer, SyncWorker};
 
 #[derive(Parser)]
 #[command(name = "lumen", about = "Lumen TV photo slideshow backend")]
@@ -182,13 +184,57 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             db.migrate().await?;
             let auth = GoogleAuth::new()?;
             let api = GoogleApi::new()?;
-            let origin = Arc::new(GoogleImageOrigin::new(db.clone(), key, auth, api));
-            let cache = PassThroughCache::new(db.clone(), origin, cfg.cache_dir(), cfg.cache);
-            let state = AppState::new(db.clone(), cache);
+            let origin = Arc::new(GoogleImageOrigin::new(
+                db.clone(),
+                Arc::clone(&key),
+                auth.clone(),
+                api.clone(),
+            ));
+            let cache = PassThroughCache::new(
+                db.clone(),
+                origin.clone(),
+                cfg.cache_dir(),
+                cfg.cache.clone(),
+            );
+            let syncer = Arc::new(GoogleAccountSyncer::new(
+                db.clone(),
+                Arc::clone(&key),
+                auth.clone(),
+                api,
+            ));
+            let sync_worker = SyncWorker::new(
+                db.clone(),
+                syncer,
+                Duration::from_secs(cfg.sync.interval_secs),
+            );
+            sync_worker.start_periodic();
+            sync_worker.start_cache_janitor(cache.clone(), DEFAULT_CACHE_GC_INTERVAL);
+
+            let linker = Arc::new(GoogleAccountLinker::new(
+                db.clone(),
+                Arc::clone(&key),
+                auth,
+                Some(origin),
+            ));
+            let mut state = AppState::new(db.clone(), cache)
+                .with_sync_worker(sync_worker)
+                .with_account_linker(linker);
+            if let Some(admin_pw) = cfg.admin_password.clone() {
+                state = state.with_admin_auth(AdminAuth::from_master_key(&key, admin_pw));
+            } else {
+                tracing::warn!(
+                    "LUMEN_ADMIN_PASSWORD is not set; admin web UI is disabled (fail-closed)"
+                );
+            }
 
             let listener = tokio::net::TcpListener::bind(cfg.server.bind).await?;
             let local_addr = listener.local_addr()?;
-            tracing::info!(bind = %local_addr, "lumen HTTP server listening");
+            tracing::info!(
+                bind = %local_addr,
+                sync_interval_secs = cfg.sync.interval_secs,
+                admin_enabled = cfg.admin_password.is_some(),
+                "lumen HTTP server listening"
+            );
 
             let _report = serve(
                 listener,
@@ -244,41 +290,9 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 db.migrate().await?;
 
                 let auth = GoogleAuth::new()?;
-                // The cookie is single-use: exchange exactly once, then
-                // persist the master token before doing anything else.
-                let candidate_android_id = generate_android_id()?;
-                let cred = auth
-                    .exchange_oauth_token(&oauth_token, &candidate_android_id)
-                    .await
-                    .map_err(|e| AppError::Upstream(e.to_string()))?;
-                let account = db
-                    .upsert_google_account(
-                        &key,
-                        &cred.email,
-                        &cred.master_token,
-                        &candidate_android_id,
-                    )
-                    .await?;
-                let android_id = account.android_id.clone().ok_or_else(|| {
-                    AppError::Internal("stored account has no android_id".to_string())
-                })?;
-
-                // Validate the stored credential by minting a bearer token
-                // with the *persisted* android_id.
-                if let Err(e) = auth
-                    .mint_bearer(&cred.email, &cred.master_token, &android_id)
-                    .await
-                {
-                    if e.is_relink() {
-                        db.set_account_status(account.id, AccountStatus::NeedsRelink)
-                            .await?;
-                    }
-                    return Err(AppError::from(e));
-                }
-                println!(
-                    "linked Google account: {} (account id {})",
-                    cred.email, account.id
-                );
+                let account = link_google_account(&db, &key, &auth, &oauth_token).await?;
+                let email = account.email.as_deref().unwrap_or("?");
+                println!("linked Google account: {email} (account id {})", account.id);
                 Ok(())
             }
             GoogleCommand::Sync { account_id } => {

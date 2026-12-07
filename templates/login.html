@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Sign in — Lumen TV{% endblock %}
+{% block header %}
+<header>
+  <nav class="nav">
+    <a class="brand" href="/login">Lumen TV</a>
+  </nav>
+</header>
+{% endblock %}
+{% block content %}
+<div class="card">
+  <h1>Admin sign in</h1>
+  {% match notice %}
+    {% when Some with (msg) %}
+    <div class="banner banner-ok">{{ msg }}</div>
+    {% when None %}
+  {% endmatch %}
+  {% match error %}
+    {% when Some with (msg) %}
+    <div class="banner banner-err">{{ msg }}</div>
+    {% when None %}
+  {% endmatch %}
+  <form method="post" action="/login">
+    {% match next_path %}
+      {% when Some with (next) %}
+      <input type="hidden" name="next" value="{{ next }}">
+      {% when None %}
+    {% endmatch %}
+    <label for="password">Admin password</label>
+    <input id="password" type="password" name="password" autocomplete="current-password" required autofocus>
+    <button type="submit">Sign in</button>
+  </form>
+</div>
+{% endblock %}

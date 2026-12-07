@@ -23,6 +23,13 @@ pub struct CacheEntry {
     pub last_access: i64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheSummary {
+    pub positive_entries: i64,
+    pub negative_entries: i64,
+    pub total_bytes: i64,
+}
+
 fn cache_entry_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<CacheEntry> {
     Ok(CacheEntry {
         key: row.try_get("key")?,
@@ -118,6 +125,24 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(cache_entry_from_row).collect()
+    }
+
+    /// Aggregate entry counts and total disk bytes for the admin status page.
+    pub async fn cache_summary(&self) -> AppResult<CacheSummary> {
+        let row = sqlx::query(
+            "SELECT \
+                 COALESCE(SUM(CASE WHEN path IS NOT NULL THEN 1 ELSE 0 END), 0) AS positive_entries, \
+                 COALESCE(SUM(CASE WHEN path IS NULL THEN 1 ELSE 0 END), 0) AS negative_entries, \
+                 COALESCE(SUM(CASE WHEN path IS NOT NULL THEN bytes ELSE 0 END), 0) AS total_bytes \
+             FROM cache_entries",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(CacheSummary {
+            positive_entries: row.try_get("positive_entries")?,
+            negative_entries: row.try_get("negative_entries")?,
+            total_bytes: row.try_get("total_bytes")?,
+        })
     }
 }
 

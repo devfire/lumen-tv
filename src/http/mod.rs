@@ -1,12 +1,13 @@
 //! HTTP router, shared server state, and request extractors.
 //!
 //! Wires `/healthz`, `/readyz`, device-code pairing (`/v1/pair`,
-//! `/v1/pair/poll`), and the device-authenticated TV API (`/v1/me`,
-//! `/v1/slideshow/*`, `/v1/media/{id}/image`). Step 6 attaches the admin web
-//! UI and background sync worker.
+//! `/v1/pair/poll`), the device-authenticated TV API (`/v1/me`,
+//! `/v1/slideshow/*`, `/v1/media/{id}/image`), and the household admin web UI
+//! (`/`, `/login`, `/logout`, `/link`, `/pair`, `/sync`).
 
 pub mod pair;
 pub mod tv;
+pub mod web;
 
 use std::future::{Future, IntoFuture};
 use std::sync::Arc;
@@ -28,8 +29,11 @@ use crate::crypto::sha256_hex;
 use crate::db::Db;
 use crate::db::devices::Device;
 use crate::error::{AppError, AppResult};
+use crate::sync_worker::{SyncDrainReport, SyncWorker};
 
 use self::pair::PairingRateLimiter;
+pub use self::web::AdminSession;
+use self::web::{AccountLinker, AdminAuth, AdminLoginRateLimiter};
 
 const MAX_BEARER_TOKEN_LEN: usize = 256;
 const MAX_PAIR_REQUEST_BYTES: usize = 4096;
@@ -40,6 +44,10 @@ pub struct AppState {
     pub cache: PassThroughCache,
     pub clock: Arc<dyn Clock>,
     pub pair_limiter: PairingRateLimiter,
+    pub admin_auth: Option<AdminAuth>,
+    pub admin_login_limiter: AdminLoginRateLimiter,
+    pub sync_worker: Option<SyncWorker>,
+    pub account_linker: Option<Arc<dyn AccountLinker>>,
     draining: Arc<AtomicBool>,
 }
 
@@ -51,6 +59,10 @@ impl AppState {
             cache,
             clock,
             pair_limiter: PairingRateLimiter::default(),
+            admin_auth: None,
+            admin_login_limiter: AdminLoginRateLimiter::default(),
+            sync_worker: None,
+            account_linker: None,
             draining: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -60,12 +72,36 @@ impl AppState {
         self
     }
 
-    /// Flip readiness to failing and stop enqueueing new cache prefetches
-    /// before draining in-flight requests on shutdown (`rust-resilient-services` #8).
+    pub fn with_admin_auth(mut self, admin_auth: AdminAuth) -> Self {
+        self.admin_auth = Some(admin_auth);
+        self
+    }
+
+    pub fn with_admin_login_limiter(mut self, limiter: AdminLoginRateLimiter) -> Self {
+        self.admin_login_limiter = limiter;
+        self
+    }
+
+    pub fn with_sync_worker(mut self, worker: SyncWorker) -> Self {
+        self.sync_worker = Some(worker);
+        self
+    }
+
+    pub fn with_account_linker(mut self, linker: Arc<dyn AccountLinker>) -> Self {
+        self.account_linker = Some(linker);
+        self
+    }
+
+    /// Flip readiness to failing and signal background cache + sync workers to
+    /// stop accepting new work before draining in-flight tasks on shutdown
+    /// (`rust-resilient-services` #8).
     pub fn set_draining(&self, draining: bool) {
         self.draining.store(draining, Ordering::SeqCst);
         if draining {
             self.cache.begin_shutdown();
+            if let Some(worker) = &self.sync_worker {
+                worker.begin_shutdown();
+            }
         }
     }
 
@@ -133,19 +169,21 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/slideshow/peek", get(tv::get_slideshow_peek))
         .route("/v1/media/{id}/image", get(tv::get_media_image))
         .merge(pair_routes)
+        .merge(web::web_router())
         .with_state(state)
 }
 
-/// Summary of a graceful HTTP + cache shutdown drain.
+/// Summary of a graceful HTTP + cache + sync worker shutdown drain.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ShutdownReport {
     pub http_timed_out: bool,
     pub cache: CacheDrainReport,
+    pub sync: SyncDrainReport,
 }
 
 impl ShutdownReport {
     pub fn is_truncated(&self) -> bool {
-        self.http_timed_out || self.cache.timed_out
+        self.http_timed_out || self.cache.timed_out || self.sync.timed_out
     }
 }
 
@@ -214,7 +252,12 @@ where
         (http_result, http_timed_out, deadline)
     };
 
-    let cache = state.cache.drain_until(deadline).await;
+    let (cache, sync) = tokio::join!(state.cache.drain_until(deadline), async {
+        match &state.sync_worker {
+            Some(worker) => worker.shutdown_until(deadline).await,
+            None => SyncDrainReport::default(),
+        }
+    });
 
     if let Some(Err(err)) = http_result {
         return Err(AppError::Io(err));
@@ -223,6 +266,7 @@ where
     let report = ShutdownReport {
         http_timed_out,
         cache,
+        sync,
     };
     if report.is_truncated() {
         tracing::warn!(
@@ -231,12 +275,18 @@ where
             cache_completed = report.cache.completed,
             cache_aborted = report.cache.aborted,
             cache_panicked = report.cache.panicked,
+            sync_timed_out = report.sync.timed_out,
+            sync_completed = report.sync.completed,
+            sync_aborted = report.sync.aborted,
+            sync_panicked = report.sync.panicked,
             "lumen HTTP server stopped after shutdown drain deadline expired"
         );
     } else {
         tracing::info!(
             cache_completed = report.cache.completed,
             cache_panicked = report.cache.panicked,
+            sync_completed = report.sync.completed,
+            sync_panicked = report.sync.panicked,
             "lumen HTTP server stopped cleanly"
         );
     }

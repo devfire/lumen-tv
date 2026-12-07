@@ -8,3 +8,4 @@ pub mod error;
 pub mod http;
 pub mod providers;
 pub mod slideshow;
+pub mod sync_worker;

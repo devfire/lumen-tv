@@ -15,8 +15,11 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use hmac::{Hmac, Mac};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use sha2::{Digest, Sha256};
+
+type HmacSha256 = Hmac<Sha256>;
 
 use crate::error::AppError;
 
@@ -174,6 +177,23 @@ impl MasterKey {
         self.cipher()?
             .decrypt(&Nonce::from(nonce), Payload { msg: ct, aad })
             .map_err(|_| AppError::Crypto("decryption failed (wrong key or AAD)"))
+    }
+
+    /// Derive an independent 32-byte HMAC-SHA256 subkey bound to `context`
+    /// (domain separation so session cookies never reuse the AEAD key directly).
+    pub fn derive_hmac_key(&self, context: &[u8]) -> HmacKey {
+        let mut mac = match HmacSha256::new_from_slice(self.0.expose_secret()) {
+            Ok(m) => m,
+            // HMAC-SHA256 accepts keys of any length; this branch is unreachable.
+            Err(_) => {
+                let fallback = Sha256::digest(self.0.expose_secret());
+                let raw: [u8; KEY_LEN] = fallback.into();
+                return HmacKey(SecretBox::new(Box::new(raw)));
+            }
+        };
+        mac.update(context);
+        let derived: [u8; KEY_LEN] = mac.finalize().into_bytes().into();
+        HmacKey(SecretBox::new(Box::new(derived)))
     }
 
     /// Load the master key from `LUMEN_SECRET_KEY` if configured, else from the
@@ -370,6 +390,55 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// Returns `true` if `s` is a valid 64-character lowercase hexadecimal SHA-256 digest.
 pub fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// 32-byte HMAC-SHA256 key backed by [`secrecy::SecretBox`] (zeroized on drop,
+/// redacted `Debug`). Used to sign expiring admin session cookies and perform
+/// fixed-length constant-time password comparisons.
+pub struct HmacKey(SecretBox<[u8; KEY_LEN]>);
+
+impl fmt::Debug for HmacKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HmacKey([redacted])")
+    }
+}
+
+impl HmacKey {
+    /// Generate a fresh random 32-byte HMAC key from the OS CSPRNG.
+    pub fn generate() -> Result<Self, AppError> {
+        let mut fill_res = Ok(());
+        let key = SecretBox::init_with_mut(|bytes: &mut [u8; KEY_LEN]| {
+            fill_res = getrandom::fill(bytes);
+        });
+        fill_res.map_err(|_| AppError::Crypto("rng failure"))?;
+        Ok(Self(key))
+    }
+
+    /// Compute the 32-byte HMAC-SHA256 tag over `message`.
+    pub fn sign(&self, message: &[u8]) -> Result<[u8; KEY_LEN], AppError> {
+        let mut mac = HmacSha256::new_from_slice(self.0.expose_secret())
+            .map_err(|_| AppError::Crypto("invalid hmac key length"))?;
+        mac.update(message);
+        Ok(mac.finalize().into_bytes().into())
+    }
+
+    /// Verify `tag` against `message` in constant time.
+    pub fn verify(&self, message: &[u8], tag: &[u8]) -> bool {
+        let Ok(mut mac) = HmacSha256::new_from_slice(self.0.expose_secret()) else {
+            return false;
+        };
+        mac.update(message);
+        mac.verify_slice(tag).is_ok()
+    }
+
+    /// Constant-time comparison of two secrets via keyed fixed-length HMAC
+    /// digests, avoiding even length leakage on variable-length passwords.
+    pub fn verify_secret_text(&self, presented: &SecretText, expected: &SecretText) -> bool {
+        let Ok(expected_tag) = self.sign(expected.expose().as_bytes()) else {
+            return false;
+        };
+        self.verify(presented.expose().as_bytes(), &expected_tag)
+    }
 }
 
 /// Constant-time equality for token comparisons.
@@ -661,5 +730,30 @@ mod tests {
             .map(|e| e.expect("entry").file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("secret.key")]);
+    }
+
+    #[test]
+    fn hmac_key_sign_verify_domain_separation_and_redaction() {
+        let master = MasterKey::generate().expect("master");
+        let k1 = master.derive_hmac_key(b"lumen-tv:admin-session:v1");
+        let k2 = master.derive_hmac_key(b"lumen-tv:other-context:v1");
+
+        let dbg = format!("{k1:?}");
+        assert_eq!(dbg, "HmacKey([redacted])");
+
+        let tag = k1.sign(b"payload").expect("sign");
+        assert!(k1.verify(b"payload", &tag));
+        assert!(!k1.verify(b"tampered", &tag));
+        assert!(!k2.verify(b"payload", &tag), "domain separation must hold");
+
+        let mut bad = tag;
+        bad[0] ^= 0x01;
+        assert!(!k1.verify(b"payload", &bad));
+        assert!(!k1.verify(b"payload", &tag[..16]));
+
+        let pw = SecretText::new("correct-horse-battery-staple");
+        assert!(k1.verify_secret_text(&pw, &SecretText::new("correct-horse-battery-staple")));
+        assert!(!k1.verify_secret_text(&SecretText::new("wrong"), &pw));
+        assert!(!k1.verify_secret_text(&SecretText::new(""), &pw));
     }
 }

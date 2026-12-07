@@ -59,6 +59,20 @@ pub struct Account {
     pub created_at: i64,
 }
 
+/// Summary row combining `accounts`, `sync_state`, and media counts for the
+/// web admin status page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountDashboardRow {
+    pub id: i64,
+    pub provider: ProviderKind,
+    pub email: Option<String>,
+    pub status: AccountStatus,
+    pub sync_status: String,
+    pub last_sync_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub item_count: i64,
+}
+
 /// AAD binding an account's ciphertext to its row.
 pub fn account_aad(account_id: i64, provider: ProviderKind) -> Vec<u8> {
     format!("{account_id}|{}", provider.as_str()).into_bytes()
@@ -220,6 +234,42 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Dashboard overview joining each account with its `sync_state` and media
+    /// item count.
+    pub async fn list_account_dashboard(&self) -> AppResult<Vec<AccountDashboardRow>> {
+        let rows = sqlx::query(
+            "SELECT \
+                 a.id, a.provider, a.email, a.status, \
+                 COALESCE(s.status, 'uninitialized') AS sync_status, \
+                 s.last_sync_at, s.last_error, \
+                 (SELECT COUNT(*) FROM media_items m WHERE m.account_id = a.id) AS item_count \
+             FROM accounts a \
+             LEFT JOIN sync_state s ON s.account_id = a.id \
+             ORDER BY a.id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let provider_raw: String = row.try_get("provider")?;
+            let provider: ProviderKind = provider_raw.parse()?;
+            let status_raw: String = row.try_get("status")?;
+            let status: AccountStatus = status_raw.parse()?;
+            out.push(AccountDashboardRow {
+                id: row.try_get("id")?,
+                provider,
+                email: row.try_get("email")?,
+                status,
+                sync_status: row.try_get("sync_status")?,
+                last_sync_at: row.try_get("last_sync_at")?,
+                last_error: row.try_get("last_error")?,
+                item_count: row.try_get("item_count")?,
+            });
+        }
+        Ok(out)
     }
 }
 

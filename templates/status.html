@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% block title %}Status — Lumen TV{% endblock %}
+{% block header %}
+<header>
+  <nav class="nav">
+    <a class="brand" href="/">Lumen TV</a>
+    <a href="/">Status</a>
+    <a href="/pair">Approve TV</a>
+    <a href="/link">Link Google</a>
+    <form method="post" action="/logout">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="btn-secondary btn-sm">Sign out</button>
+    </form>
+  </nav>
+</header>
+{% endblock %}
+{% block content %}
+{% match notice %}
+  {% when Some with (msg) %}
+  <div class="banner banner-ok">{{ msg }}</div>
+  {% when None %}
+{% endmatch %}
+{% match warning %}
+  {% when Some with (msg) %}
+  <div class="banner banner-warn">{{ msg }}</div>
+  {% when None %}
+{% endmatch %}
+
+<div class="stats">
+  <div class="stat">
+    <div class="stat-label">Accounts</div>
+    <div class="stat-value">{{ accounts.len() }}</div>
+  </div>
+  <div class="stat">
+    <div class="stat-label">Media items</div>
+    <div class="stat-value">{{ total_media_items }}</div>
+  </div>
+  <div class="stat">
+    <div class="stat-label">Paired TVs</div>
+    <div class="stat-value">{{ devices.len() }}</div>
+  </div>
+  <div class="stat">
+    <div class="stat-label">Image cache</div>
+    <div class="stat-value">{{ cache_size_human }}</div>
+    <div class="muted">{{ cache_entries }} cached</div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="actions" style="justify-content: space-between; margin-bottom: 0.75rem;">
+    <h2 style="margin: 0;">Linked accounts</h2>
+    <div class="actions">
+      <a class="btn btn-secondary btn-sm" href="/link">Link Google account</a>
+      {% if !accounts.is_empty() && sync_available %}
+      <form method="post" action="/sync" style="margin: 0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn-sm">Sync all now</button>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if accounts.is_empty() %}
+  <p class="muted">No Google accounts linked yet. <a href="/link">Link one now</a>.</p>
+  {% else %}
+  {% for acct in accounts %}
+  <div class="row-item">
+    <div>
+      <strong>{{ acct.email }}</strong>
+      <span class="badge {{ acct.status_class }}">{{ acct.status_label }}</span>
+      <div class="muted">
+        {{ acct.provider }} &middot; {{ acct.item_count }} items &middot; sync: {{ acct.sync_status }}
+        {% match acct.last_sync_label %}
+          {% when Some with (ts) %} &middot; last sync: {{ ts }}{% when None %}{% endmatch %}
+      </div>
+      {% match acct.last_error %}
+        {% when Some with (err) %}
+        <div class="muted" style="color: var(--err-fg);">Last error: {{ err }}</div>
+        {% when None %}
+      {% endmatch %}
+    </div>
+    {% if sync_available %}
+    <form method="post" action="/sync" style="margin: 0;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="account_id" value="{{ acct.id }}">
+      <button type="submit" class="btn-secondary btn-sm">Sync now</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endfor %}
+  {% endif %}
+</div>
+
+<div class="card">
+  <div class="actions" style="justify-content: space-between; margin-bottom: 0.75rem;">
+    <h2 style="margin: 0;">Paired TV devices</h2>
+    <a class="btn btn-secondary btn-sm" href="/pair">Approve a TV</a>
+  </div>
+  {% if devices.is_empty() %}
+  <p class="muted">No TV devices paired yet. Open the Lumen app on your TV and enter its code on <a href="/pair">Approve TV</a>.</p>
+  {% else %}
+  {% for dev in devices %}
+  <div class="row-item">
+    <div>
+      <strong>{{ dev.name }}</strong>
+      <div class="muted">
+        ID #{{ dev.id }} &middot; {{ dev.account_count }} linked account(s)
+        {% match dev.last_seen_label %}
+          {% when Some with (ts) %} &middot; last seen: {{ ts }}{% when None %} &middot; never seen{% endmatch %}
+      </div>
+    </div>
+  </div>
+  {% endfor %}
+  {% endif %}
+</div>
+{% endblock %}

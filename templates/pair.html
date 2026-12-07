@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Approve TV — Lumen TV{% endblock %}
+{% block header %}
+<header>
+  <nav class="nav">
+    <a class="brand" href="/">Lumen TV</a>
+    <a href="/">Status</a>
+    <a href="/pair">Approve TV</a>
+    <a href="/link">Link Google</a>
+    <form method="post" action="/logout">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="btn-secondary btn-sm">Sign out</button>
+    </form>
+  </nav>
+</header>
+{% endblock %}
+{% block content %}
+<div class="card">
+  <h1>Approve a TV device</h1>
+  {% match error %}
+    {% when Some with (msg) %}
+    <div class="banner banner-err">{{ msg }}</div>
+    {% when None %}
+  {% endmatch %}
+  {% if accounts.is_empty() %}
+  <div class="banner banner-warn">
+    No Google accounts are linked yet. You can still pair the TV now, or <a href="/link">link an account</a> first.
+  </div>
+  {% endif %}
+  <form method="post" action="/pair">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="user_code">Code shown on TV</label>
+    <input id="user_code" class="code-input" type="text" name="user_code" value="{{ prefill_code }}" autocomplete="off" required placeholder="ABCD-EFGH">
+
+    <label for="device_name">TV name</label>
+    <input id="device_name" type="text" name="device_name" value="{{ device_name }}" maxlength="80" placeholder="Living Room TV">
+
+    {% if !accounts.is_empty() %}
+    <label>Accounts to show on this TV</label>
+    <div style="margin-bottom: 1rem;">
+      {% for acct in accounts %}
+      <label class="check-row">
+        <input type="checkbox" name="account_id" value="{{ acct.id }}" checked>
+        <span>{{ acct.email }} ({{ acct.provider }})</span>
+      </label>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <button type="submit">Approve TV</button>
+  </form>
+</div>
+{% endblock %}

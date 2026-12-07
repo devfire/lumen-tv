@@ -62,6 +62,16 @@ pub struct DeviceAccountSummary {
     pub status: AccountStatus,
 }
 
+/// Summary of a paired TV device for the web admin status page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceDashboardRow {
+    pub id: i64,
+    pub name: String,
+    pub created_at: i64,
+    pub last_seen: Option<i64>,
+    pub account_count: i64,
+}
+
 /// Newly created pairing secrets handed back to the TV on `POST /v1/pair`.
 #[derive(Debug)]
 pub struct StartedPairing {
@@ -586,6 +596,31 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(device_from_row).collect()
+    }
+
+    /// Dashboard overview of claimed paired devices with linked-account counts.
+    pub async fn list_device_dashboard(&self) -> AppResult<Vec<DeviceDashboardRow>> {
+        let rows = sqlx::query(
+            "SELECT \
+                 d.id, d.name, d.created_at, d.last_seen, \
+                 (SELECT COUNT(*) FROM device_accounts da WHERE da.device_id = d.id) AS account_count \
+             FROM devices d \
+             WHERE d.token_hash NOT LIKE 'pending:%' \
+             ORDER BY d.id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(DeviceDashboardRow {
+                id: row.try_get("id")?,
+                name: row.try_get("name")?,
+                created_at: row.try_get("created_at")?,
+                last_seen: row.try_get("last_seen")?,
+                account_count: row.try_get("account_count")?,
+            });
+        }
+        Ok(out)
     }
 }
 

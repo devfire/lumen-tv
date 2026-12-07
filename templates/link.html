@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Link Google Account — Lumen TV{% endblock %}
+{% block header %}
+<header>
+  <nav class="nav">
+    <a class="brand" href="/">Lumen TV</a>
+    <a href="/">Status</a>
+    <a href="/pair">Approve TV</a>
+    <a href="/link">Link Google</a>
+    <form method="post" action="/logout">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="btn-secondary btn-sm">Sign out</button>
+    </form>
+  </nav>
+</header>
+{% endblock %}
+{% block content %}
+<div class="card">
+  <h1>Link Google Photos account</h1>
+  {% match error %}
+    {% when Some with (msg) %}
+    <div class="banner banner-err">{{ msg }}</div>
+    {% when None %}
+  {% endmatch %}
+  <div class="banner banner-warn">
+    Use a <strong>laptop or desktop browser</strong> to copy the cookie — DevTools is awkward on a phone.
+    Where practical, use a dedicated Google account for your photo frame.
+  </div>
+  <ol>
+    <li>Open <code>https://accounts.google.com/EmbeddedSetup</code> in a desktop browser and sign in.</li>
+    <li>Open browser DevTools &rarr; <strong>Application</strong> (or Storage) &rarr; <strong>Cookies</strong> &rarr; <code>accounts.google.com</code>.</li>
+    <li>Copy the value of the <code>oauth_token</code> cookie and paste it below.</li>
+  </ol>
+  <p class="muted">
+    The cookie is <strong>single-use</strong>: Lumen exchanges it once for an encrypted master token.
+    If linking fails, obtain a fresh cookie before retrying.
+  </p>
+
+  {% if linker_available %}
+  <form method="post" action="/link">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="oauth_token">Google <code>oauth_token</code> cookie</label>
+    <input id="oauth_token" type="password" name="oauth_token" autocomplete="off" required placeholder="oauth2_4/...">
+    <button type="submit">Link account</button>
+  </form>
+  {% else %}
+  <p class="muted">Google account linking is not configured on this server instance.</p>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Admin disabled — Lumen TV{% endblock %}
+{% block header %}
+<header>
+  <nav class="nav">
+    <span class="brand">Lumen TV</span>
+  </nav>
+</header>
+{% endblock %}
+{% block content %}
+<div class="card">
+  <h1>Admin web UI is disabled</h1>
+  <div class="banner banner-warn">
+    Set the <code>LUMEN_ADMIN_PASSWORD</code> environment variable and restart
+    <code>lumen serve</code> to enable the household admin pages.
+  </div>
+  <p class="muted">
+    The TV API and CLI commands (<code>lumen pair approve</code>,
+    <code>lumen google link</code>, <code>lumen google sync</code>) remain available.
+  </p>
+</div>
+{% endblock %}

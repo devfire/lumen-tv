@@ -19,13 +19,58 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use tokio::io::AsyncWrite;
 
-use crate::crypto::{MasterKey, sha256_hex};
+use crate::crypto::{MasterKey, SecretText, sha256_hex};
 use crate::db::Db;
-use crate::db::accounts::AccountStatus;
+use crate::db::accounts::{Account, AccountStatus};
+use crate::error::{AppError, AppResult};
 use crate::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
 
 use self::api::GoogleApi;
-use self::auth::{AccountAuth, GoogleAuth};
+use self::auth::{AccountAuth, GoogleAuth, generate_android_id};
+
+/// Exchange a single-use EmbeddedSetup `oauth_token` cookie, persist the
+/// encrypted master token (preserving any existing `android_id` on relink),
+/// and validate the stored credential by minting a bearer token.
+///
+/// Shared by the CLI (`lumen google link`) and the Web admin (`POST /link`).
+pub async fn link_google_account(
+    db: &Db,
+    key: &MasterKey,
+    auth: &GoogleAuth,
+    oauth_token: &SecretText,
+) -> AppResult<Account> {
+    let trimmed = oauth_token.expose().trim();
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest(
+            "oauth_token must not be empty".to_string(),
+        ));
+    }
+    let clean_token = SecretText::new(trimmed);
+    let candidate_android_id = generate_android_id()?;
+    let cred = auth
+        .exchange_oauth_token(&clean_token, &candidate_android_id)
+        .await
+        .map_err(|e| AppError::Upstream(e.to_string()))?;
+    let account = db
+        .upsert_google_account(key, &cred.email, &cred.master_token, &candidate_android_id)
+        .await?;
+    let android_id = account
+        .android_id
+        .clone()
+        .ok_or_else(|| AppError::Internal("stored account has no android_id".to_string()))?;
+
+    if let Err(e) = auth
+        .mint_bearer(&cred.email, &cred.master_token, &android_id)
+        .await
+    {
+        if e.is_relink() {
+            db.set_account_status(account.id, AccountStatus::NeedsRelink)
+                .await?;
+        }
+        return Err(AppError::from(e));
+    }
+    Ok(account)
+}
 
 struct CachedAccountAuth {
     /// Fingerprint of the encrypted master token blob so a relink

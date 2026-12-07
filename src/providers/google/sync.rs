@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 
 use crate::crypto::{MasterKey, SecretText};
 use crate::db::Db;
@@ -216,10 +217,23 @@ pub async fn sync_account(
     source: &dyn LibrarySource,
     account_id: i64,
 ) -> AppResult<SyncReport> {
+    let never = CancellationToken::new();
+    sync_account_with_cancel(db, source, account_id, &never).await
+}
+
+/// Sync one account while honouring `cancel` at page boundaries so graceful
+/// shutdown stops cleanly after committing the last completed page.
+pub async fn sync_account_with_cancel(
+    db: &Db,
+    source: &dyn LibrarySource,
+    account_id: i64,
+    cancel: &CancellationToken,
+) -> AppResult<SyncReport> {
     let mut ctx = Ctx {
         db,
         source,
         account_id,
+        cancel,
         report: SyncReport::default(),
     };
     let result = ctx.run().await;
@@ -244,6 +258,7 @@ struct Ctx<'a> {
     db: &'a Db,
     source: &'a dyn LibrarySource,
     account_id: i64,
+    cancel: &'a CancellationToken,
     report: SyncReport,
 }
 
@@ -290,6 +305,10 @@ impl Ctx<'_> {
     ) -> AppResult<()> {
         let mut seen_resumes = HashSet::new();
         if fresh {
+            if self.cancel.is_cancelled() {
+                self.report.state = "paused (shutdown)".to_string();
+                return Ok(());
+            }
             self.check_page_budget()?;
             let page = self.source.state("").await?;
             if !page.sync_token.is_empty() {
@@ -301,6 +320,10 @@ impl Ctx<'_> {
             }
         }
         loop {
+            if self.cancel.is_cancelled() {
+                self.report.state = "paused (shutdown)".to_string();
+                return Ok(());
+            }
             seen_resumes.insert(resume.clone());
             self.check_page_budget()?;
             let page = self.source.page_init(&resume).await?;
@@ -354,6 +377,10 @@ impl Ctx<'_> {
     /// `trigger_next`, bounded and cycle-guarded.
     async fn delta(&mut self, mut sync_token: String) -> AppResult<()> {
         for _cycle in 0..MAX_DELTA_CYCLES {
+            if self.cancel.is_cancelled() {
+                self.report.state = "paused (shutdown)".to_string();
+                return Ok(());
+            }
             self.check_page_budget()?;
             let page = self.source.state(&sync_token).await?;
             let trigger = page.trigger_next;
@@ -382,6 +409,10 @@ impl Ctx<'_> {
             // Page within the cycle using the *old* sync token as context.
             let mut seen_resumes = HashSet::new();
             while !resume.is_empty() {
+                if self.cancel.is_cancelled() {
+                    self.report.state = "paused (shutdown)".to_string();
+                    return Ok(());
+                }
                 seen_resumes.insert(resume.clone());
                 self.check_page_budget()?;
                 let p = self.source.page(&resume, &sync_token).await?;
@@ -1104,5 +1135,64 @@ mod tests {
         assert!(!called);
         assert!(matches!(err, AppError::Crypto(_)), "unexpected: {err:?}");
         assert_eq!(account_status(&db, id).await, AccountStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn cancel_between_init_pages_commits_cleanly_and_resumes_next_run() {
+        let (db, id) = test_db().await;
+        let cancel = CancellationToken::new();
+
+        struct CancelAfterState {
+            cancel: CancellationToken,
+        }
+        #[async_trait]
+        impl LibrarySource for CancelAfterState {
+            async fn state(&self, _sync_token: &str) -> AppResult<LibraryPage> {
+                self.cancel.cancel();
+                Ok(page(vec![item("K1")], "R1", "S1"))
+            }
+            async fn page_init(&self, _resume_token: &str) -> AppResult<LibraryPage> {
+                Err(AppError::Internal(
+                    "page_init must not run after cancellation".to_string(),
+                ))
+            }
+            async fn page(&self, _resume_token: &str, _sync_token: &str) -> AppResult<LibraryPage> {
+                Err(AppError::Internal(
+                    "page must not run during init".to_string(),
+                ))
+            }
+        }
+
+        let source1 = CancelAfterState {
+            cancel: cancel.clone(),
+        };
+        let report1 = sync_account_with_cancel(&db, &source1, id, &cancel)
+            .await
+            .expect("cancelled sync returns Ok with committed progress");
+        assert_eq!(report1.pages, 1);
+        assert_eq!(report1.items, 1);
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Initializing {
+                resume_token: "R1".to_string(),
+                pending_sync_token: Some("S1".to_string()),
+            }
+        );
+
+        // Second run with an uncancelled token resumes from R1 to Ready.
+        let fake = FakeSource::default();
+        fake.inits
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K2")], "", "")));
+        let report2 = sync_account(&db, &fake, id).await.expect("resume");
+        assert_eq!(report2.pages, 1);
+        assert_eq!(report2.items, 1);
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S1".to_string(),
+            }
+        );
     }
 }
