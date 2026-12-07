@@ -11,7 +11,9 @@ use std::collections::HashSet;
 
 use async_trait::async_trait;
 
+use crate::crypto::{MasterKey, SecretText};
 use crate::db::Db;
+use crate::db::accounts::AccountStatus;
 use crate::db::sync::SyncState;
 use crate::error::{AppError, AppResult};
 
@@ -67,6 +69,143 @@ pub struct SyncReport {
     pub items: usize,
     pub deletions: usize,
     pub state: String,
+}
+
+/// Decrypted, validated credentials needed to authenticate a Google account's
+/// library sync calls.
+#[derive(Debug)]
+pub struct AccountCredentials {
+    pub email: String,
+    pub master_token: SecretText,
+    pub android_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncPhase {
+    BeforeSyncing,
+    Syncing,
+}
+
+/// Compute the [`AccountStatus`] to persist after a sync attempt fails, or
+/// `None` if `accounts.status` should be left untouched.
+///
+/// - [`AppError::NeedsRelink`] always transitions the account to
+///   [`AccountStatus::NeedsRelink`].
+/// - Any other error leaves the status untouched when [`AccountStatus::Syncing`]
+///   was never entered (e.g. local secret decryption failed, or the account was
+///   already in [`AccountStatus::NeedsRelink`]).
+/// - When [`AccountStatus::Syncing`] was entered from [`AccountStatus::Ok`] or
+///   a stale [`AccountStatus::Syncing`], a non-relink failure restores
+///   [`AccountStatus::Ok`].
+fn status_after_sync_error(
+    prior_status: AccountStatus,
+    phase: SyncPhase,
+    err: &AppError,
+) -> Option<AccountStatus> {
+    match err {
+        AppError::NeedsRelink => Some(AccountStatus::NeedsRelink),
+        AppError::Config(_)
+        | AppError::Db(_)
+        | AppError::Migrate(_)
+        | AppError::Io(_)
+        | AppError::Crypto(_)
+        | AppError::BadRequest(_)
+        | AppError::Unauthorized
+        | AppError::NotFound
+        | AppError::PairingExpired
+        | AppError::PairingLocked
+        | AppError::PairingAlreadyApproved
+        | AppError::RateLimited { .. }
+        | AppError::Upstream(_)
+        | AppError::Internal(_) => match phase {
+            SyncPhase::BeforeSyncing => None,
+            SyncPhase::Syncing => match prior_status {
+                AccountStatus::NeedsRelink => Some(AccountStatus::NeedsRelink),
+                AccountStatus::Ok | AccountStatus::Syncing => Some(AccountStatus::Ok),
+            },
+        },
+    }
+}
+
+/// Run one account's sync lifecycle: load and validate credentials, manage
+/// `accounts.status` transitions, and invoke `run_sync` to execute paging.
+///
+/// - Local credential checks (master token decryption, `email`, `android_id`)
+///   run before entering [`AccountStatus::Syncing`], so local failures leave
+///   `accounts.status` untouched.
+/// - Accounts already in [`AccountStatus::NeedsRelink`] are not overwritten
+///   with [`AccountStatus::Syncing`] during the sync attempt; they transition
+///   to [`AccountStatus::Ok`] only on success and remain
+///   [`AccountStatus::NeedsRelink`] on any error.
+/// - Accounts in [`AccountStatus::Ok`] (or a stale [`AccountStatus::Syncing`])
+///   enter [`AccountStatus::Syncing`], transition to [`AccountStatus::Ok`] on
+///   success or non-relink failure, and transition to
+///   [`AccountStatus::NeedsRelink`] on [`AppError::NeedsRelink`].
+pub async fn sync_account_lifecycle<F, Fut>(
+    db: &Db,
+    account_id: i64,
+    key: &MasterKey,
+    run_sync: F,
+) -> AppResult<SyncReport>
+where
+    F: FnOnce(AccountCredentials) -> Fut,
+    Fut: Future<Output = AppResult<SyncReport>>,
+{
+    let account = db
+        .get_account(account_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let prior_status = account.status;
+    let mut phase = SyncPhase::BeforeSyncing;
+
+    let result: AppResult<SyncReport> = async {
+        let master_token = account.master_token(key)?;
+        let email = account
+            .email
+            .clone()
+            .filter(|e| !e.is_empty())
+            .ok_or_else(|| AppError::Internal("stored account has no email".to_string()))?;
+        let android_id = account
+            .android_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| AppError::Internal("stored account has no android_id".to_string()))?;
+
+        if prior_status != AccountStatus::NeedsRelink {
+            db.set_account_status(account.id, AccountStatus::Syncing)
+                .await?;
+            phase = SyncPhase::Syncing;
+        }
+
+        run_sync(AccountCredentials {
+            email,
+            master_token,
+            android_id,
+        })
+        .await
+    }
+    .await;
+
+    match result {
+        Ok(report) => {
+            db.set_account_status(account.id, AccountStatus::Ok).await?;
+            Ok(report)
+        }
+        Err(err) => {
+            if let Some(next_status) = status_after_sync_error(prior_status, phase, &err)
+                && let Err(db_err) = db.set_account_status(account.id, next_status).await
+            {
+                tracing::error!(
+                    account_id = account.id,
+                    sync_error = %err,
+                    db_error = %db_err,
+                    "failed to update account status after sync error"
+                );
+                return Err(db_err);
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Sync one account to completion (or to the first error). On error the
@@ -715,5 +854,248 @@ mod tests {
                 sync_token: "S1".to_string()
             }
         );
+    }
+
+    async fn test_encrypted_account() -> (Db, MasterKey, i64) {
+        let db = Db::open_in_memory().await.expect("db");
+        db.migrate().await.expect("migrate");
+        let key = MasterKey::generate().expect("key");
+        let account = db
+            .upsert_google_account(
+                &key,
+                "a@b.c",
+                &SecretText::new("master-token"),
+                "android-1234",
+            )
+            .await
+            .expect("upsert account");
+        (db, key, account.id)
+    }
+
+    async fn account_status(db: &Db, id: i64) -> AccountStatus {
+        db.get_account(id)
+            .await
+            .expect("get account")
+            .expect("account exists")
+            .status
+    }
+
+    #[test]
+    fn status_after_sync_error_handles_all_phases_and_priors() {
+        let upstream = AppError::Upstream("503".to_string());
+        let crypto = AppError::Crypto("bad ciphertext");
+
+        // NeedsRelink error always yields NeedsRelink regardless of prior or phase.
+        for prior in [
+            AccountStatus::Ok,
+            AccountStatus::Syncing,
+            AccountStatus::NeedsRelink,
+        ] {
+            for phase in [SyncPhase::BeforeSyncing, SyncPhase::Syncing] {
+                assert_eq!(
+                    status_after_sync_error(prior, phase, &AppError::NeedsRelink),
+                    Some(AccountStatus::NeedsRelink)
+                );
+            }
+        }
+
+        // Failures before entering Syncing never mutate status.
+        for prior in [
+            AccountStatus::Ok,
+            AccountStatus::Syncing,
+            AccountStatus::NeedsRelink,
+        ] {
+            assert_eq!(
+                status_after_sync_error(prior, SyncPhase::BeforeSyncing, &crypto),
+                None
+            );
+            assert_eq!(
+                status_after_sync_error(prior, SyncPhase::BeforeSyncing, &upstream),
+                None
+            );
+        }
+
+        // Failures after entering Syncing preserve NeedsRelink and restore Ok otherwise.
+        assert_eq!(
+            status_after_sync_error(AccountStatus::NeedsRelink, SyncPhase::Syncing, &upstream),
+            Some(AccountStatus::NeedsRelink)
+        );
+        assert_eq!(
+            status_after_sync_error(AccountStatus::Ok, SyncPhase::Syncing, &upstream),
+            Some(AccountStatus::Ok)
+        );
+        assert_eq!(
+            status_after_sync_error(AccountStatus::Syncing, SyncPhase::Syncing, &upstream),
+            Some(AccountStatus::Ok)
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_transient_upstream_error_preserves_needs_relink() {
+        let (db, key, id) = test_encrypted_account().await;
+        db.set_account_status(id, AccountStatus::NeedsRelink)
+            .await
+            .expect("set needs_relink");
+
+        let fake = FakeSource::default();
+        fake.states
+            .lock()
+            .expect("l")
+            .push_back(Err(AppError::Upstream("503".to_string())));
+
+        let err = sync_account_lifecycle(&db, id, &key, |_creds| {
+            let db = &db;
+            let fake = &fake;
+            async move {
+                // NeedsRelink must not flicker to Syncing while sync runs.
+                assert_eq!(account_status(db, id).await, AccountStatus::NeedsRelink);
+                sync_account(db, fake, id).await
+            }
+        })
+        .await
+        .expect_err("upstream error must propagate");
+
+        assert!(matches!(err, AppError::Upstream(_)), "unexpected: {err:?}");
+        assert_eq!(account_status(&db, id).await, AccountStatus::NeedsRelink);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_crypto_error_preserves_needs_relink_without_calling_sync() {
+        let (db, _key, id) = test_encrypted_account().await;
+        db.set_account_status(id, AccountStatus::NeedsRelink)
+            .await
+            .expect("set needs_relink");
+        let wrong_key = MasterKey::generate().expect("wrong key");
+
+        let mut called = false;
+        let err = sync_account_lifecycle(&db, id, &wrong_key, |_creds| {
+            called = true;
+            async { Ok(SyncReport::default()) }
+        })
+        .await
+        .expect_err("wrong key must fail decryption");
+
+        assert!(!called, "sync closure must not run when decryption fails");
+        assert!(matches!(err, AppError::Crypto(_)), "unexpected: {err:?}");
+        assert_eq!(account_status(&db, id).await, AccountStatus::NeedsRelink);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_needs_relink_error_transitions_ok_account_to_needs_relink() {
+        let (db, key, id) = test_encrypted_account().await;
+        let fake = FakeSource::default();
+        fake.states
+            .lock()
+            .expect("l")
+            .push_back(Err(AppError::NeedsRelink));
+
+        let err = sync_account_lifecycle(&db, id, &key, |creds| {
+            let db = &db;
+            let fake = &fake;
+            async move {
+                assert_eq!(creds.email, "a@b.c");
+                assert_eq!(creds.master_token.expose(), "master-token");
+                assert_eq!(creds.android_id, "android-1234");
+                assert_eq!(account_status(db, id).await, AccountStatus::Syncing);
+                sync_account(db, fake, id).await
+            }
+        })
+        .await
+        .expect_err("needs_relink must propagate");
+
+        assert!(matches!(err, AppError::NeedsRelink), "unexpected: {err:?}");
+        assert_eq!(account_status(&db, id).await, AccountStatus::NeedsRelink);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_transient_error_restores_ok_account_from_syncing() {
+        let (db, key, id) = test_encrypted_account().await;
+        let fake = FakeSource::default();
+        fake.states
+            .lock()
+            .expect("l")
+            .push_back(Err(AppError::Upstream("timeout".to_string())));
+
+        let err = sync_account_lifecycle(&db, id, &key, |_creds| {
+            let db = &db;
+            let fake = &fake;
+            async move {
+                assert_eq!(account_status(db, id).await, AccountStatus::Syncing);
+                sync_account(db, fake, id).await
+            }
+        })
+        .await
+        .expect_err("upstream error must propagate");
+
+        assert!(matches!(err, AppError::Upstream(_)), "unexpected: {err:?}");
+        assert_eq!(account_status(&db, id).await, AccountStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_success_transitions_needs_relink_account_to_ok() {
+        let (db, key, id) = test_encrypted_account().await;
+        db.set_account_status(id, AccountStatus::NeedsRelink)
+            .await
+            .expect("set needs_relink");
+
+        let fake = FakeSource::default();
+        fake.states
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K1")], "", "S1")));
+
+        let report = sync_account_lifecycle(&db, id, &key, |_creds| {
+            let db = &db;
+            let fake = &fake;
+            async move { sync_account(db, fake, id).await }
+        })
+        .await
+        .expect("sync should succeed");
+
+        assert_eq!(report.items, 1);
+        assert_eq!(account_status(&db, id).await, AccountStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_stale_syncing_status_clears_to_ok_on_transient_error() {
+        let (db, key, id) = test_encrypted_account().await;
+        db.set_account_status(id, AccountStatus::Syncing)
+            .await
+            .expect("set stale syncing");
+
+        let fake = FakeSource::default();
+        fake.states
+            .lock()
+            .expect("l")
+            .push_back(Err(AppError::Upstream("503".to_string())));
+
+        let err = sync_account_lifecycle(&db, id, &key, |_creds| {
+            let db = &db;
+            let fake = &fake;
+            async move { sync_account(db, fake, id).await }
+        })
+        .await
+        .expect_err("upstream error must propagate");
+
+        assert!(matches!(err, AppError::Upstream(_)), "unexpected: {err:?}");
+        assert_eq!(account_status(&db, id).await, AccountStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_crypto_error_on_ok_account_leaves_status_ok() {
+        let (db, _key, id) = test_encrypted_account().await;
+        let wrong_key = MasterKey::generate().expect("wrong key");
+
+        let mut called = false;
+        let err = sync_account_lifecycle(&db, id, &wrong_key, |_creds| {
+            called = true;
+            async { Ok(SyncReport::default()) }
+        })
+        .await
+        .expect_err("wrong key must fail decryption");
+
+        assert!(!called);
+        assert!(matches!(err, AppError::Crypto(_)), "unexpected: {err:?}");
+        assert_eq!(account_status(&db, id).await, AccountStatus::Ok);
     }
 }

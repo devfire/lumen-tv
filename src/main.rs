@@ -19,7 +19,7 @@ use lumen_tv::http::{AppState, router};
 use lumen_tv::providers::google::GoogleImageOrigin;
 use lumen_tv::providers::google::api::GoogleApi;
 use lumen_tv::providers::google::auth::{AccountAuth, GoogleAuth, generate_android_id};
-use lumen_tv::providers::google::sync::{GoogleLibrary, sync_account};
+use lumen_tv::providers::google::sync::{GoogleLibrary, sync_account, sync_account_lifecycle};
 
 #[derive(Parser)]
 #[command(name = "lumen", about = "Lumen TV photo slideshow backend")]
@@ -302,27 +302,25 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 let mut failures = 0usize;
                 for account in &accounts {
                     let email = account.email.as_deref().unwrap_or("?");
-                    let result: Result<lumen_tv::providers::google::sync::SyncReport, AppError> =
-                        async {
-                            let master = account.master_token(&key)?;
-                            let android_id = account.android_id.clone().ok_or_else(|| {
-                                AppError::Internal("stored account has no android_id".to_string())
-                            })?;
+                    let result = sync_account_lifecycle(&db, account.id, &key, |creds| {
+                        let auth = auth.clone();
+                        let api = &api;
+                        let db = &db;
+                        let account_id = account.id;
+                        async move {
                             let account_auth = AccountAuth::new(
-                                auth.clone(),
-                                email.to_string(),
-                                master,
-                                android_id,
+                                auth,
+                                creds.email,
+                                creds.master_token,
+                                creds.android_id,
                             );
-                            db.set_account_status(account.id, AccountStatus::Syncing)
-                                .await?;
-                            let source = GoogleLibrary::new(&api, &account_auth);
-                            sync_account(&db, &source, account.id).await
+                            let source = GoogleLibrary::new(api, &account_auth);
+                            sync_account(db, &source, account_id).await
                         }
-                        .await;
+                    })
+                    .await;
                     match result {
                         Ok(report) => {
-                            db.set_account_status(account.id, AccountStatus::Ok).await?;
                             println!(
                                 "synced {email}: pages={} items={} deletions={} state={}",
                                 report.pages, report.items, report.deletions, report.state
@@ -330,12 +328,6 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                         }
                         Err(e) => {
                             failures += 1;
-                            if e.code() == "needs_relink" {
-                                db.set_account_status(account.id, AccountStatus::NeedsRelink)
-                                    .await?;
-                            } else {
-                                db.set_account_status(account.id, AccountStatus::Ok).await?;
-                            }
                             eprintln!("sync failed for {email}: {e}");
                         }
                     }
