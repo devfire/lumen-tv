@@ -448,9 +448,22 @@ impl Db {
         account_ids: &[i64],
         now_ms: i64,
     ) -> AppResult<(Device, SecretText)> {
+        let seed = generate_slideshow_seed()?;
+        self.create_device_direct_with_seed(name, account_ids, now_ms, seed)
+            .await
+    }
+
+    /// Create a paired device directly with an explicit deterministic
+    /// `slideshow_seed` (useful in tests that assert slideshow behaviour).
+    pub async fn create_device_direct_with_seed(
+        &self,
+        name: &str,
+        account_ids: &[i64],
+        now_ms: i64,
+        slideshow_seed: u64,
+    ) -> AppResult<(Device, SecretText)> {
         let token_raw = random_token(32)?;
         let token_hash = sha256_hex(token_raw.as_bytes());
-        let seed = generate_slideshow_seed()?;
         let clean_name = sanitize_device_name(name);
 
         let mut tx = self.pool.begin().await?;
@@ -460,7 +473,7 @@ impl Db {
         )
         .bind(&clean_name)
         .bind(&token_hash)
-        .bind(seed.cast_signed())
+        .bind(slideshow_seed.cast_signed())
         .bind(now_ms)
         .execute(&mut *tx)
         .await?
@@ -473,7 +486,7 @@ impl Db {
             Device {
                 id: device_id,
                 name: clean_name,
-                slideshow_seed: seed,
+                slideshow_seed,
                 created_at: now_ms,
                 last_seen: None,
             },
@@ -1050,5 +1063,25 @@ mod tests {
             linked.iter().map(|a| a.id).collect::<Vec<_>>(),
             vec![acct1, acct2]
         );
+    }
+
+    #[tokio::test]
+    async fn create_device_direct_with_seed_persists_exact_seed() {
+        let (db, acct) = setup_db().await;
+        // High bit set exercises the u64 <-> SQLite i64 cast roundtrip.
+        let seed = 0xF00D_CAFE_DEAD_BEEFu64;
+        let (device, tok) = db
+            .create_device_direct_with_seed("Seeded TV", &[acct], 1_700_000_000_000, seed)
+            .await
+            .expect("create seeded device");
+        assert_eq!(device.slideshow_seed, seed);
+
+        let token_hash = sha256_hex(tok.expose().as_bytes());
+        let authed = db
+            .authenticate_device(&token_hash, 1_700_000_000_000)
+            .await
+            .expect("auth")
+            .expect("device exists");
+        assert_eq!(authed.slideshow_seed, seed);
     }
 }

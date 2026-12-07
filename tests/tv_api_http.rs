@@ -612,8 +612,9 @@ async fn slideshow_next_prev_peek_wrap_dedup_deleted_skip_and_prefetch() {
         .await;
         unique_ids.push(id);
     }
-    // Duplicate of MK_0 with lower id? No, higher id and same content_version/res -> loses to MK_0.
-    let _dup = insert_photo(&db, acct, "MK_0_DUP", "DEDUP_0", 1_700_000_000_000, None).await;
+    // Duplicate of MK_0 with higher id and same content_version/res -> loses to MK_0
+    // until MK_0 is trashed.
+    let dup_id = insert_photo(&db, acct, "MK_0_DUP", "DEDUP_0", 1_700_000_000_000, None).await;
     // Trashed item must never appear.
     sqlx::query(
         "INSERT INTO media_items \
@@ -626,7 +627,7 @@ async fn slideshow_next_prev_peek_wrap_dedup_deleted_skip_and_prefetch() {
     .expect("trash");
 
     let (_dev, tok) = db
-        .create_device_direct("Den TV", &[acct], 0)
+        .create_device_direct_with_seed("Den TV", &[acct], 0, 0x5EED_CAFE_1234_5678)
         .await
         .expect("dev");
     let auth = format!("Bearer {}", tok.expose());
@@ -752,8 +753,11 @@ async fn slideshow_next_prev_peek_wrap_dedup_deleted_skip_and_prefetch() {
     assert_eq!(peek_items[2]["position"], 1);
     assert_eq!(peek_items[2]["item"]["id"], cycle_ids[1]);
 
-    // 5. Delete (trash) the photo at position 2; it vanishes naturally and total shrinks to 4.
-    let deleted_id = cycle_ids[2];
+    // 5. Delete (trash) a photo without a duplicate; it vanishes naturally and total shrinks to 4.
+    let deleted_id = *cycle_ids
+        .iter()
+        .find(|&&id| id != unique_ids[0])
+        .expect("non-duplicated photo");
     sqlx::query("UPDATE media_items SET is_trashed = 1 WHERE id = ?")
         .bind(deleted_id)
         .execute(db.pool())
@@ -779,6 +783,37 @@ async fn slideshow_next_prev_peek_wrap_dedup_deleted_skip_and_prefetch() {
         .collect();
     assert_eq!(remaining.len(), 4);
     assert!(!remaining.contains(&deleted_id));
+    assert!(!remaining.contains(&dup_id));
+
+    // 6. Delete (trash) the photo that has a duplicate (`unique_ids[0]`); its
+    //    non-trashed duplicate (`dup_id`) is promoted as the representative for
+    //    `DEDUP_0`, so `total` stays 4.
+    sqlx::query("UPDATE media_items SET is_trashed = 1 WHERE id = ?")
+        .bind(unique_ids[0])
+        .execute(db.pool())
+        .await
+        .expect("trash duplicated item");
+
+    let res = router(state.clone())
+        .oneshot(
+            Request::get("/v1/slideshow/peek?position=0&n=100")
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("peek after duplicate promotion");
+    let after_promote = body_json(res).await;
+    assert_eq!(after_promote["total"], 4);
+    let promoted_remaining: Vec<i64> = after_promote["items"]
+        .as_array()
+        .expect("arr")
+        .iter()
+        .map(|e| e["item"]["id"].as_i64().expect("id"))
+        .collect();
+    assert_eq!(promoted_remaining.len(), 4);
+    assert!(!promoted_remaining.contains(&unique_ids[0]));
+    assert!(promoted_remaining.contains(&dup_id));
 
     // Stale high position wraps cleanly to 0 on next.
     let res = router(state.clone())
@@ -826,7 +861,7 @@ async fn slideshow_peek_caps_n_at_8_and_handles_empty_library() {
     db.migrate().await.expect("migrate");
     let acct = insert_account(&db, "many@example.com").await;
     let (_dev, tok) = db
-        .create_device_direct("Big TV", &[acct], 0)
+        .create_device_direct_with_seed("Big TV", &[acct], 0, 0x0000_0000_0000_002A)
         .await
         .expect("dev");
     let auth = format!("Bearer {}", tok.expose());

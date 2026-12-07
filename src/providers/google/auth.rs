@@ -448,8 +448,12 @@ fn parse_bearer(values: &BTreeMap<String, String>) -> AuthResult<BearerToken> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use axum::Router;
+    use axum::routing::post;
+    use tokio::net::TcpListener;
+    use tokio::sync::{Barrier, Notify};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -596,38 +600,133 @@ mod tests {
     }
 
     fn bearer_mock(expiry: i64) -> ResponseTemplate {
-        ResponseTemplate::new(200)
-            .set_body_string(format!("Auth=bearer-xyz\nExpiry={expiry}\n"))
-            .set_delay(Duration::from_millis(50))
+        ResponseTemplate::new(200).set_body_string(format!("Auth=bearer-xyz\nExpiry={expiry}\n"))
+    }
+
+    /// Deterministic local `/bearer` server that pauses the single designated
+    /// call (`gate_on_call`) behind a `Notify` pair so single-flight coalescing
+    /// tests never rely on wall-clock sleeps. Any unexpected extra call
+    /// completes immediately rather than deadlocking the test.
+    struct GatedBearerServer {
+        uri: String,
+        calls: Arc<AtomicUsize>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl GatedBearerServer {
+        async fn start(responses: Vec<String>, gate_on_call: usize) -> Self {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let responses = Arc::new(responses);
+
+            let app = Router::new().route(
+                "/bearer",
+                post({
+                    let calls = Arc::clone(&calls);
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    let responses = Arc::clone(&responses);
+                    move || {
+                        let calls = Arc::clone(&calls);
+                        let entered = Arc::clone(&entered);
+                        let release = Arc::clone(&release);
+                        let responses = Arc::clone(&responses);
+                        async move {
+                            let idx = calls.fetch_add(1, Ordering::SeqCst);
+                            if idx == gate_on_call {
+                                entered.notify_one();
+                                release.notified().await;
+                            }
+                            responses
+                                .get(idx)
+                                .or_else(|| responses.last())
+                                .cloned()
+                                .unwrap_or_default()
+                        }
+                    }
+                }),
+            );
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local_addr");
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            Self {
+                uri: format!("http://{addr}"),
+                calls,
+                entered,
+                release,
+                handle,
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for GatedBearerServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
     }
 
     #[tokio::test]
     async fn concurrent_bearer_calls_mint_once() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/bearer"))
-            .respond_with(bearer_mock(FUTURE_EXPIRY))
-            .expect(1)
-            .mount(&server)
-            .await;
+        let server = GatedBearerServer::start(
+            vec![format!("Auth=bearer-xyz\nExpiry={FUTURE_EXPIRY}\n")],
+            0,
+        )
+        .await;
+        let auth = GoogleAuth::with_parts(
+            http_client().expect("client"),
+            AuthEndpoints::under_base(&server.uri),
+        );
         let account = Arc::new(AccountAuth::new(
-            auth_for(&server).await,
+            auth,
             "a@b.c".to_string(),
             SecretText::new("master"),
             "0123456789abcdef".to_string(),
         ));
+
+        // Start the first caller and wait until its mint request is in-flight
+        // on the server (so it deterministically holds `account.cached`).
         let mut handles = Vec::new();
-        for _ in 0..8 {
+        {
             let account = Arc::clone(&account);
             handles.push(tokio::spawn(async move { account.bearer().await }));
         }
+        server.entered.notified().await;
+
+        // Queue 7 concurrent callers while the first mint is still in-flight.
+        let started = Arc::new(Barrier::new(8));
+        for _ in 0..7 {
+            let account = Arc::clone(&account);
+            let started = Arc::clone(&started);
+            handles.push(tokio::spawn(async move {
+                started.wait().await;
+                account.bearer().await
+            }));
+        }
+        started.wait().await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // Release the in-flight mint and confirm every caller receives the
+        // coalesced token from a single upstream request.
+        server.release.notify_one();
         for h in handles {
             let token = h.await.expect("join").expect("bearer");
             assert_eq!(token.expose(), "bearer-xyz");
         }
         // Second wave is served from cache: still exactly one mint total.
         account.bearer().await.expect("cached bearer");
-        server.verify().await;
+        assert_eq!(server.calls(), 1);
     }
 
     #[tokio::test]
@@ -652,41 +751,21 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_refresh_on_same_failed_token_mints_once() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/bearer"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(format!("Auth=stale-tok\nExpiry={FUTURE_EXPIRY}\n")),
-            )
-            .up_to_n_times(1)
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/bearer"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(format!("Auth=fresh-tok\nExpiry={FUTURE_EXPIRY}\n"))
-                    .set_delay(Duration::from_millis(50)),
-            )
-            .up_to_n_times(1)
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/bearer"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(format!("Auth=newer-tok\nExpiry={FUTURE_EXPIRY}\n")),
-            )
-            .up_to_n_times(1)
-            .expect(1)
-            .mount(&server)
-            .await;
-
+        let server = GatedBearerServer::start(
+            vec![
+                format!("Auth=stale-tok\nExpiry={FUTURE_EXPIRY}\n"),
+                format!("Auth=fresh-tok\nExpiry={FUTURE_EXPIRY}\n"),
+                format!("Auth=newer-tok\nExpiry={FUTURE_EXPIRY}\n"),
+            ],
+            1,
+        )
+        .await;
+        let auth = GoogleAuth::with_parts(
+            http_client().expect("client"),
+            AuthEndpoints::under_base(&server.uri),
+        );
         let account = Arc::new(AccountAuth::new(
-            auth_for(&server).await,
+            auth,
             "a@b.c".to_string(),
             SecretText::new("master"),
             "0123456789abcdef".to_string(),
@@ -695,23 +774,38 @@ mod tests {
         let stale = account.bearer().await.expect("initial bearer");
         assert_eq!(stale.expose(), "stale-tok");
 
-        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        // Start the first refresh and wait until its request is paused on the
+        // server, proving all subsequent callers race while it is in-flight.
         let mut handles = Vec::new();
-        for _ in 0..8 {
+        {
             let account = Arc::clone(&account);
-            let barrier = Arc::clone(&barrier);
+            let failed = stale.clone();
+            handles.push(tokio::spawn(async move { account.refresh(&failed).await }));
+        }
+        server.entered.notified().await;
+
+        let started = Arc::new(Barrier::new(8));
+        for _ in 0..7 {
+            let account = Arc::clone(&account);
+            let started = Arc::clone(&started);
             let failed = stale.clone();
             handles.push(tokio::spawn(async move {
-                barrier.wait().await;
+                started.wait().await;
                 account.refresh(&failed).await
             }));
         }
+        started.wait().await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        server.release.notify_one();
         let mut fresh = None;
         for h in handles {
             let token = h.await.expect("join").expect("refresh");
             assert_eq!(token.expose(), "fresh-tok");
             fresh = Some(token);
         }
+        assert_eq!(server.calls(), 2);
 
         // A subsequent 401 on the newly minted token must trigger a real refresh.
         let newer = account
@@ -719,6 +813,6 @@ mod tests {
             .await
             .expect("second refresh");
         assert_eq!(newer.expose(), "newer-tok");
-        server.verify().await;
+        assert_eq!(server.calls(), 3);
     }
 }
