@@ -18,7 +18,7 @@ use axum::http::header::{
     X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{Request, StatusCode};
-use lumen_tv::cache::{Clock, PassThroughCache};
+use lumen_tv::cache::{Clock, PassThroughCache, cache_key};
 use lumen_tv::config::CacheConfig;
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::Db;
@@ -405,6 +405,221 @@ async fn ttl_expiry_and_grace_stale_if_error_over_http() {
     assert_eq!(res.headers()[CONTENT_TYPE], "image/webp");
     assert_eq!(body_bytes(res).await, b"v2-refreshed");
     assert_eq!(origin.calls(), 3);
+}
+
+#[tokio::test]
+async fn ttl_refresh_changes_etag_and_invalidates_if_none_match() {
+    let (db, _acct, media_id, auth) = seed_db_with_photo(false).await;
+    let dir = TestDir::new("etag-refresh");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(FakeOrigin::new(vec![
+        FakeReply::Bytes {
+            bytes: b"v1-photo-bytes".to_vec(),
+            content_type: "image/jpeg".to_string(),
+        },
+        FakeReply::Bytes {
+            bytes: b"v2-updated-photo-bytes-longer".to_vec(),
+            content_type: "image/jpeg".to_string(),
+        },
+        FakeReply::Bytes {
+            bytes: b"v2-updated-photo-bytes-longer".to_vec(),
+            content_type: "image/webp".to_string(),
+        },
+        FakeReply::Bytes {
+            bytes: b"v2-updated-photo-bytes-longer".to_vec(),
+            content_type: "image/webp".to_string(),
+        },
+    ]));
+    let cache = PassThroughCache::with_clock(
+        db.clone(),
+        origin.clone(),
+        dir.path().to_path_buf(),
+        test_cache_config(),
+        clock.clone(),
+    );
+    let state = AppState::new(db, cache);
+    let uri = format!("/v1/media/{media_id}/image?size=1080p");
+
+    // 1. Seed cache with v1 and capture ETag.
+    let res1 = router(state.clone())
+        .oneshot(
+            Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("v1");
+    assert_eq!(res1.status(), StatusCode::OK);
+    assert_eq!(res1.headers()["x-cache"], "MISS");
+    let etag_v1 = res1.headers()[ETAG].to_str().expect("etag v1").to_string();
+    assert_eq!(body_bytes(res1).await, b"v1-photo-bytes");
+
+    // 2. While fresh, If-None-Match with v1 ETag returns 304.
+    let res_304 = router(state.clone())
+        .oneshot(
+            Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
+                .header(IF_NONE_MATCH, &etag_v1)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("304");
+    assert_eq!(res_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(res_304.headers()[ETAG], etag_v1.as_str());
+
+    // 3. After TTL expiry, origin returns different bytes: old If-None-Match
+    // must receive 200 OK with a new ETag and the refreshed bytes (not 304).
+    clock.advance_secs(61);
+    let res2 = router(state.clone())
+        .oneshot(
+            Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
+                .header(IF_NONE_MATCH, &etag_v1)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("v2");
+    assert_eq!(res2.status(), StatusCode::OK);
+    assert_eq!(res2.headers()["x-cache"], "MISS");
+    assert_eq!(res2.headers()[CONTENT_TYPE], "image/jpeg");
+    assert_eq!(
+        res2.headers()[CONTENT_LENGTH],
+        b"v2-updated-photo-bytes-longer".len().to_string().as_str()
+    );
+    let etag_v2 = res2.headers()[ETAG].to_str().expect("etag v2").to_string();
+    assert_ne!(etag_v2, etag_v1, "ETag must change when bytes change");
+    assert_eq!(body_bytes(res2).await, b"v2-updated-photo-bytes-longer");
+
+    // 4. Conditional GET with the new v2 ETag now returns 304 Not Modified.
+    let res2_304 = router(state.clone())
+        .oneshot(
+            Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
+                .header(IF_NONE_MATCH, &etag_v2)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("v2 304");
+    assert_eq!(res2_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(res2_304.headers()["x-cache"], "HIT");
+    assert_eq!(res2_304.headers()[ETAG], etag_v2.as_str());
+
+    // 5. After TTL expiry, same bytes with a different Content-Type also
+    // changes ETag so conditional GET receives 200 OK with the new Content-Type.
+    clock.advance_secs(61);
+    let res3 = router(state.clone())
+        .oneshot(
+            Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
+                .header(IF_NONE_MATCH, &etag_v2)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("v3");
+    assert_eq!(res3.status(), StatusCode::OK);
+    assert_eq!(res3.headers()[CONTENT_TYPE], "image/webp");
+    let etag_v3 = res3.headers()[ETAG].to_str().expect("etag v3").to_string();
+    assert_ne!(
+        etag_v3, etag_v2,
+        "ETag must change when Content-Type changes"
+    );
+    assert_eq!(body_bytes(res3).await, b"v2-updated-photo-bytes-longer");
+
+    // 6. After TTL expiry, identical bytes + Content-Type yields the same ETag
+    // and honors If-None-Match with 304 Not Modified.
+    clock.advance_secs(61);
+    let res4 = router(state)
+        .oneshot(
+            Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
+                .header(IF_NONE_MATCH, &etag_v3)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("v4 304");
+    assert_eq!(res4.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(res4.headers()[ETAG], etag_v3.as_str());
+    assert!(body_bytes(res4).await.is_empty());
+    assert_eq!(origin.calls(), 4);
+}
+
+#[tokio::test]
+async fn content_length_matches_opened_file_metadata_under_concurrent_replacement() {
+    let (db, _acct, media_id, auth) = seed_db_with_photo(false).await;
+    let dir = TestDir::new("content-length-fd");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(FakeOrigin::new(vec![FakeReply::Bytes {
+        bytes: b"short".to_vec(),
+        content_type: "image/jpeg".to_string(),
+    }]));
+    let cache = PassThroughCache::with_clock(
+        db.clone(),
+        origin,
+        dir.path().to_path_buf(),
+        test_cache_config(),
+        clock,
+    );
+    let state = AppState::new(db.clone(), cache);
+    let uri = format!("/v1/media/{media_id}/image?size=1080p");
+
+    // Seed cache with a 5-byte image (DB row records bytes = 5).
+    let res1 = router(state.clone())
+        .oneshot(
+            Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("seed");
+    assert_eq!(res1.status(), StatusCode::OK);
+    assert_eq!(res1.headers()[CONTENT_LENGTH], "5");
+    assert_eq!(body_bytes(res1).await, b"short");
+
+    // Simulate a concurrent TTL refresh atomically renaming a differently-sized
+    // file onto the cached path while the caller still holds stale DB metadata
+    // (`bytes = 5`).
+    let rec = db
+        .get_media_item(media_id)
+        .await
+        .expect("get media")
+        .expect("media exists");
+    let key = cache_key(&MediaRef::try_from(&rec).expect("ref"), SizeBucket::P1080);
+    let entry = db
+        .get_cache_entry(&key)
+        .await
+        .expect("get cache entry")
+        .expect("entry exists");
+    let file_path = dir.path().join(entry.path.expect("path"));
+    let replacement = b"much-longer-concurrently-refreshed-payload";
+    let tmp_path = dir.path().join("replacement.tmp");
+    std::fs::write(&tmp_path, replacement).expect("write tmp");
+    std::fs::rename(&tmp_path, &file_path).expect("atomic rename");
+
+    // Response Content-Length must match the opened file's actual length (42),
+    // not the stale DB byte count (5).
+    let res2 = router(state)
+        .oneshot(
+            Request::get(&uri)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("served");
+    assert_eq!(res2.status(), StatusCode::OK);
+    assert_eq!(
+        res2.headers()[CONTENT_LENGTH],
+        replacement.len().to_string().as_str()
+    );
+    let body = body_bytes(res2).await;
+    assert_eq!(body, replacement);
 }
 
 #[tokio::test]

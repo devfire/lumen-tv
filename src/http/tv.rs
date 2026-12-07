@@ -288,10 +288,21 @@ pub async fn get_media_image(
                 .get_or_fetch(&media_ref, bucket)
                 .await
                 .map_err(AppError::from)?;
+            if let Some(inm) = if_none_match
+                && etag_matches(inm, &hit.etag)
+            {
+                return build_not_modified(&hit);
+            }
             File::open(&hit.path).await?
         }
         Err(err) => return Err(AppError::Io(err)),
     };
+
+    // Derive Content-Length from the opened file handle itself rather than
+    // `hit.bytes` so a concurrent TTL refresh atomically renaming a differently-
+    // sized file onto `hit.path` before `File::open` cannot mismatch the body
+    // streamed by `ReaderStream`.
+    let content_length = file.metadata().await?.len();
 
     let stream = ReaderStream::new(file);
     let mut resp = Response::new(Body::from_stream(stream));
@@ -304,11 +315,7 @@ pub async fn get_media_image(
             AppError::Internal("cached content-type is not a valid HTTP header".to_string())
         })?,
     );
-    resp_headers.insert(
-        CONTENT_LENGTH,
-        HeaderValue::from_str(&hit.bytes.to_string())
-            .map_err(|_| AppError::Internal("invalid content-length header".to_string()))?,
-    );
+    resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(content_length));
     Ok(resp)
 }
 

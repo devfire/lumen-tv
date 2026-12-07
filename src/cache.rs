@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, watch};
@@ -163,6 +164,14 @@ struct CommittedObject {
     path: PathBuf,
     content_type: String,
     bytes: u64,
+    etag: String,
+}
+
+/// Strong HTTP representation ETag derived from the normalized `Content-Type`
+/// and SHA-256 hex digest of the downloaded bytes (RFC 9110 §8.8.3).
+fn representation_etag(content_type: &str, content_sha256: &str) -> String {
+    let raw = format!("{content_type}|{content_sha256}");
+    sha256_hex(raw.as_bytes())
 }
 
 type InFlightResult = Result<CommittedObject, SharedFetchError>;
@@ -332,7 +341,7 @@ impl PassThroughCache {
                                 .content_type
                                 .unwrap_or_else(|| "application/octet-stream".to_string()),
                             bytes: u64::try_from(entry.bytes).unwrap_or(0),
-                            etag: key,
+                            etag: entry.etag.filter(|s| !s.is_empty()).unwrap_or(key),
                             age_secs: ms_to_age_secs(age_ms),
                             ttl_secs: self.inner.config.ttl_secs,
                             status: CacheStatus::Hit,
@@ -346,7 +355,10 @@ impl PassThroughCache {
                                 .content_type
                                 .unwrap_or_else(|| "application/octet-stream".to_string()),
                             bytes: u64::try_from(entry.bytes).unwrap_or(0),
-                            etag: key.clone(),
+                            etag: entry
+                                .etag
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| key.clone()),
                             age_secs: ms_to_age_secs(age_ms),
                             ttl_secs: self.inner.config.ttl_secs,
                             status: CacheStatus::Stale,
@@ -387,7 +399,7 @@ impl PassThroughCache {
                 path: committed.path,
                 content_type: committed.content_type,
                 bytes: committed.bytes,
-                etag: key.to_string(),
+                etag: committed.etag,
                 age_secs: 0,
                 ttl_secs: self.inner.config.ttl_secs,
                 status: CacheStatus::Miss,
@@ -848,8 +860,8 @@ async fn download_and_commit(
         tmp_guard.disarm();
         return Err(SharedFetchError::Internal(format!("flush temp file: {e}")));
     }
-    let bytes_written = writer.written;
-    drop(writer);
+    let (bytes_written, content_sha256) = writer.finish();
+    let etag = representation_etag(&content_type, &content_sha256);
 
     if let Some(parent) = final_path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -870,6 +882,7 @@ async fn download_and_commit(
         path: Some(rel_path),
         bytes: i64::try_from(bytes_written).unwrap_or(i64::MAX),
         content_type: Some(content_type.clone()),
+        etag: Some(etag.clone()),
         fetched_at: now,
         last_access: now,
     };
@@ -885,6 +898,7 @@ async fn download_and_commit(
         path: final_path,
         content_type,
         bytes: bytes_written,
+        etag,
     })
 }
 
@@ -897,9 +911,11 @@ fn unique_tmp_name(key: &str) -> Result<String, SharedFetchError> {
 }
 
 /// Hard-capped `AsyncWrite` wrapper so no origin implementation can ever write
-/// more than `max_bytes` to disk.
+/// more than `max_bytes` to disk, streaming a SHA-256 digest of written bytes
+/// for content-based HTTP `ETag` generation.
 struct CappedWriter<W> {
     inner: W,
+    hasher: Sha256,
     written: u64,
     max_bytes: u64,
     exceeded: bool,
@@ -909,10 +925,18 @@ impl<W> CappedWriter<W> {
     fn new(inner: W, max_bytes: u64) -> Self {
         Self {
             inner,
+            hasher: Sha256::new(),
             written: 0,
             max_bytes,
             exceeded: false,
         }
+    }
+
+    /// Consume the writer (closing `inner`) and return `(bytes_written, sha256_hex)`.
+    fn finish(self) -> (u64, String) {
+        let digest = self.hasher.finalize();
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        (self.written, hex)
     }
 }
 
@@ -932,6 +956,12 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CappedWriter<W> {
         }
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
+                let Some(written_slice) = buf.get(..n) else {
+                    return Poll::Ready(Err(io::Error::other(
+                        "underlying writer reported more bytes written than buffer length",
+                    )));
+                };
+                self.hasher.update(written_slice);
                 self.written = self
                     .written
                     .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
@@ -1258,8 +1288,111 @@ mod tests {
             .expect("refetch");
         assert_eq!(h2.status, CacheStatus::Miss);
         assert_eq!(h2.content_type, "image/webp");
+        assert_ne!(h2.etag, h1.etag);
         assert_eq!(std::fs::read(&h2.path).expect("read"), b"new-bytes-v2");
         assert_eq!(origin.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn etag_tracks_representation_bytes_and_content_type_across_hit_refresh_and_stale() {
+        let (db, acct) = test_db().await;
+        let dir = TestDir::new("etag-content");
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let origin = Arc::new(ScriptedOrigin::new(vec![
+            ScriptedResponse::Image {
+                bytes: b"v1-bytes".to_vec(),
+                content_type: "image/jpeg".to_string(),
+            },
+            // Same bytes and same content-type after TTL -> identical ETag.
+            ScriptedResponse::Image {
+                bytes: b"v1-bytes".to_vec(),
+                content_type: "image/jpeg".to_string(),
+            },
+            // Different bytes, same content-type -> new ETag.
+            ScriptedResponse::Image {
+                bytes: b"v2-bytes-updated".to_vec(),
+                content_type: "image/jpeg".to_string(),
+            },
+            // Same bytes as v2, different content-type -> new ETag.
+            ScriptedResponse::Image {
+                bytes: b"v2-bytes-updated".to_vec(),
+                content_type: "image/webp".to_string(),
+            },
+            // Transient origin error inside grace -> STALE preserves v2/webp ETag.
+            ScriptedResponse::Error(OriginError::Upstream("503".into())),
+        ]));
+        let cache = PassThroughCache::with_clock(
+            db.clone(),
+            origin.clone(),
+            dir.path().to_path_buf(),
+            test_config(),
+            clock.clone(),
+        );
+        let item = media(acct, "MK_ETAG");
+
+        let h1 = cache
+            .get_or_fetch(&item, SizeBucket::P1080)
+            .await
+            .expect("v1 miss");
+        assert_ne!(h1.etag, h1.key, "ETag must not be hardcoded to cache key");
+        let row1 = db
+            .get_cache_entry(&h1.key)
+            .await
+            .expect("db get")
+            .expect("row");
+        assert_eq!(row1.etag.as_deref(), Some(h1.etag.as_str()));
+
+        // Fresh HIT returns the exact same persisted ETag.
+        clock.advance_secs(10);
+        let h1_hit = cache
+            .get_or_fetch(&item, SizeBucket::P1080)
+            .await
+            .expect("v1 hit");
+        assert_eq!(h1_hit.status, CacheStatus::Hit);
+        assert_eq!(h1_hit.etag, h1.etag);
+
+        // TTL expiry with identical bytes + content-type preserves ETag.
+        clock.advance_secs(60);
+        let h1_same = cache
+            .get_or_fetch(&item, SizeBucket::P1080)
+            .await
+            .expect("same refresh");
+        assert_eq!(h1_same.status, CacheStatus::Miss);
+        assert_eq!(h1_same.etag, h1.etag);
+
+        // TTL expiry with updated bytes produces a new ETag.
+        clock.advance_secs(61);
+        let h2 = cache
+            .get_or_fetch(&item, SizeBucket::P1080)
+            .await
+            .expect("v2 bytes");
+        assert_ne!(h2.etag, h1.etag);
+        clock.advance_secs(5);
+        let h2_hit = cache
+            .get_or_fetch(&item, SizeBucket::P1080)
+            .await
+            .expect("v2 hit");
+        assert_eq!(h2_hit.status, CacheStatus::Hit);
+        assert_eq!(h2_hit.etag, h2.etag);
+
+        // TTL expiry with same bytes but changed Content-Type produces a new ETag.
+        clock.advance_secs(60);
+        let h3 = cache
+            .get_or_fetch(&item, SizeBucket::P1080)
+            .await
+            .expect("v2 webp");
+        assert_ne!(h3.etag, h2.etag);
+        assert_ne!(h3.etag, h1.etag);
+
+        // Grace fallback preserves the cached representation's ETag.
+        clock.advance_secs(90);
+        let stale = cache
+            .get_or_fetch(&item, SizeBucket::P1080)
+            .await
+            .expect("stale");
+        assert_eq!(stale.status, CacheStatus::Stale);
+        assert_eq!(stale.etag, h3.etag);
+        assert_eq!(origin.calls(), 5);
     }
 
     #[tokio::test]
@@ -1710,6 +1843,7 @@ mod tests {
             path: Some("../../etc/passwd".to_string()),
             bytes: 100,
             content_type: Some("image/jpeg".to_string()),
+            etag: None,
             fetched_at: 1_700_000_000_000,
             last_access: 1_700_000_000_000,
         })

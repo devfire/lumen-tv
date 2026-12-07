@@ -18,6 +18,7 @@ pub struct CacheEntry {
     pub path: Option<String>,
     pub bytes: i64,
     pub content_type: Option<String>,
+    pub etag: Option<String>,
     pub fetched_at: i64,
     pub last_access: i64,
 }
@@ -25,7 +26,7 @@ pub struct CacheEntry {
 impl Db {
     pub async fn get_cache_entry(&self, key: &str) -> AppResult<Option<CacheEntry>> {
         let row = sqlx::query(
-            "SELECT key, account_id, path, bytes, content_type, fetched_at, last_access \
+            "SELECT key, account_id, path, bytes, content_type, etag, fetched_at, last_access \
              FROM cache_entries WHERE key = ?",
         )
         .bind(key)
@@ -37,6 +38,7 @@ impl Db {
             path: row.get("path"),
             bytes: row.get("bytes"),
             content_type: row.get("content_type"),
+            etag: row.get("etag"),
             fetched_at: row.get("fetched_at"),
             last_access: row.get("last_access"),
         }))
@@ -56,7 +58,7 @@ impl Db {
         .bind(&entry.path)
         .bind(entry.bytes)
         .bind(&entry.content_type)
-        .bind(&entry.key) // etag == key (PLAN.md downstream HTTP semantics)
+        .bind(&entry.etag)
         .bind(entry.fetched_at)
         .bind(entry.last_access)
         .execute(&self.pool)
@@ -106,7 +108,7 @@ impl Db {
     /// All entries, least-recently-accessed first (eviction order).
     pub async fn list_cache_entries_lru(&self) -> AppResult<Vec<CacheEntry>> {
         let rows = sqlx::query(
-            "SELECT key, account_id, path, bytes, content_type, fetched_at, last_access \
+            "SELECT key, account_id, path, bytes, content_type, etag, fetched_at, last_access \
              FROM cache_entries ORDER BY last_access ASC, key ASC",
         )
         .fetch_all(&self.pool)
@@ -119,6 +121,7 @@ impl Db {
                 path: row.get("path"),
                 bytes: row.get("bytes"),
                 content_type: row.get("content_type"),
+                etag: row.get("etag"),
                 fetched_at: row.get("fetched_at"),
                 last_access: row.get("last_access"),
             })
