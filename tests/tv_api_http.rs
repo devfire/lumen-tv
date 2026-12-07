@@ -22,6 +22,7 @@ use lumen_tv::config::CacheConfig;
 use lumen_tv::db::Db;
 use lumen_tv::db::accounts::AccountStatus;
 use lumen_tv::db::devices::{PAIRING_MAX_ATTEMPTS, PAIRING_TTL_SECS};
+use lumen_tv::error::AppError;
 use lumen_tv::http::pair::MAX_TRACKED_POLL_KEYS;
 use lumen_tv::http::{AppState, router};
 use lumen_tv::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
@@ -48,7 +49,7 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        drop(std::fs::remove_dir_all(&self.0));
     }
 }
 
@@ -406,9 +407,11 @@ async fn pairing_expiry_brute_force_and_malformed_requests_are_rejected() {
     let p2 = body_json(res).await;
     let dc2 = p2["device_code"].as_str().expect("dc2").to_string();
     for _ in 0..PAIRING_MAX_ATTEMPTS {
-        let _ = db
+        let err = db
             .approve_pairing("WWWW-WWWW", "Attacker", &[acct], clock.now_ms())
-            .await;
+            .await
+            .expect_err("wrong user code must fail");
+        assert!(matches!(err, AppError::NotFound | AppError::PairingLocked));
     }
     let res = router(state)
         .oneshot(

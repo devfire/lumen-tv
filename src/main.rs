@@ -421,11 +421,13 @@ mod tests {
         let secret = "oauth2-single-use-cookie-value-98765";
         let cli = Cli::try_parse_from(["lumen", "google", "link", "--oauth-token", secret])
             .expect("parse google link");
-        let token = match cli.command {
-            Command::Google {
-                action: GoogleCommand::Link { oauth_token },
-            } => oauth_token,
-            _ => None,
+        let token = if let Command::Google {
+            action: GoogleCommand::Link { oauth_token },
+        } = cli.command
+        {
+            oauth_token
+        } else {
+            None
         }
         .expect("expected GoogleCommand::Link with oauth_token");
         assert_eq!(token.expose(), secret);

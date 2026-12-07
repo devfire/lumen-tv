@@ -227,7 +227,15 @@ struct TempFileGuard(PathBuf);
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         // Best-effort cleanup of the temporary staging file.
-        let _ = std::fs::remove_file(&self.0);
+        if let Err(err) = std::fs::remove_file(&self.0)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(
+                path = %self.0.display(),
+                error = %err,
+                "failed removing temporary secret staging file"
+            );
+        }
     }
 }
 
@@ -299,7 +307,13 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, AppError
             #[cfg(unix)]
             if let Ok(dir_file) = std::fs::File::open(dir) {
                 // Best-effort directory fsync so the new link entry is durable.
-                let _ = dir_file.sync_all();
+                if let Err(err) = dir_file.sync_all() {
+                    tracing::debug!(
+                        dir = %dir.display(),
+                        error = %err,
+                        "best-effort directory fsync failed"
+                    );
+                }
             }
             Ok(WriteOutcome::Created)
         }
@@ -486,7 +500,7 @@ mod tests {
 
     impl Drop for TestDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            drop(std::fs::remove_dir_all(&self.0));
         }
     }
 

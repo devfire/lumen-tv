@@ -134,7 +134,20 @@ impl IntoResponse for AppError {
         }
         let retry_after = match self {
             Self::RateLimited { retry_after_secs } => Some(retry_after_secs.max(1)),
-            _ => None,
+            Self::Config(_)
+            | Self::Db(_)
+            | Self::Migrate(_)
+            | Self::Io(_)
+            | Self::Crypto(_)
+            | Self::BadRequest(_)
+            | Self::Unauthorized
+            | Self::NotFound
+            | Self::NeedsRelink
+            | Self::PairingExpired
+            | Self::PairingLocked
+            | Self::PairingAlreadyApproved
+            | Self::Upstream(_)
+            | Self::Internal(_) => None,
         };
         let body = ErrorEnvelope {
             error: ErrorBody {

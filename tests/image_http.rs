@@ -54,7 +54,7 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        drop(std::fs::remove_dir_all(&self.0));
     }
 }
 
@@ -981,7 +981,7 @@ async fn serve_graceful_shutdown_flips_readyz_drains_in_flight_fetch_and_blocks_
                 listener,
                 state,
                 async move {
-                    let _ = shutdown_rx.await;
+                    drop(shutdown_rx.await);
                 },
                 Duration::from_secs(5),
             )
@@ -1113,7 +1113,7 @@ async fn serve_shutdown_deadline_truncates_stuck_fetch_without_hanging() {
                 listener,
                 state,
                 async move {
-                    let _ = shutdown_rx.await;
+                    drop(shutdown_rx.await);
                 },
                 Duration::from_secs(30),
             )

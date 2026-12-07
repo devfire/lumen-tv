@@ -227,7 +227,14 @@ pub async fn sync_account(
         Ok(()) => Ok(ctx.report),
         Err(e) => {
             // Recording the error is best-effort; the original error wins.
-            let _ = db.set_sync_error(account_id, &e.to_string()).await;
+            if let Err(db_err) = db.set_sync_error(account_id, &e.to_string()).await {
+                tracing::warn!(
+                    account_id,
+                    sync_error = %e,
+                    db_error = %db_err,
+                    "failed to persist sync error"
+                );
+            }
             Err(e)
         }
     }

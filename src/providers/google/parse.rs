@@ -112,7 +112,9 @@ fn extract_dedup_key(details: &super::wire::Fields) -> WireResult<Option<String>
             .filter(|(n, _)| n.to_string().starts_with('1'))
             .filter_map(|(n, v)| match v {
                 super::wire::Wire::Len(raw) => String::from_utf8(raw.clone()).ok().map(|s| (*n, s)),
-                _ => None,
+                super::wire::Wire::Varint(_)
+                | super::wire::Wire::Fixed64(_)
+                | super::wire::Wire::Fixed32(_) => None,
             })
             .collect();
         candidates.sort_by_key(|(n, _)| *n);
@@ -131,6 +133,14 @@ fn extract_dedup_key(details: &super::wire::Fields) -> WireResult<Option<String>
     Ok(None)
 }
 
+fn parse_deletion_key(raw: &[u8]) -> WireResult<Option<String>> {
+    let d = parse_fields(raw)?;
+    if nested_varint(&d, &[1, 1])?.unwrap_or(0) == 1 {
+        return nested_string(&d, &[1, 2, 1]);
+    }
+    Ok(None)
+}
+
 /// `parse_db_update` equivalent: root `1.1` resume, `1.2` items, `1.6`
 /// sync, `1.7` trigger (==2), `1.9` deletions (`1.1` type==1 -> `1.2.1` key).
 pub fn parse_library_page(body: &[u8]) -> WireResult<LibraryPage> {
@@ -140,7 +150,9 @@ pub fn parse_library_page(body: &[u8]) -> WireResult<LibraryPage> {
         resume_token: get_string(&inner, 1).unwrap_or_default(),
         sync_token: get_string(&inner, 6).unwrap_or_default(),
         trigger_next: get_varint(&inner, 7) == Some(2),
-        ..Default::default()
+        items: Vec::new(),
+        items_skipped: 0,
+        deletions: Vec::new(),
     };
     for raw in get_all_len(&inner, 2) {
         match parse_media_item(raw) {
@@ -152,11 +164,12 @@ pub fn parse_library_page(body: &[u8]) -> WireResult<LibraryPage> {
         }
     }
     for raw in get_all_len(&inner, 9) {
-        let Ok(d) = parse_fields(raw) else { continue };
-        if nested_varint(&d, &[1, 1])?.unwrap_or(0) == 1
-            && let Some(key) = nested_string(&d, &[1, 2, 1])?
-        {
-            page.deletions.push(key);
+        match parse_deletion_key(raw) {
+            Ok(Some(key)) => page.deletions.push(key),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "skipping unparsable deletion entry");
+            }
         }
     }
     Ok(page)
@@ -184,7 +197,7 @@ mod tests {
         let details = msg(vec![
             len_field(4, b"IMG_1.jpg".to_vec()),
             var_field(7, 1_700_000_000_000),
-            var_field(8, (-18_000_000i64) as u64),
+            var_field(8, (-18_000_000i64).cast_unsigned()),
             var_field(10, 12345),
             var_field(26, 7),
             len_field(31, msg(vec![var_field(1, 1)])),
@@ -242,7 +255,31 @@ mod tests {
         let inner = msg(vec![len_field(1, b"R".to_vec())]);
         let body = msg(vec![len_field(1, inner)]);
         for end in 0..body.len() {
-            let _ = parse_library_page(&body[..end]);
+            drop(parse_library_page(&body[..end]));
         }
+    }
+
+    #[test]
+    fn malformed_deletion_entries_are_skipped_consistently() {
+        let valid_deletion = msg(vec![len_field(
+            1,
+            msg(vec![
+                var_field(1, 1),
+                len_field(2, msg(vec![len_field(1, b"DEADKEY".to_vec())])),
+            ]),
+        )]);
+        // Outer deletion bytes are truncated varint (invalid at top level).
+        let bad_outer = vec![0x80];
+        // Outer deletion has valid field 1, whose nested bytes are truncated.
+        let bad_inner = msg(vec![len_field(1, vec![0x80])]);
+
+        let inner = msg(vec![
+            len_field(9, bad_outer),
+            len_field(9, bad_inner),
+            len_field(9, valid_deletion),
+        ]);
+        let body = msg(vec![len_field(1, inner)]);
+        let page = parse_library_page(&body).expect("malformed deletions should not abort page");
+        assert_eq!(page.deletions, vec!["DEADKEY".to_string()]);
     }
 }

@@ -653,7 +653,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let addr = listener.local_addr().expect("local_addr");
             let handle = tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
+                drop(axum::serve(listener, app).await);
             });
 
             Self {

@@ -592,7 +592,12 @@ impl PassThroughCache {
             // caller arriving after this point reads the freshly committed DB
             // row directly while existing waiters still receive `result`.
             guard.release();
-            let _ = tx.send(Some(result));
+            if tx.send(Some(result)).is_err() {
+                tracing::debug!(
+                    key = %key_owned,
+                    "in-flight fetch completed with no remaining waiters"
+                );
+            }
         });
 
         Ok(rx)
@@ -1187,7 +1192,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CappedWriter<W> {
                     .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
                 Poll::Ready(Ok(n))
             }
-            other => other,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -1220,12 +1226,21 @@ impl Drop for TempFileGuard {
         if let Some(path) = self.path.take() {
             // Avoid blocking a Tokio worker thread if dropped on panic/abort;
             // normal error paths disarm the guard after async removal.
+            let remove_temp = |path: PathBuf| {
+                if let Err(err) = std::fs::remove_file(&path)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed removing uncommitted cache temp file"
+                    );
+                }
+            };
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(move || {
-                    let _ = std::fs::remove_file(path);
-                });
+                handle.spawn_blocking(move || remove_temp(path));
             } else {
-                let _ = std::fs::remove_file(path);
+                remove_temp(path);
             }
         }
     }
@@ -1287,7 +1302,7 @@ mod tests {
 
     impl Drop for TestDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            drop(std::fs::remove_dir_all(&self.0));
         }
     }
 
@@ -1379,7 +1394,7 @@ mod tests {
                     })
                 }
                 Some(ScriptedResponse::PartialThenError { partial }) => {
-                    let _ = out.write_all(&partial).await;
+                    drop(out.write_all(&partial).await);
                     Err(OriginError::Upstream("connection reset mid-stream".into()))
                 }
                 Some(ScriptedResponse::Error(err)) => Err(err),
@@ -2020,7 +2035,7 @@ mod tests {
         };
         started.notified().await;
         leader.abort();
-        let _ = leader.await;
+        assert!(leader.await.expect_err("aborted leader").is_cancelled());
 
         // Release origin; cache-owned task must still commit to disk + DB.
         release.notify_one();

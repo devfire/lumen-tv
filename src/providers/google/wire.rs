@@ -11,6 +11,8 @@
 use crate::error::AppError;
 
 pub const MAX_PROTO_DEPTH: usize = 8;
+/// Maximum legal protobuf field number (`2^29 - 1`, per the protobuf wire spec).
+pub const MAX_FIELD_NUMBER: u32 = 536_870_911;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Wire {
@@ -32,6 +34,8 @@ pub enum WireError {
     VarintTooLong,
     #[error("field number 0")]
     FieldZero,
+    #[error("invalid field number {0} (must be 1..=536870911)")]
+    InvalidFieldNumber(u64),
     #[error("truncated fixed-width field")]
     TruncatedFixed,
     #[error("truncated length-delimited field")]
@@ -91,13 +95,15 @@ pub fn parse_fields(data: &[u8]) -> WireResult<Fields> {
     let mut pos = 0usize;
     while pos < data.len() {
         let key = read_varint(data, &mut pos)?;
-        let (num, wire_type) = (
-            u32::try_from(key >> 3).unwrap_or(u32::MAX),
-            u8::try_from(key & 0x7).unwrap_or(0),
-        );
-        if num == 0 {
+        let raw_num = key >> 3;
+        if raw_num == 0 {
             return Err(WireError::FieldZero);
         }
+        let num = u32::try_from(raw_num)
+            .ok()
+            .filter(|&n| n <= MAX_FIELD_NUMBER)
+            .ok_or(WireError::InvalidFieldNumber(raw_num))?;
+        let wire_type = u8::try_from(key & 0x7).unwrap_or(u8::MAX);
         let value = match wire_type {
             0 => Wire::Varint(read_varint(data, &mut pos)?),
             1 => {
@@ -187,10 +193,10 @@ pub fn patch_token(template: &[u8], token_field: u32, token: &str) -> WireResult
 pub fn get_len(fields: &Fields, num: u32) -> Option<&[u8]> {
     fields
         .iter()
-        .find(|(n, _)| *n == num)
+        .rfind(|(n, _)| *n == num)
         .and_then(|(_, v)| match v {
             Wire::Len(raw) => Some(raw.as_slice()),
-            _ => None,
+            Wire::Varint(_) | Wire::Fixed64(_) | Wire::Fixed32(_) => None,
         })
 }
 
@@ -200,7 +206,7 @@ pub fn get_all_len(fields: &Fields, num: u32) -> Vec<&[u8]> {
         .filter(|(n, _)| *n == num)
         .filter_map(|(_, v)| match v {
             Wire::Len(raw) => Some(raw.as_slice()),
-            _ => None,
+            Wire::Varint(_) | Wire::Fixed64(_) | Wire::Fixed32(_) => None,
         })
         .collect()
 }
@@ -208,10 +214,10 @@ pub fn get_all_len(fields: &Fields, num: u32) -> Vec<&[u8]> {
 pub fn get_varint(fields: &Fields, num: u32) -> Option<u64> {
     fields
         .iter()
-        .find(|(n, _)| *n == num)
+        .rfind(|(n, _)| *n == num)
         .and_then(|(_, v)| match v {
             Wire::Varint(x) => Some(*x),
-            _ => None,
+            Wire::Fixed64(_) | Wire::Len(_) | Wire::Fixed32(_) => None,
         })
 }
 
@@ -297,9 +303,69 @@ mod tests {
     fn truncated_prefixes_never_panic() {
         for fixture in [STATE, PAGE_INIT, PAGE] {
             for end in 0..fixture.len() {
-                let _ = parse_fields(&fixture[..end]);
-                let _ = patch_token(&fixture[..end], 6, "x");
+                drop(parse_fields(&fixture[..end]));
+                drop(patch_token(&fixture[..end], 6, "x"));
             }
         }
+    }
+
+    #[test]
+    fn invalid_field_numbers_return_error() {
+        let encode_varint_field = |raw_num: u64, val: u64| {
+            let mut buf = Vec::new();
+            write_varint(&mut buf, raw_num << 3);
+            write_varint(&mut buf, val);
+            buf
+        };
+
+        assert_eq!(
+            parse_fields(&encode_varint_field(0, 1)),
+            Err(WireError::FieldZero)
+        );
+
+        let max_valid = u64::from(MAX_FIELD_NUMBER);
+        assert_eq!(
+            parse_fields(&encode_varint_field(max_valid, 42)),
+            Ok(vec![(MAX_FIELD_NUMBER, Wire::Varint(42))])
+        );
+
+        let just_over_max = max_valid + 1;
+        assert_eq!(
+            parse_fields(&encode_varint_field(just_over_max, 1)),
+            Err(WireError::InvalidFieldNumber(just_over_max))
+        );
+
+        let over_u32_max = u64::from(u32::MAX) + 1;
+        assert_eq!(
+            parse_fields(&encode_varint_field(over_u32_max, 1)),
+            Err(WireError::InvalidFieldNumber(over_u32_max))
+        );
+
+        let max_61_bit = u64::MAX >> 3;
+        assert_eq!(
+            parse_fields(&encode_varint_field(max_61_bit, 1)),
+            Err(WireError::InvalidFieldNumber(max_61_bit))
+        );
+    }
+
+    #[test]
+    fn repeated_scalar_fields_use_last_wins_semantics() {
+        let encoded = encode_fields(&vec![
+            (1, Wire::Varint(10)),
+            (1, Wire::Varint(20)),
+            (2, Wire::Len(b"first".to_vec())),
+            (2, Wire::Len(b"second".to_vec())),
+            (3, Wire::Len(b"old".to_vec())),
+            (3, Wire::Len(b"new".to_vec())),
+        ]);
+        let fields = parse_fields(&encoded).expect("parse");
+
+        assert_eq!(get_varint(&fields, 1), Some(20));
+        assert_eq!(get_len(&fields, 2), Some(b"second".as_slice()));
+        assert_eq!(get_string(&fields, 3).as_deref(), Some("new"));
+        assert_eq!(
+            get_all_len(&fields, 2),
+            vec![b"first".as_slice(), b"second".as_slice()]
+        );
     }
 }

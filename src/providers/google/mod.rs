@@ -1,8 +1,8 @@
 //! Google Photos (unofficial mobile API) provider.
 //!
 //! Step 2 adds `auth` (EmbeddedSetup -> master -> bearer); Step 3 adds `wire`,
-//! `api`, `parse` and `sync`, ported from the verified spike in
-//! `src/bin/spike.rs`; Step 4 adds [`GoogleImageOrigin`] implementing
+//! `api`, `parse` and `sync`, ported from the verified Step 0 spike; Step 4 adds
+//! [`GoogleImageOrigin`] implementing
 //! [`ImageOrigin`] over per-account bearer caches and streaming thumbnail
 //! fetches. All Google-specific wire knowledge stays in this subtree so the
 //! core never learns RPC ids or field numbers.
