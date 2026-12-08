@@ -21,6 +21,7 @@
 //!   `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
 //!   `Cache-Control: no-store`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::IpAddr;
@@ -42,6 +43,7 @@ use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 use crate::crypto::{HmacKey, MasterKey, SecretText, random_token, sha256_hex};
 use crate::db::Db;
@@ -123,7 +125,7 @@ impl AccountLinker for GoogleAccountLinker {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct RevocationState {
     epoch: u64,
     /// Maps `session_id` (`sha256_hex` of the session's random CSRF token) to
@@ -141,7 +143,7 @@ pub enum SessionStatus {
 }
 
 /// Admin authentication and signed session cookie manager.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct AdminAuth {
     password: SecretText,
     signing_key: Arc<HmacKey>,
@@ -149,72 +151,23 @@ pub struct AdminAuth {
     revocations: Arc<Mutex<RevocationState>>,
 }
 
-impl fmt::Debug for AdminAuth {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            password,
-            signing_key,
-            session_ttl_secs,
-            revocations: _,
-        } = self;
-        f.debug_struct("AdminAuth")
-            .field("password", password)
-            .field("signing_key", signing_key)
-            .field("session_ttl_secs", session_ttl_secs)
-            .finish()
-    }
-}
-
 /// Freshly signed session cookie ready for `Set-Cookie`.
+#[derive(Debug)]
 pub struct IssuedSession {
     pub cookie_value: SecretText,
     pub csrf_token: SecretText,
     pub max_age_secs: u64,
 }
 
-impl fmt::Debug for IssuedSession {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            cookie_value,
-            csrf_token,
-            max_age_secs,
-        } = self;
-        f.debug_struct("IssuedSession")
-            .field("cookie_value", cookie_value)
-            .field("csrf_token", csrf_token)
-            .field("max_age_secs", max_age_secs)
-            .finish()
-    }
-}
-
 /// Authenticated admin session extracted from a signed, unexpired, non-revoked
 /// `lumen_session` cookie.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct AdminSession {
     session_id: String,
     epoch: u64,
     pub issued_at: i64,
     pub expires_at: i64,
     csrf_token: SecretText,
-}
-
-impl fmt::Debug for AdminSession {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            session_id,
-            epoch,
-            issued_at,
-            expires_at,
-            csrf_token,
-        } = self;
-        f.debug_struct("AdminSession")
-            .field("session_id", session_id)
-            .field("epoch", epoch)
-            .field("issued_at", issued_at)
-            .field("expires_at", expires_at)
-            .field("csrf_token", csrf_token)
-            .finish()
-    }
 }
 
 impl AdminSession {
@@ -829,36 +782,14 @@ async fn post_login(
     State(state): State<AppState>,
     PeerIp(peer_ip): PeerIp,
     body: Bytes,
-) -> Response {
+) -> Result<Response, Response> {
     let Some(admin_auth) = &state.admin_auth else {
-        return render_disabled();
+        return Ok(render_disabled());
     };
-    let pairs = match parse_form_pairs(&body) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-
-    let mut password: Option<SecretText> = None;
-    let mut next_raw: Option<String> = None;
-    for (k, v) in pairs {
-        match k.as_str() {
-            "password" => {
-                if password.is_some() {
-                    return plain_error(StatusCode::BAD_REQUEST, "duplicate field: password");
-                }
-                password = Some(SecretText::new(v));
-            }
-            "next" => {
-                if next_raw.is_some() {
-                    return plain_error(StatusCode::BAD_REQUEST, "duplicate field: next");
-                }
-                next_raw = Some(v);
-            }
-            _ => {
-                return plain_error(StatusCode::BAD_REQUEST, "unknown form field");
-            }
-        }
-    }
+    let mut form = FormFields::parse(&body)?;
+    let password = form.take_secret("password")?;
+    let next_raw = form.take_unique("next")?;
+    form.finish()?;
     let next_path = sanitize_next_path(next_raw.as_deref());
 
     let now_ms = state.clock.now_ms();
@@ -878,7 +809,7 @@ async fn post_login(
             if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
                 resp.headers_mut().insert(RETRY_AFTER, val);
             }
-            return resp;
+            return Ok(resp);
         }
     };
 
@@ -888,14 +819,14 @@ async fn post_login(
     if !valid {
         attempt.record_failure();
         tracing::warn!(%peer_ip, "admin login rejected: invalid password");
-        return render_html(
+        return Ok(render_html(
             StatusCode::UNAUTHORIZED,
             &LoginTemplate {
                 notice: None,
                 error: Some("Invalid password."),
                 next_path,
             },
-        );
+        ));
     }
 
     attempt.record_success();
@@ -903,75 +834,74 @@ async fn post_login(
         Ok(s) => s,
         Err(err) => {
             tracing::error!(error = %err, "failed to issue admin session");
-            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+            return Ok(plain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error",
+            ));
         }
     };
 
     let mut resp = redirect_see_other(next_path.unwrap_or("/"));
-    let cookie_header = format!(
-        "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
-        issued.cookie_value.expose(),
-        issued.max_age_secs
-    );
-    if let Ok(val) = HeaderValue::from_str(&cookie_header) {
+    if let Some(val) = session_set_cookie_header(issued.cookie_value.expose(), issued.max_age_secs)
+    {
+        resp.headers_mut().insert(SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+fn session_set_cookie_header(value: &str, max_age_secs: u64) -> Option<HeaderValue> {
+    let header = Zeroizing::new(format!(
+        "{SESSION_COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}"
+    ));
+    HeaderValue::from_str(&header).ok()
+}
+
+fn logout_redirect_clearing_cookie() -> Response {
+    let mut resp = redirect_see_other("/login?msg=logged_out");
+    if let Some(val) = session_set_cookie_header("", 0) {
         resp.headers_mut().insert(SET_COOKIE, val);
     }
     resp
 }
 
-fn logout_redirect_clearing_cookie() -> Response {
-    let mut resp = redirect_see_other("/login?msg=logged_out");
-    resp.headers_mut().insert(
-        SET_COOKIE,
-        HeaderValue::from_static("lumen_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
-    );
-    resp
-}
-
-async fn post_logout(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn post_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
     let Some(admin_auth) = &state.admin_auth else {
-        return render_disabled();
+        return Ok(render_disabled());
     };
     let Some(raw_cookie) = extract_session_cookie(&headers) else {
-        return plain_error(
+        return Ok(plain_error(
             StatusCode::UNAUTHORIZED,
             "Admin session required; please sign in.",
-        );
+        ));
     };
     let now = now_secs(&state);
     let session_status = admin_auth.inspect_session(raw_cookie, now);
     if matches!(session_status, SessionStatus::Invalid) {
-        return plain_error(
+        return Ok(plain_error(
             StatusCode::UNAUTHORIZED,
             "Admin session required; please sign in.",
-        );
+        ));
     }
 
-    let pairs = match parse_form_pairs(&body) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let mut csrf: Option<SecretText> = None;
-    for (k, v) in pairs {
-        match k.as_str() {
-            "csrf_token" => {
-                if csrf.is_some() {
-                    return plain_error(StatusCode::BAD_REQUEST, "duplicate field: csrf_token");
-                }
-                csrf = Some(SecretText::new(v));
-            }
-            _ => return plain_error(StatusCode::BAD_REQUEST, "unknown form field"),
-        }
-    }
+    let mut form = FormFields::parse(&body)?;
+    let csrf = form.take_secret("csrf_token")?;
+    form.finish()?;
 
-    match session_status {
+    Ok(match session_status {
         SessionStatus::Valid(session) => {
             if !session.verify_csrf(csrf.as_ref()) {
-                return csrf_forbidden();
+                return Ok(csrf_forbidden());
             }
             if let Err(err) = admin_auth.revoke_session(&session, now) {
                 tracing::error!(error = %err, "failed to revoke admin session on logout");
-                return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+                return Ok(plain_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal error",
+                ));
             }
             logout_redirect_clearing_cookie()
         }
@@ -984,7 +914,7 @@ async fn post_logout(State(state): State<AppState>, headers: HeaderMap, body: By
             StatusCode::UNAUTHORIZED,
             "Admin session required; please sign in.",
         ),
-    }
+    })
 }
 
 async fn get_status(
@@ -1080,57 +1010,42 @@ async fn get_link(State(state): State<AppState>, session: AdminSession) -> Respo
     )
 }
 
-async fn post_link(State(state): State<AppState>, session: AdminSession, body: Bytes) -> Response {
-    let pairs = match parse_form_pairs(&body) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let mut csrf: Option<SecretText> = None;
-    let mut oauth_token: Option<SecretText> = None;
-    for (k, v) in pairs {
-        match k.as_str() {
-            "csrf_token" => {
-                if csrf.is_some() {
-                    return plain_error(StatusCode::BAD_REQUEST, "duplicate field: csrf_token");
-                }
-                csrf = Some(SecretText::new(v));
-            }
-            "oauth_token" => {
-                if oauth_token.is_some() {
-                    return plain_error(StatusCode::BAD_REQUEST, "duplicate field: oauth_token");
-                }
-                oauth_token = Some(SecretText::new(v));
-            }
-            _ => return plain_error(StatusCode::BAD_REQUEST, "unknown form field"),
-        }
-    }
+async fn post_link(
+    State(state): State<AppState>,
+    session: AdminSession,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let mut form = FormFields::parse(&body)?;
+    let csrf = form.take_secret("csrf_token")?;
+    let oauth_token = form.take_secret("oauth_token")?;
+    form.finish()?;
     if !session.verify_csrf(csrf.as_ref()) {
-        return csrf_forbidden();
+        return Ok(csrf_forbidden());
     }
 
     let Some(linker) = &state.account_linker else {
-        return render_html(
+        return Ok(render_html(
             StatusCode::SERVICE_UNAVAILABLE,
             &LinkTemplate {
                 csrf_token: session.csrf_token(),
                 error: Some("Google account linking is not configured on this server."),
                 linker_available: false,
             },
-        );
+        ));
     };
 
     let Some(token) = oauth_token.filter(|t| !t.expose().trim().is_empty()) else {
-        return render_html(
+        return Ok(render_html(
             StatusCode::BAD_REQUEST,
             &LinkTemplate {
                 csrf_token: session.csrf_token(),
                 error: Some("Please paste a non-empty oauth_token cookie."),
                 linker_available: true,
             },
-        );
+        ));
     };
 
-    match linker.link_google(&token).await {
+    Ok(match linker.link_google(&token).await {
         Ok(account) => {
             tracing::info!(
                 account_id = account.id,
@@ -1223,7 +1138,7 @@ async fn post_link(State(state): State<AppState>, session: AdminSession, body: B
                 },
             )
         }
-    }
+    })
 }
 
 async fn get_pair(
@@ -1251,50 +1166,29 @@ async fn get_pair(
     )
 }
 
-async fn post_pair(State(state): State<AppState>, session: AdminSession, body: Bytes) -> Response {
-    let pairs = match parse_form_pairs(&body) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let mut csrf: Option<SecretText> = None;
-    let mut user_code: Option<String> = None;
-    let mut device_name: Option<String> = None;
-    let mut raw_account_ids: Vec<String> = Vec::new();
-    for (k, v) in pairs {
-        match k.as_str() {
-            "csrf_token" => {
-                if csrf.is_some() {
-                    return plain_error(StatusCode::BAD_REQUEST, "duplicate field: csrf_token");
-                }
-                csrf = Some(SecretText::new(v));
-            }
-            "user_code" => {
-                if user_code.is_some() {
-                    return plain_error(StatusCode::BAD_REQUEST, "duplicate field: user_code");
-                }
-                user_code = Some(v);
-            }
-            "device_name" => {
-                if device_name.is_some() {
-                    return plain_error(StatusCode::BAD_REQUEST, "duplicate field: device_name");
-                }
-                device_name = Some(v);
-            }
-            "account_id" => {
-                raw_account_ids.push(v);
-            }
-            _ => return plain_error(StatusCode::BAD_REQUEST, "unknown form field"),
-        }
-    }
+async fn post_pair(
+    State(state): State<AppState>,
+    session: AdminSession,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let mut form = FormFields::parse(&body)?;
+    let csrf = form.take_secret("csrf_token")?;
+    let user_code = form.take_unique("user_code")?;
+    let device_name = form.take_unique("device_name")?;
+    let raw_account_ids = form.take_all("account_id");
+    form.finish()?;
     if !session.verify_csrf(csrf.as_ref()) {
-        return csrf_forbidden();
+        return Ok(csrf_forbidden());
     }
 
     let accounts = match load_pair_account_options(&state.db).await {
         Ok(a) => a,
         Err(err) => {
             tracing::error!(error = %err, "failed loading accounts for pair approval");
-            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+            return Ok(plain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error",
+            ));
         }
     };
     let valid_ids: HashSet<i64> = accounts.iter().map(|a| a.id).collect();
@@ -1302,7 +1196,7 @@ async fn post_pair(State(state): State<AppState>, session: AdminSession, body: B
     let mut selected_account_ids = Vec::with_capacity(raw_account_ids.len());
     for raw_id in &raw_account_ids {
         let Ok(id) = raw_id.trim().parse::<i64>() else {
-            return render_html(
+            return Ok(render_html(
                 StatusCode::BAD_REQUEST,
                 &PairTemplate {
                     csrf_token: session.csrf_token(),
@@ -1311,10 +1205,10 @@ async fn post_pair(State(state): State<AppState>, session: AdminSession, body: B
                     device_name: device_name.unwrap_or_else(|| "Lumen TV".to_string()),
                     accounts,
                 },
-            );
+            ));
         };
         if !valid_ids.contains(&id) {
-            return render_html(
+            return Ok(render_html(
                 StatusCode::BAD_REQUEST,
                 &PairTemplate {
                     csrf_token: session.csrf_token(),
@@ -1323,7 +1217,7 @@ async fn post_pair(State(state): State<AppState>, session: AdminSession, body: B
                     device_name: device_name.unwrap_or_else(|| "Lumen TV".to_string()),
                     accounts,
                 },
-            );
+            ));
         }
         selected_account_ids.push(id);
     }
@@ -1331,7 +1225,7 @@ async fn post_pair(State(state): State<AppState>, session: AdminSession, body: B
     let code_str = user_code.unwrap_or_default();
     let name_str = device_name.unwrap_or_else(|| "Lumen TV".to_string());
     if code_str.trim().is_empty() {
-        return render_html(
+        return Ok(render_html(
             StatusCode::BAD_REQUEST,
             &PairTemplate {
                 csrf_token: session.csrf_token(),
@@ -1340,148 +1234,145 @@ async fn post_pair(State(state): State<AppState>, session: AdminSession, body: B
                 device_name: name_str,
                 accounts,
             },
-        );
+        ));
     }
 
     let now_ms = state.clock.now_ms();
-    match state
-        .db
-        .approve_pairing(&code_str, &name_str, &selected_account_ids, now_ms)
-        .await
-    {
-        Ok(device) => {
-            tracing::info!(
-                device_id = device.id,
-                "approved TV pairing via admin web UI"
-            );
-            redirect_see_other("/?msg=device_approved")
-        }
-        Err(err) => {
-            let (status, msg) = match err {
-                AppError::NotFound => (
-                    StatusCode::NOT_FOUND,
-                    "Pairing code not found. Double-check the code on your TV and try again.",
-                ),
-                AppError::PairingExpired => (
-                    StatusCode::GONE,
-                    "This pairing code has expired. Start pairing again on your TV.",
-                ),
-                AppError::PairingLocked => (
-                    StatusCode::GONE,
-                    "This pairing code was locked after too many invalid attempts. Start pairing again on your TV.",
-                ),
-                AppError::PairingAlreadyApproved => (
-                    StatusCode::CONFLICT,
-                    "This pairing code has already been approved.",
-                ),
-                AppError::BadRequest(_) => (StatusCode::BAD_REQUEST, "Invalid pairing request."),
-                AppError::Config(_)
-                | AppError::Db(_)
-                | AppError::Migrate(_)
-                | AppError::Io(_)
-                | AppError::Crypto(_)
-                | AppError::Unauthorized(_)
-                | AppError::NeedsRelink
-                | AppError::SyncConflict
-                | AppError::CacheLocked
-                | AppError::RateLimited { .. }
-                | AppError::Upstream(_)
-                | AppError::Internal(_) => {
-                    tracing::error!(error = %err, "unexpected error approving pairing via web");
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Internal error while approving TV.",
-                    )
-                }
-            };
-            render_html(
-                status,
-                &PairTemplate {
-                    csrf_token: session.csrf_token(),
-                    error: Some(msg),
-                    prefill_code: sanitize_prefill_code(Some(&code_str)),
-                    device_name: name_str,
-                    accounts,
-                },
-            )
-        }
-    }
+    Ok(
+        match state
+            .db
+            .approve_pairing(&code_str, &name_str, &selected_account_ids, now_ms)
+            .await
+        {
+            Ok(device) => {
+                tracing::info!(
+                    device_id = device.id,
+                    "approved TV pairing via admin web UI"
+                );
+                redirect_see_other("/?msg=device_approved")
+            }
+            Err(err) => {
+                let (status, msg) = match err {
+                    AppError::NotFound => (
+                        StatusCode::NOT_FOUND,
+                        "Pairing code not found. Double-check the code on your TV and try again.",
+                    ),
+                    AppError::PairingExpired => (
+                        StatusCode::GONE,
+                        "This pairing code has expired. Start pairing again on your TV.",
+                    ),
+                    AppError::PairingLocked => (
+                        StatusCode::GONE,
+                        "This pairing code was locked after too many invalid attempts. Start pairing again on your TV.",
+                    ),
+                    AppError::PairingAlreadyApproved => (
+                        StatusCode::CONFLICT,
+                        "This pairing code has already been approved.",
+                    ),
+                    AppError::BadRequest(_) => {
+                        (StatusCode::BAD_REQUEST, "Invalid pairing request.")
+                    }
+                    AppError::Config(_)
+                    | AppError::Db(_)
+                    | AppError::Migrate(_)
+                    | AppError::Io(_)
+                    | AppError::Crypto(_)
+                    | AppError::Unauthorized(_)
+                    | AppError::NeedsRelink
+                    | AppError::SyncConflict
+                    | AppError::CacheLocked
+                    | AppError::RateLimited { .. }
+                    | AppError::Upstream(_)
+                    | AppError::Internal(_) => {
+                        tracing::error!(error = %err, "unexpected error approving pairing via web");
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Internal error while approving TV.",
+                        )
+                    }
+                };
+                render_html(
+                    status,
+                    &PairTemplate {
+                        csrf_token: session.csrf_token(),
+                        error: Some(msg),
+                        prefill_code: sanitize_prefill_code(Some(&code_str)),
+                        device_name: name_str,
+                        accounts,
+                    },
+                )
+            }
+        },
+    )
 }
 
-async fn post_sync(State(state): State<AppState>, session: AdminSession, body: Bytes) -> Response {
-    let pairs = match parse_form_pairs(&body) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let mut csrf: Option<SecretText> = None;
-    let mut account_id_raw: Option<String> = None;
-    for (k, v) in pairs {
-        match k.as_str() {
-            "csrf_token" => {
-                if csrf.is_some() {
-                    return plain_error(StatusCode::BAD_REQUEST, "duplicate field: csrf_token");
-                }
-                csrf = Some(SecretText::new(v));
-            }
-            "account_id" => {
-                if account_id_raw.is_some() {
-                    return plain_error(StatusCode::BAD_REQUEST, "duplicate field: account_id");
-                }
-                account_id_raw = Some(v);
-            }
-            _ => return plain_error(StatusCode::BAD_REQUEST, "unknown form field"),
-        }
-    }
+async fn post_sync(
+    State(state): State<AppState>,
+    session: AdminSession,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let mut form = FormFields::parse(&body)?;
+    let csrf = form.take_secret("csrf_token")?;
+    let account_id_raw = form.take_unique("account_id")?;
+    form.finish()?;
     if !session.verify_csrf(csrf.as_ref()) {
-        return csrf_forbidden();
+        return Ok(csrf_forbidden());
     }
 
     let Some(worker) = &state.sync_worker else {
-        return redirect_see_other("/?msg=sync_unavailable");
+        return Ok(redirect_see_other("/?msg=sync_unavailable"));
     };
 
-    match account_id_raw
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw_id) => {
-            let Ok(account_id) = raw_id.parse::<i64>() else {
-                return plain_error(StatusCode::BAD_REQUEST, "invalid account_id");
-            };
-            match worker.trigger_account(account_id).await {
-                Ok(TriggerOutcome::Started | TriggerOutcome::Queued) => {
-                    redirect_see_other("/?msg=sync_started")
+    Ok(
+        match account_id_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_id) => {
+                let Ok(account_id) = raw_id.parse::<i64>() else {
+                    return Ok(plain_error(StatusCode::BAD_REQUEST, "invalid account_id"));
+                };
+                match worker.trigger_account(account_id).await {
+                    Ok(TriggerOutcome::Started | TriggerOutcome::Queued) => {
+                        redirect_see_other("/?msg=sync_started")
+                    }
+                    Ok(TriggerOutcome::AlreadyRunning) => {
+                        redirect_see_other("/?msg=sync_already_running")
+                    }
+                    Ok(TriggerOutcome::Busy) => redirect_see_other("/?msg=sync_busy"),
+                    Ok(TriggerOutcome::ShuttingDown) => {
+                        redirect_see_other("/?msg=sync_shutting_down")
+                    }
+                    Err(AppError::NotFound) => {
+                        plain_error(StatusCode::NOT_FOUND, "account not found")
+                    }
+                    Err(err) => {
+                        tracing::error!(account_id, error = %err, "web sync trigger failed");
+                        plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+                    }
                 }
-                Ok(TriggerOutcome::AlreadyRunning) => {
+            }
+            None => match worker.trigger_all_eligible().await {
+                Ok(summary) if summary.shutting_down => {
+                    redirect_see_other("/?msg=sync_shutting_down")
+                }
+                Ok(summary) if summary.started > 0 => redirect_see_other("/?msg=sync_started"),
+                Ok(summary) if summary.already_running > 0 => {
                     redirect_see_other("/?msg=sync_already_running")
                 }
-                Ok(TriggerOutcome::Busy) => redirect_see_other("/?msg=sync_busy"),
-                Ok(TriggerOutcome::ShuttingDown) => redirect_see_other("/?msg=sync_shutting_down"),
-                Err(AppError::NotFound) => plain_error(StatusCode::NOT_FOUND, "account not found"),
+                Ok(summary) if summary.skipped_needs_relink > 0 => {
+                    redirect_see_other("/?msg=sync_skipped_relink")
+                }
+                Ok(summary) if summary.busy > 0 => redirect_see_other("/?msg=sync_busy"),
+                Ok(_) => redirect_see_other("/"),
                 Err(err) => {
-                    tracing::error!(account_id, error = %err, "web sync trigger failed");
+                    tracing::error!(error = %err, "web sync-all trigger failed");
                     plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
                 }
-            }
-        }
-        None => match worker.trigger_all_eligible().await {
-            Ok(summary) if summary.shutting_down => redirect_see_other("/?msg=sync_shutting_down"),
-            Ok(summary) if summary.started > 0 => redirect_see_other("/?msg=sync_started"),
-            Ok(summary) if summary.already_running > 0 => {
-                redirect_see_other("/?msg=sync_already_running")
-            }
-            Ok(summary) if summary.skipped_needs_relink > 0 => {
-                redirect_see_other("/?msg=sync_skipped_relink")
-            }
-            Ok(summary) if summary.busy > 0 => redirect_see_other("/?msg=sync_busy"),
-            Ok(_) => redirect_see_other("/"),
-            Err(err) => {
-                tracing::error!(error = %err, "web sync-all trigger failed");
-                plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-            }
+            },
         },
-    }
+    )
 }
 
 // --- Helpers ---
@@ -1514,21 +1405,68 @@ fn sanitize_prefill_code(raw: Option<&str>) -> String {
     }
 }
 
-fn parse_form_pairs(body: &Bytes) -> Result<Vec<(String, String)>, Response> {
-    if body.len() > MAX_WEB_FORM_BYTES {
-        return Err(plain_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request body too large",
-        ));
-    }
-    let mut pairs = Vec::new();
-    for (k, v) in form_urlencoded::parse(body) {
-        if pairs.len() >= MAX_FORM_FIELDS {
-            return Err(plain_error(StatusCode::BAD_REQUEST, "too many form fields"));
+#[must_use = "call finish() to reject unknown form fields"]
+struct FormFields {
+    fields: HashMap<String, Vec<Zeroizing<String>>>,
+}
+
+impl FormFields {
+    /// Parse an `application/x-www-form-urlencoded` body, capping the total
+    /// number of `key=value` pairs at [`MAX_FORM_FIELDS`]. Overall body size is
+    /// enforced by `DefaultBodyLimit` on [`web_router`].
+    fn parse(body: &Bytes) -> Result<Self, Response> {
+        let mut fields: HashMap<String, Vec<Zeroizing<String>>> = HashMap::new();
+        for (count, (k, v)) in form_urlencoded::parse(body).enumerate() {
+            if count >= MAX_FORM_FIELDS {
+                return Err(plain_error(StatusCode::BAD_REQUEST, "too many form fields"));
+            }
+            fields
+                .entry(k.into_owned())
+                .or_default()
+                .push(Zeroizing::new(v.into_owned()));
         }
-        pairs.push((k.into_owned(), v.into_owned()));
+        Ok(Self { fields })
     }
-    Ok(pairs)
+
+    fn take_raw_unique(
+        &mut self,
+        name: &'static str,
+    ) -> Result<Option<Zeroizing<String>>, Response> {
+        let Some(mut vals) = self.fields.remove(name) else {
+            return Ok(None);
+        };
+        if vals.len() > 1 {
+            return Err(plain_error(
+                StatusCode::BAD_REQUEST,
+                format!("duplicate field: {name}"),
+            ));
+        }
+        Ok(vals.pop())
+    }
+
+    fn take_unique(&mut self, name: &'static str) -> Result<Option<String>, Response> {
+        Ok(self.take_raw_unique(name)?.map(|v| v.as_str().to_owned()))
+    }
+
+    fn take_secret(&mut self, name: &'static str) -> Result<Option<SecretText>, Response> {
+        Ok(self
+            .take_raw_unique(name)?
+            .map(|v| SecretText::new(v.as_str())))
+    }
+
+    fn take_all(&mut self, name: &str) -> Vec<String> {
+        self.fields
+            .remove(name)
+            .map(|vals| vals.into_iter().map(|v| v.as_str().to_owned()).collect())
+            .unwrap_or_default()
+    }
+
+    fn finish(self) -> Result<(), Response> {
+        if !self.fields.is_empty() {
+            return Err(plain_error(StatusCode::BAD_REQUEST, "unknown form field"));
+        }
+        Ok(())
+    }
 }
 
 fn apply_security_headers(resp: &mut Response) {
@@ -1574,8 +1512,8 @@ fn redirect_see_other(location: &str) -> Response {
     resp
 }
 
-fn plain_error(status: StatusCode, msg: &'static str) -> Response {
-    let mut resp = (status, msg).into_response();
+fn plain_error(status: StatusCode, msg: impl Into<Cow<'static, str>>) -> Response {
+    let mut resp = (status, msg.into()).into_response();
     resp.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -1665,6 +1603,8 @@ mod tests {
         let dbg_issued = format!("{issued:?}");
         assert!(!dbg_issued.contains(issued.cookie_value.expose()));
         assert!(!dbg_issued.contains(issued.csrf_token.expose()));
+        let dbg_session = format!("{verified:?}");
+        assert!(!dbg_session.contains(issued.csrf_token.expose()));
     }
 
     #[test]
@@ -1818,5 +1758,67 @@ mod tests {
                 "warning flash must not falsely claim sync was triggered: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn form_fields_extracts_unique_secret_multi_and_rejects_duplicates_unknown_and_cap() {
+        let mut form = FormFields::parse(&Bytes::from_static(
+            b"csrf_token=tok1&user_code=ABCD-EFGH&account_id=1&account_id=2",
+        ))
+        .expect("parse valid form");
+        assert_eq!(
+            form.take_secret("csrf_token")
+                .expect("csrf")
+                .expect("some")
+                .expose(),
+            "tok1"
+        );
+        assert_eq!(
+            form.take_unique("user_code").expect("code").as_deref(),
+            Some("ABCD-EFGH")
+        );
+        assert_eq!(form.take_all("account_id"), vec!["1", "2"]);
+        form.finish().expect("no leftover fields");
+
+        // Duplicate unique/secret fields -> 400 Bad Request.
+        let mut dup =
+            FormFields::parse(&Bytes::from_static(b"password=a&password=b")).expect("parse dup");
+        let dup_resp = dup
+            .take_secret("password")
+            .expect_err("duplicate password must fail");
+        assert_eq!(dup_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Unknown leftover field -> 400 Bad Request from finish().
+        let mut extra =
+            FormFields::parse(&Bytes::from_static(b"csrf_token=tok&smuggled=1")).expect("parse");
+        let _ = extra.take_secret("csrf_token").expect("csrf");
+        let extra_resp = extra.finish().expect_err("unknown field must fail");
+        assert_eq!(extra_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Field count above MAX_FORM_FIELDS -> 400 Bad Request.
+        let too_many = (0..=MAX_FORM_FIELDS)
+            .map(|i| format!("k{i}=v"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let cap_resp = FormFields::parse(&Bytes::from(too_many))
+            .err()
+            .expect("over field cap must fail");
+        assert_eq!(cap_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn session_set_cookie_header_builds_set_and_clear_headers() {
+        let set = session_set_cookie_header("signed-val", 3600).expect("set cookie");
+        assert_eq!(
+            set.to_str().expect("str"),
+            format!(
+                "{SESSION_COOKIE_NAME}=signed-val; HttpOnly; SameSite=Lax; Path=/; Max-Age=3600"
+            )
+        );
+        let clear = session_set_cookie_header("", 0).expect("clear cookie");
+        assert_eq!(
+            clear.to_str().expect("str"),
+            format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+        );
     }
 }

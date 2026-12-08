@@ -242,3 +242,74 @@ fn serve_sync_and_link_fail_closed_without_creating_secret_key() {
         );
     }
 }
+
+#[test]
+fn init_does_not_persist_env_overrides_into_config_toml() {
+    let dir = TestDir::new("init-no-env-persist");
+    let config_path = dir.path().join("config.toml");
+    let data_dir = dir.path().join("override-data");
+
+    let out = lumen_cmd(&config_path, &data_dir)
+        .env("LUMEN_BIND", "0.0.0.0:9099")
+        .arg("init")
+        .output()
+        .expect("run init");
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(data_dir.join("secret.key").exists());
+    assert!(data_dir.join("lumen.db").exists());
+    assert!(config_path.exists());
+
+    // The written config.toml must reflect pure defaults, not the transient
+    // LUMEN_DATA_DIR / LUMEN_BIND env overrides used during init.
+    let written = lumen_tv::config::Config::load_file(&config_path)
+        .expect("parse generated config.toml")
+        .expect("config.toml must exist");
+    let defaults = lumen_tv::config::Config::default();
+    assert_eq!(written.data_dir, defaults.data_dir);
+    assert_eq!(written.server.bind, defaults.server.bind);
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_and_init_fail_on_unreadable_config_instead_of_using_defaults() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::new("unreadable-config");
+    let config_path = dir.path().join("config.toml");
+    let data_dir = dir.path().join("data");
+    std::fs::write(&config_path, "data_dir = \"custom\"\n").expect("write config");
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000");
+
+    // Skip assertions only if running as root where chmod 000 is still readable.
+    if std::fs::File::open(&config_path).is_err() {
+        let init_out = lumen_cmd(&config_path, &data_dir)
+            .arg("init")
+            .output()
+            .expect("run init");
+        assert!(
+            !init_out.status.success(),
+            "init must fail on unreadable config.toml"
+        );
+        assert!(
+            !data_dir.exists(),
+            "init must not create data_dir when config.toml is unreadable"
+        );
+
+        let doc_out = lumen_cmd(&config_path, &data_dir)
+            .arg("doctor")
+            .output()
+            .expect("run doctor");
+        assert!(
+            !doc_out.status.success(),
+            "doctor must fail on unreadable config.toml"
+        );
+    }
+
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))
+        .expect("restore permissions");
+}

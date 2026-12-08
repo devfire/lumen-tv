@@ -26,7 +26,20 @@ use crate::error::{AppError, AppResult};
 use crate::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
 
 use self::api::GoogleApi;
-use self::auth::{AccountAuth, GoogleAuth, generate_android_id};
+use self::auth::{AccountAuth, AuthError, GoogleAuth, generate_android_id};
+
+fn map_exchange_error(err: AuthError) -> AppError {
+    match err {
+        AuthError::Malformed(_) | AuthError::BadAuthentication | AuthError::NeedsBrowser => {
+            AppError::BadRequest(err.to_string())
+        }
+        AuthError::MissingDroidguard
+        | AuthError::OtherCode(_)
+        | AuthError::Http(_)
+        | AuthError::TooLarge
+        | AuthError::Transport(_) => AppError::Upstream(err.to_string()),
+    }
+}
 
 /// Exchange a single-use EmbeddedSetup `oauth_token` cookie, persist the
 /// encrypted master token together with the exact `android_id` it was issued
@@ -50,7 +63,7 @@ pub async fn link_google_account(
     let cred = auth
         .exchange_oauth_token(&clean_token, &android_id)
         .await
-        .map_err(|e| AppError::Upstream(e.to_string()))?;
+        .map_err(map_exchange_error)?;
     let account = db
         .upsert_google_account(key, &cred.email, &cred.master_token, &android_id)
         .await?;
@@ -510,5 +523,72 @@ mod tests {
             .expect("fresh fetch with generation-2 creds must succeed");
         assert_eq!(meta.content_type, "image/jpeg");
         assert_eq!(fresh_out, b"\xff\xd8\xff\xe0fresh-jpg");
+    }
+
+    #[tokio::test]
+    async fn link_google_account_maps_exchange_user_errors_to_bad_request() {
+        let db = Db::open_in_memory().await.expect("db");
+        db.migrate().await.expect("migrate");
+        let key = MasterKey::generate().expect("key");
+        let server = MockServer::start().await;
+        let auth = GoogleAuth::with_parts(
+            http_client().expect("client"),
+            AuthEndpoints::under_base(&server.uri()),
+        );
+
+        // Malformed oauth_token (too short) -> BadRequest without hitting upstream.
+        let err = link_google_account(&db, &key, &auth, &SecretText::new("short"))
+            .await
+            .expect_err("malformed cookie must fail");
+        assert!(
+            matches!(err, AppError::BadRequest(_)),
+            "expected BadRequest for malformed token, got {err:?}"
+        );
+
+        // BadAuthentication from exchange (e.g. consumed/invalid cookie) -> BadRequest.
+        for code in ["BadAuthentication", "NeedsBrowser"] {
+            let s = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/embedded"))
+                .respond_with(ResponseTemplate::new(403).set_body_string(format!("Error={code}\n")))
+                .expect(1)
+                .mount(&s)
+                .await;
+            let a = GoogleAuth::with_parts(
+                http_client().expect("client"),
+                AuthEndpoints::under_base(&s.uri()),
+            );
+            let err =
+                link_google_account(&db, &key, &a, &SecretText::new("oauth2_4/0123456789abcdef"))
+                    .await
+                    .expect_err("rejected cookie must fail");
+            assert!(
+                matches!(err, AppError::BadRequest(_)),
+                "expected BadRequest for {code}, got {err:?}"
+            );
+        }
+
+        // Upstream/transient errors remain AppError::Upstream.
+        for (status, body) in [(500, ""), (403, "Error=MissingDroidguard\n")] {
+            let s = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/embedded"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .expect(1)
+                .mount(&s)
+                .await;
+            let a = GoogleAuth::with_parts(
+                http_client().expect("client"),
+                AuthEndpoints::under_base(&s.uri()),
+            );
+            let err =
+                link_google_account(&db, &key, &a, &SecretText::new("oauth2_4/0123456789abcdef"))
+                    .await
+                    .expect_err("upstream failure must fail");
+            assert!(
+                matches!(err, AppError::Upstream(_)),
+                "expected Upstream for status={status} body={body:?}, got {err:?}"
+            );
+        }
     }
 }

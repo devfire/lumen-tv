@@ -23,7 +23,7 @@ use super::Db;
 
 /// Default pairing lifetime: 10 minutes.
 pub const PAIRING_TTL_SECS: u64 = 600;
-pub const PAIRING_TTL_MS: i64 = 600_000;
+pub const PAIRING_TTL_MS: i64 = PAIRING_TTL_SECS.cast_signed() * 1_000;
 /// Recommended minimum polling interval for TV clients.
 pub const PAIRING_POLL_INTERVAL_SECS: u64 = 5;
 /// Maximum failed `user_code` attempts before a pairing is locked.
@@ -639,6 +639,14 @@ mod tests {
         .expect("acct")
         .last_insert_rowid();
         (db, acct)
+    }
+
+    #[test]
+    fn pairing_ttl_constants_stay_in_sync() {
+        assert_eq!(
+            PAIRING_TTL_MS,
+            i64::try_from(PAIRING_TTL_SECS).unwrap() * 1_000
+        );
     }
 
     #[test]

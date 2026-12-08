@@ -125,17 +125,33 @@ impl Config {
         self.data_dir.join("secret.key")
     }
 
+    /// Load configuration from the TOML file alone without applying environment
+    /// overrides. Returns `Ok(None)` only when the file does not exist
+    /// (`ErrorKind::NotFound`); permission and other I/O errors are returned.
+    pub fn load_file(config_path: &Path) -> Result<Option<Self>, AppError> {
+        match std::fs::read_to_string(config_path) {
+            Ok(raw) => {
+                let cfg = toml::from_str(&raw)
+                    .map_err(|e| AppError::config(format!("{}: {e}", config_path.display())))?;
+                Ok(Some(cfg))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(AppError::Io(err)),
+        }
+    }
+
+    /// Apply environment variable overrides and validate the configuration.
+    pub fn apply_env_and_validate(mut self) -> Result<Self, AppError> {
+        self.apply_env()?;
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Load configuration: defaults <- TOML file (if present) <- env overlay.
     pub fn load(config_path: &Path) -> Result<Self, AppError> {
-        let mut cfg = Self::default();
-        if config_path.exists() {
-            let raw = std::fs::read_to_string(config_path)?;
-            cfg = toml::from_str(&raw)
-                .map_err(|e| AppError::config(format!("{}: {e}", config_path.display())))?;
-        }
-        cfg.apply_env()?;
-        cfg.validate()?;
-        Ok(cfg)
+        Self::load_file(config_path)?
+            .unwrap_or_default()
+            .apply_env_and_validate()
     }
 
     fn apply_env(&mut self) -> Result<(), AppError> {
@@ -228,5 +244,74 @@ mod tests {
         let mut cfg = Config::default();
         cfg.cache.max_object_bytes = cfg.cache.max_bytes + 1;
         assert!(cfg.validate().is_err());
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let mut raw = [0u8; 8];
+            getrandom::fill(&mut raw).expect("rng");
+            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            let path = std::env::temp_dir().join(format!("lumen-config-test-{label}-{hex}"));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    #[test]
+    fn load_file_returns_none_for_missing_file_and_errors_on_non_notfound_io() {
+        let dir = TestDir::new("io-errors");
+        let missing = dir.path().join("does-not-exist.toml");
+        assert!(
+            Config::load_file(&missing)
+                .expect("missing is Ok(None)")
+                .is_none()
+        );
+
+        // A directory path triggers a non-NotFound I/O error instead of silently
+        // falling back to defaults.
+        let err = Config::load_file(dir.path()).expect_err("directory must fail");
+        assert!(
+            matches!(err, AppError::Io(_)),
+            "expected AppError::Io, got {err:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = dir.path().join("unreadable.toml");
+            std::fs::write(&unreadable, "data_dir = \"custom\"\n").expect("write");
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+
+            // Skip only if running as root (where chmod 000 is still readable).
+            let probe = std::fs::File::open(&unreadable);
+            if probe.is_err() {
+                let err = Config::load_file(&unreadable)
+                    .expect_err("unreadable config must not silently fall back to defaults");
+                assert!(
+                    matches!(
+                        err,
+                        AppError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied
+                    ),
+                    "expected PermissionDenied Io error, got {err:?}"
+                );
+            }
+
+            // Restore permissions so TestDir::drop can clean up cleanly.
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600))
+                .expect("restore permissions");
+        }
     }
 }

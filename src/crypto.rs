@@ -281,6 +281,17 @@ fn try_read_key_file(path: &Path) -> Result<Option<MasterKey>, AppError> {
 /// directory, enforce permissions on the open fd, `sync_all()`, and atomically
 /// `hard_link` into place.
 fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, AppError> {
+    write_secret_file_with_linker(path, bytes, |src, dst| std::fs::hard_link(src, dst))
+}
+
+fn write_secret_file_with_linker<F>(
+    path: &Path,
+    bytes: &[u8],
+    hard_link: F,
+) -> Result<WriteOutcome, AppError>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -322,7 +333,7 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, AppError
     file.sync_all()?;
     drop(file);
 
-    match std::fs::hard_link(&tmp_path, path) {
+    match hard_link(&tmp_path, path) {
         Ok(()) => {
             #[cfg(unix)]
             if let Ok(dir_file) = std::fs::File::open(dir) {
@@ -340,8 +351,14 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, AppError
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             Ok(WriteOutcome::AlreadyExists)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-            // Fallback for filesystems without hard-link support (e.g. FAT).
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            // Fallback for filesystems without hard-link support (e.g. vfat/exfat,
+            // where Linux `link(2)` returns EPERM -> PermissionDenied).
             write_secret_file_direct(path, bytes)
         }
         Err(err) => Err(AppError::Io(err)),
@@ -686,6 +703,57 @@ mod tests {
             .map(|e| e.expect("entry").file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("secret.key")]);
+    }
+
+    #[test]
+    fn write_secret_file_falls_back_on_permission_denied_and_unsupported() {
+        for (label, kind) in [
+            ("eperm", std::io::ErrorKind::PermissionDenied),
+            ("unsupported", std::io::ErrorKind::Unsupported),
+        ] {
+            let dir = TestDir::new(&format!("fallback-{label}"));
+            let key_path = dir.path().join("secret.key");
+
+            let outcome = write_secret_file_with_linker(&key_path, b"fat-key-bytes\n", |_, _| {
+                Err(std::io::Error::new(kind, "no hard links"))
+            })
+            .expect("fallback must succeed");
+            assert!(matches!(outcome, WriteOutcome::Created));
+            assert_eq!(std::fs::read(&key_path).expect("read"), b"fat-key-bytes\n");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&key_path)
+                    .expect("meta")
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600, "fallback key must be 0600");
+            }
+            let entries: Vec<_> = std::fs::read_dir(dir.path())
+                .expect("readdir")
+                .map(|e| e.expect("entry").file_name())
+                .collect();
+            assert_eq!(entries, vec![std::ffi::OsString::from("secret.key")]);
+
+            // Fallback must not overwrite an existing file.
+            let second = write_secret_file_with_linker(&key_path, b"other-bytes\n", |_, _| {
+                Err(std::io::Error::new(kind, "no hard links"))
+            })
+            .expect("existing file must yield AlreadyExists");
+            assert!(matches!(second, WriteOutcome::AlreadyExists));
+            assert_eq!(std::fs::read(&key_path).expect("read"), b"fat-key-bytes\n");
+        }
+
+        // Unrelated hard_link errors must still fail instead of falling back.
+        let dir = TestDir::new("fallback-other-err");
+        let key_path = dir.path().join("secret.key");
+        let err = write_secret_file_with_linker(&key_path, b"bytes\n", |_, _| {
+            Err(std::io::Error::other("unexpected link error"))
+        })
+        .err()
+        .expect("unrelated link error must propagate");
+        assert!(matches!(err, AppError::Io(_)));
+        assert!(!key_path.exists());
     }
 
     #[test]

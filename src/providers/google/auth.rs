@@ -17,11 +17,11 @@
 //! - Bearer refresh is single-flight per account: the mutex is held across
 //!   the mint, so N concurrent callers share exactly one upstream request.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
 use crate::crypto::SecretText;
 use crate::error::AppError;
@@ -236,8 +236,8 @@ impl GoogleAuth {
             ("callerSig", GOOGLE_PLAY_SERVICES_SIG),
             ("droidguard_results", "dummy123"),
         ];
-        let values = self.post_form(&self.endpoints.embedded_setup, form).await?;
-        parse_master(&values)
+        let body = self.post_form(&self.endpoints.embedded_setup, form).await?;
+        parse_master(&body)
     }
 
     /// Mint a Photos bearer token from a stored master token.
@@ -264,20 +264,16 @@ impl GoogleAuth {
             ("source", "android"),
             ("Token", master_token.expose()),
         ];
-        let values = self.post_form(&self.endpoints.bearer, form).await?;
-        parse_bearer(&values)
+        let body = self.post_form(&self.endpoints.bearer, form).await?;
+        parse_bearer(&body)
     }
 
-    /// POST a form and parse the `key=value` response. An `Error=` field in
-    /// the body wins over the HTTP status (Google sends 403 +
-    /// `Error=BadAuthentication`); a non-2xx without a code — including a
-    /// redirect we refused to follow — is an error, and any token fields in
-    /// such a body are ignored.
-    async fn post_form(
-        &self,
-        url: &str,
-        form: &[(&str, &str)],
-    ) -> AuthResult<BTreeMap<String, String>> {
+    /// POST a form and return the zeroizing response body after verifying
+    /// error status. An `Error=` field in the body wins over the HTTP status
+    /// (Google sends 403 + `Error=BadAuthentication`); a non-2xx without a
+    /// code — including a redirect we refused to follow — is an error, and any
+    /// token fields in such a body are ignored.
+    async fn post_form(&self, url: &str, form: &[(&str, &str)]) -> AuthResult<Zeroizing<Vec<u8>>> {
         let mut req = self
             .client
             .post(url)
@@ -297,8 +293,9 @@ impl GoogleAuth {
             .map_err(|e| AuthError::Transport(e.to_string()))?;
         let status = resp.status();
 
-        // Read with a hard cap: take at most MAX+1 bytes worth of chunks.
-        let mut body: Vec<u8> = Vec::new();
+        // Read with a hard cap into a zeroizing buffer so raw Token=/Auth=
+        // bytes do not linger on the heap after parsing.
+        let mut body = Zeroizing::new(Vec::with_capacity(1024));
         loop {
             let chunk = resp
                 .chunk()
@@ -311,14 +308,14 @@ impl GoogleAuth {
             body.extend_from_slice(&chunk);
         }
 
-        let values = parse_kv_body(&String::from_utf8_lossy(&body));
-        if let Some(code) = values.get("Error").filter(|c| !c.is_empty()) {
-            return Err(map_google_error(code));
+        if let Some(code_bytes) = find_kv_value(&body, b"Error").filter(|c| !c.is_empty()) {
+            let code = String::from_utf8_lossy(code_bytes);
+            return Err(map_google_error(&code));
         }
         if !status.is_success() {
             return Err(AuthError::Http(status.as_u16()));
         }
-        Ok(values)
+        Ok(body)
     }
 }
 
@@ -394,11 +391,20 @@ impl AccountAuth {
     }
 }
 
-fn parse_kv_body(body: &str) -> BTreeMap<String, String> {
-    body.lines()
-        .filter_map(|line| line.trim().split_once('='))
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
+fn kv_pairs(body: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    body.split(|&b| b == b'\n').filter_map(|line| {
+        let trimmed = line.trim_ascii();
+        let eq = trimmed.iter().position(|&b| b == b'=')?;
+        let (k, rest) = trimmed.split_at(eq);
+        let (_, v) = rest.split_first()?;
+        Some((k, v))
+    })
+}
+
+fn find_kv_value<'a>(body: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    kv_pairs(body)
+        .filter_map(|(k, v)| (k == key).then_some(v))
+        .last()
 }
 
 fn map_google_error(code: &str) -> AuthError {
@@ -410,37 +416,55 @@ fn map_google_error(code: &str) -> AuthError {
     }
 }
 
-fn parse_master(values: &BTreeMap<String, String>) -> AuthResult<MasterCredential> {
-    let master = values
-        .get("Token")
+fn parse_master(body: &[u8]) -> AuthResult<MasterCredential> {
+    let mut token: Option<&[u8]> = None;
+    let mut email: Option<&[u8]> = None;
+    for (k, v) in kv_pairs(body) {
+        match k {
+            b"Token" => token = Some(v),
+            b"Email" => email = Some(v),
+            _ => {}
+        }
+    }
+    let master = token
+        .and_then(|t| std::str::from_utf8(t).ok())
         .filter(|t| !t.is_empty())
         .ok_or(AuthError::Malformed(
             "response did not contain a master token (Token)",
         ))?;
-    let email = values
-        .get("Email")
+    let email = email
+        .and_then(|e| std::str::from_utf8(e).ok())
         .filter(|e| e.contains('@'))
         .ok_or(AuthError::Malformed(
             "response did not contain a valid account email (Email)",
         ))?;
     Ok(MasterCredential {
-        email: email.clone(),
-        master_token: SecretText::new(master.clone()),
+        email: email.to_string(),
+        master_token: SecretText::new(master),
     })
 }
 
-fn parse_bearer(values: &BTreeMap<String, String>) -> AuthResult<BearerToken> {
-    let bearer = values
-        .get("Auth")
+fn parse_bearer(body: &[u8]) -> AuthResult<BearerToken> {
+    let mut auth: Option<&[u8]> = None;
+    let mut expiry: Option<&[u8]> = None;
+    for (k, v) in kv_pairs(body) {
+        match k {
+            b"Auth" => auth = Some(v),
+            b"Expiry" => expiry = Some(v),
+            _ => {}
+        }
+    }
+    let bearer = auth
+        .and_then(|t| std::str::from_utf8(t).ok())
         .filter(|t| !t.is_empty())
         .ok_or(AuthError::Malformed("bearer response missing Auth"))?;
-    let expiry: i64 = values
-        .get("Expiry")
+    let expiry: i64 = expiry
+        .and_then(|e| std::str::from_utf8(e).ok())
         .ok_or(AuthError::Malformed("bearer response missing Expiry"))?
         .parse()
         .map_err(|_| AuthError::Malformed("bearer response Expiry not a unix timestamp"))?;
     Ok(BearerToken {
-        token: SecretText::new(bearer.clone()),
+        token: SecretText::new(bearer),
         expiry_unix: expiry,
     })
 }
@@ -470,8 +494,10 @@ mod tests {
 
     #[test]
     fn kv_body_and_error_mapping() {
-        let values = parse_kv_body("Token=abc\nEmail=a@b.c\n\nJunk\nExpiry=123\n");
-        assert_eq!(values.get("Token").map(String::as_str), Some("abc"));
+        let raw = b"Token=abc\r\nEmail=a@b.c\n\nJunk\nExpiry=123\n";
+        assert_eq!(find_kv_value(raw, b"Token"), Some(b"abc".as_slice()));
+        assert_eq!(find_kv_value(raw, b"Expiry"), Some(b"123".as_slice()));
+        assert_eq!(find_kv_value(raw, b"Missing"), None);
         assert_eq!(
             map_google_error("BadAuthentication"),
             AuthError::BadAuthentication
@@ -487,12 +513,16 @@ mod tests {
 
     #[test]
     fn parse_master_requires_token_and_email() {
-        let ok = parse_kv_body("Token=m\nEmail=a@b.c\n");
-        assert_eq!(parse_master(&ok).expect("ok").email, "a@b.c");
-        let no_email = parse_kv_body("Token=m\n");
-        assert!(parse_master(&no_email).is_err());
-        let bad_expiry = parse_kv_body("Auth=b\nExpiry=soon\n");
-        assert!(parse_bearer(&bad_expiry).is_err());
+        let ok = parse_master(b"Token=m\nEmail=a@b.c\n").expect("ok");
+        assert_eq!(ok.email, "a@b.c");
+        assert_eq!(ok.master_token.expose(), "m");
+        assert!(parse_master(b"Token=m\n").is_err());
+        assert!(parse_master(b"Token=\nEmail=a@b.c\n").is_err());
+        assert!(parse_bearer(b"Auth=b\nExpiry=soon\n").is_err());
+        assert!(parse_bearer(b"Auth=\nExpiry=123\n").is_err());
+        // Last duplicate key wins and unrelated non-UTF-8 lines do not break parsing.
+        let dup = parse_master(b"Junk=\xff\xfe\nToken=old\nToken=new\nEmail=a@b.c\n").expect("dup");
+        assert_eq!(dup.master_token.expose(), "new");
     }
 
     #[tokio::test]
