@@ -25,8 +25,14 @@ COPY migrations ./migrations
 COPY templates ./templates
 COPY tests/fixtures ./tests/fixtures
 
-RUN cargo build --release --locked --bin lumen && \
-    strip /build/target/release/lumen
+# COPY preserves source mtimes, which predate the dummy-binary build above.
+# Without this, Cargo's mtime fingerprint judges the dummy `fn main() {}`
+# binary fresh and ships it (exits 0 instantly, no output). Touching every
+# real input forces the local crates — and only they — to rebuild.
+RUN find src migrations templates tests/fixtures -type f -exec touch {} + && \
+    cargo build --release --locked --bin lumen && \
+    strip /build/target/release/lumen && \
+    /build/target/release/lumen --help | grep -q 'serve'
 
 FROM debian:bookworm-slim AS runtime
 
