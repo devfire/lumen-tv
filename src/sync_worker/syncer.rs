@@ -6,6 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
+use crate::cache::PassThroughCache;
 use crate::crypto::MasterKey;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -13,7 +14,8 @@ use crate::providers::google::GoogleAuthCache;
 use crate::providers::google::api::GoogleApi;
 use crate::providers::google::auth::GoogleAuth;
 use crate::providers::google::sync::{
-    GoogleLibrary, SyncReport, sync_account_lifecycle, sync_account_with_cancel,
+    CachePurgeTarget, GoogleLibrary, SyncReport, sync_account_lifecycle,
+    sync_account_with_cache_purge,
 };
 
 /// Consumer-owned port for executing one account's sync (`rust-advanced-patterns` #15).
@@ -32,6 +34,7 @@ pub struct GoogleAccountSyncer {
     master_key: Arc<MasterKey>,
     auth_cache: Arc<GoogleAuthCache>,
     api: GoogleApi,
+    cache: Option<PassThroughCache>,
 }
 
 impl GoogleAccountSyncer {
@@ -55,7 +58,15 @@ impl GoogleAccountSyncer {
             master_key,
             auth_cache,
             api,
+            cache: None,
         }
+    }
+
+    /// Attach the live disk cache so deleted, swept, trashed, archived, or
+    /// locked photos are unlinked from disk immediately on sync page commit.
+    pub fn with_cache(mut self, cache: PassThroughCache) -> Self {
+        self.cache = Some(cache);
+        self
     }
 }
 
@@ -69,11 +80,13 @@ impl AccountSyncer for GoogleAccountSyncer {
         let auth_cache = Arc::clone(&self.auth_cache);
         let api = self.api.clone();
         let db = self.db.clone();
+        let cache_purge = self.cache.clone().map(CachePurgeTarget::Live);
         sync_account_lifecycle(&self.db, account_id, &self.master_key, |creds| async move {
             let secret_generation = creds.secret_generation;
             let account_auth = auth_cache.get_or_insert_with_credentials(account_id, creds)?;
             let source = GoogleLibrary::new(&api, &account_auth);
-            let res = sync_account_with_cancel(&db, &source, account_id, &cancel).await;
+            let res =
+                sync_account_with_cache_purge(&db, &source, account_id, &cancel, cache_purge).await;
             if matches!(res, Err(AppError::NeedsRelink)) {
                 auth_cache.invalidate_account_if_generation(account_id, secret_generation);
             }

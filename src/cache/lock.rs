@@ -1,11 +1,10 @@
 //! Advisory file-lock guard coordinating `lumen serve` and offline
 //! `lumen cache gc` against the same cache directory.
 //!
-//! `lumen serve` (and live [`crate::cache::PassThroughCache`] instances) hold a
-//! shared lock (`LOCK_SH`), while offline `gc_offline` acquires an exclusive
-//! lock (`LOCK_EX`). Holding a shared lock prevents `lumen cache gc` from
-//! reaping active `.tmp` downloads or recently renamed objects while the server
-//! is running.
+//! Both `lumen serve` (via live [`crate::cache::PassThroughCache`] instances)
+//! and offline `gc_offline` acquire an exclusive lock (`LOCK_EX`), preventing
+//! two servers or an offline GC from racing on in-progress `.tmp` downloads or
+//! recently renamed objects.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
@@ -23,15 +22,14 @@ pub struct CacheLock {
 }
 
 impl CacheLock {
-    /// Acquire a non-blocking shared lock on `cache_dir` (used by `lumen serve`
-    /// and live `PassThroughCache` instances).
+    /// Acquire a non-blocking shared lock on `cache_dir`.
     pub fn try_shared(cache_dir: &Path) -> AppResult<Self> {
         Self::acquire(cache_dir, LockMode::Shared)
     }
 
-    /// Acquire a non-blocking exclusive lock on `cache_dir` (used by offline
-    /// `lumen cache gc`). Fails with [`AppError::CacheLocked`] if a server or
-    /// another offline GC holds the lock.
+    /// Acquire a non-blocking exclusive lock on `cache_dir` (used by `lumen serve`,
+    /// live `PassThroughCache` instances, and offline `lumen cache gc`). Fails with
+    /// [`AppError::CacheLocked`] if another server or offline GC holds the lock.
     pub fn try_exclusive(cache_dir: &Path) -> AppResult<Self> {
         Self::acquire(cache_dir, LockMode::Exclusive)
     }

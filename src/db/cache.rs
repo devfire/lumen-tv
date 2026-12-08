@@ -4,6 +4,8 @@
 //! together: a row whose file vanished is treated as a miss by the cache, and
 //! a file with no row is an orphan reaped by `gc`.
 
+use std::collections::HashSet;
+
 use sqlx::Row;
 
 use crate::error::{AppError, AppResult};
@@ -43,6 +45,8 @@ impl NegativeKind {
 pub struct CacheEntry {
     pub key: String,
     pub account_id: Option<i64>,
+    pub provider: Option<String>,
+    pub provider_key: Option<String>,
     /// `None` marks a negative entry (see `negative_kind`).
     pub path: Option<String>,
     pub bytes: i64,
@@ -66,6 +70,8 @@ fn cache_entry_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<CacheEntry> 
     Ok(CacheEntry {
         key: row.try_get("key")?,
         account_id: row.try_get("account_id")?,
+        provider: row.try_get("provider")?,
+        provider_key: row.try_get("provider_key")?,
         path: row.try_get("path")?,
         bytes: row.try_get("bytes")?,
         content_type: row.try_get("content_type")?,
@@ -79,7 +85,8 @@ fn cache_entry_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<CacheEntry> 
 impl Db {
     pub async fn get_cache_entry(&self, key: &str) -> AppResult<Option<CacheEntry>> {
         let row = sqlx::query(
-            "SELECT key, account_id, path, bytes, content_type, etag, negative_kind, fetched_at, last_access \
+            "SELECT key, account_id, provider, provider_key, path, bytes, content_type, etag, \
+                    negative_kind, fetched_at, last_access \
              FROM cache_entries WHERE key = ?",
         )
         .bind(key)
@@ -92,15 +99,19 @@ impl Db {
     pub async fn upsert_cache_entry(&self, entry: &CacheEntry) -> AppResult<()> {
         sqlx::query(
             "INSERT INTO cache_entries \
-             (key, account_id, path, bytes, content_type, etag, negative_kind, fetched_at, last_access) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(key) DO UPDATE SET account_id = excluded.account_id, path = excluded.path, \
-               bytes = excluded.bytes, content_type = excluded.content_type, etag = excluded.etag, \
-               negative_kind = excluded.negative_kind, \
+             (key, account_id, provider, provider_key, path, bytes, content_type, etag, \
+              negative_kind, fetched_at, last_access) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(key) DO UPDATE SET account_id = excluded.account_id, \
+               provider = excluded.provider, provider_key = excluded.provider_key, \
+               path = excluded.path, bytes = excluded.bytes, content_type = excluded.content_type, \
+               etag = excluded.etag, negative_kind = excluded.negative_kind, \
                fetched_at = excluded.fetched_at, last_access = excluded.last_access",
         )
         .bind(&entry.key)
         .bind(entry.account_id)
+        .bind(&entry.provider)
+        .bind(&entry.provider_key)
         .bind(&entry.path)
         .bind(entry.bytes)
         .bind(&entry.content_type)
@@ -118,19 +129,26 @@ impl Db {
         &self,
         key: &str,
         account_id: i64,
+        provider: Option<&str>,
+        provider_key: Option<&str>,
         kind: NegativeKind,
         now_ms: i64,
     ) -> AppResult<()> {
         sqlx::query(
             "INSERT INTO cache_entries \
-             (key, account_id, path, bytes, content_type, etag, negative_kind, fetched_at, last_access) \
-             VALUES (?, ?, NULL, 0, NULL, NULL, ?, ?, ?) \
-             ON CONFLICT(key) DO UPDATE SET account_id = excluded.account_id, path = NULL, bytes = 0, \
-               content_type = NULL, etag = NULL, negative_kind = excluded.negative_kind, \
+             (key, account_id, provider, provider_key, path, bytes, content_type, etag, \
+              negative_kind, fetched_at, last_access) \
+             VALUES (?, ?, ?, ?, NULL, 0, NULL, NULL, ?, ?, ?) \
+             ON CONFLICT(key) DO UPDATE SET account_id = excluded.account_id, \
+               provider = excluded.provider, provider_key = excluded.provider_key, \
+               path = NULL, bytes = 0, content_type = NULL, etag = NULL, \
+               negative_kind = excluded.negative_kind, \
                fetched_at = excluded.fetched_at, last_access = excluded.last_access",
         )
         .bind(key)
         .bind(account_id)
+        .bind(provider)
+        .bind(provider_key)
         .bind(kind.as_str())
         .bind(now_ms)
         .bind(now_ms)
@@ -183,12 +201,36 @@ impl Db {
     /// All entries, least-recently-accessed first (eviction order).
     pub async fn list_cache_entries_lru(&self) -> AppResult<Vec<CacheEntry>> {
         let rows = sqlx::query(
-            "SELECT key, account_id, path, bytes, content_type, etag, negative_kind, fetched_at, last_access \
+            "SELECT key, account_id, provider, provider_key, path, bytes, content_type, etag, \
+                    negative_kind, fetched_at, last_access \
              FROM cache_entries ORDER BY last_access ASC, key ASC",
         )
         .fetch_all(&self.read_pool)
         .await?;
         rows.iter().map(cache_entry_from_row).collect()
+    }
+
+    /// Cache keys whose backing `media_items` row is no longer slideshow-eligible
+    /// (trashed, archived, locked, or non-photo). Used as defense-in-depth by GC
+    /// to evict any cached files that raced an in-flight download or pre-dated
+    /// sync-time purging.
+    pub async fn list_ineligible_cache_keys(&self) -> AppResult<HashSet<String>> {
+        let rows = sqlx::query(
+            "SELECT c.key \
+             FROM cache_entries c \
+             JOIN media_items m \
+               ON m.account_id = c.account_id \
+              AND m.provider_key = c.provider_key \
+             WHERE c.provider_key IS NOT NULL \
+               AND NOT (m.kind = 'photo' AND m.is_trashed = 0 AND m.is_archived = 0 AND m.is_locked = 0)",
+        )
+        .fetch_all(&self.read_pool)
+        .await?;
+        let mut keys = HashSet::with_capacity(rows.len());
+        for row in rows {
+            keys.insert(row.try_get("key")?);
+        }
+        Ok(keys)
     }
 
     /// Aggregate entry counts and total disk bytes for the admin status page.
@@ -250,6 +292,8 @@ mod tests {
         let entry = CacheEntry {
             key: "k1".to_string(),
             account_id: None,
+            provider: None,
+            provider_key: None,
             path: Some("aa/bb/k1-etag1.jpg".to_string()),
             bytes: 123,
             content_type: Some("image/jpeg".to_string()),
@@ -299,9 +343,16 @@ mod tests {
         .await
         .expect("acct")
         .last_insert_rowid();
-        db.upsert_negative_cache_entry("k_neg", acct, NegativeKind::TooLarge, 2_000)
-            .await
-            .expect("upsert neg");
+        db.upsert_negative_cache_entry(
+            "k_neg",
+            acct,
+            Some("google"),
+            Some("MK_NEG"),
+            NegativeKind::TooLarge,
+            2_000,
+        )
+        .await
+        .expect("upsert neg");
         assert!(
             !db.delete_cache_entry_if_unchanged("k_neg", 2_000, 2_000, Some("not-null"))
                 .await

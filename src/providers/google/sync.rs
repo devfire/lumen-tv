@@ -8,10 +8,12 @@
 //! change.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
+use crate::cache::{PassThroughCache, purge_cache_files};
 use crate::crypto::{MasterKey, SecretText, sha256_hex};
 use crate::db::Db;
 use crate::db::accounts::AccountStatus;
@@ -285,6 +287,15 @@ where
     }
 }
 
+/// Target for unlinking disk cache files purged during sync page commits.
+#[derive(Clone)]
+pub enum CachePurgeTarget {
+    /// Live server cache: unlinks disk files and updates approximate byte accounting.
+    Live(PassThroughCache),
+    /// Offline CLI sync: unlinks disk files directly under `cache_dir`.
+    Dir(PathBuf),
+}
+
 /// Sync one account to completion (or to the first error). On error the
 /// failure is recorded in `sync_state.last_error` and the committed state
 /// is left exactly at the last applied page, so the next run resumes.
@@ -294,7 +305,7 @@ pub async fn sync_account(
     account_id: i64,
 ) -> AppResult<SyncReport> {
     let never = CancellationToken::new();
-    sync_account_with_cancel(db, source, account_id, &never).await
+    sync_account_with_cache_purge(db, source, account_id, &never, None).await
 }
 
 /// Sync one account while honouring `cancel` at page boundaries so graceful
@@ -305,11 +316,25 @@ pub async fn sync_account_with_cancel(
     account_id: i64,
     cancel: &CancellationToken,
 ) -> AppResult<SyncReport> {
+    sync_account_with_cache_purge(db, source, account_id, cancel, None).await
+}
+
+/// Like [`sync_account_with_cancel`], immediately unlinking disk cache files
+/// purged by each committed sync page (deletions, sweeps, or items becoming
+/// trashed/archived/locked).
+pub async fn sync_account_with_cache_purge(
+    db: &Db,
+    source: &dyn LibrarySource,
+    account_id: i64,
+    cancel: &CancellationToken,
+    cache_purge: Option<CachePurgeTarget>,
+) -> AppResult<SyncReport> {
     let mut ctx = Ctx {
         db,
         source,
         account_id,
         cancel,
+        cache_purge,
         cursor: None,
         report: SyncReport::default(),
     };
@@ -393,6 +418,7 @@ struct Ctx<'a> {
     source: &'a dyn LibrarySource,
     account_id: i64,
     cancel: &'a CancellationToken,
+    cache_purge: Option<CachePurgeTarget>,
     cursor: Option<SyncCursor>,
     report: SyncReport,
 }
@@ -471,6 +497,23 @@ impl Ctx<'_> {
             .deletions
             .saturating_add(page.deletions.len())
             .saturating_add(swept);
+        if !commit.purged_cache_files.is_empty() {
+            let unlinked = match &self.cache_purge {
+                Some(CachePurgeTarget::Live(cache)) => {
+                    cache.purge_files(&commit.purged_cache_files).await
+                }
+                Some(CachePurgeTarget::Dir(dir)) => {
+                    purge_cache_files(dir, &commit.purged_cache_files).await
+                }
+                None => 0,
+            };
+            tracing::debug!(
+                account_id = self.account_id,
+                purged_entries = commit.purged_cache_files.len(),
+                unlinked_files = unlinked,
+                "purged cached images for deleted or ineligible media items"
+            );
+        }
         if commit.swept_items > 0 {
             tracing::info!(
                 account_id = self.account_id,

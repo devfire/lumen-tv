@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use lumen_tv::cache::{CacheLock, Clock, PassThroughCache, SystemClock, gc_offline};
+use lumen_tv::cache::{Clock, PassThroughCache, SystemClock, gc_offline};
 use lumen_tv::config::Config;
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::Db;
@@ -21,7 +21,9 @@ use lumen_tv::http::web::{AdminAuth, GoogleAccountLinker};
 use lumen_tv::http::{AppState, serve};
 use lumen_tv::providers::google::api::GoogleApi;
 use lumen_tv::providers::google::auth::{AccountAuth, GoogleAuth};
-use lumen_tv::providers::google::sync::{GoogleLibrary, sync_account, sync_account_lifecycle};
+use lumen_tv::providers::google::sync::{
+    CachePurgeTarget, GoogleLibrary, sync_account_lifecycle, sync_account_with_cache_purge,
+};
 use lumen_tv::providers::google::{GoogleAuthCache, GoogleImageOrigin, link_google_account};
 use lumen_tv::sync_worker::{DEFAULT_CACHE_GC_INTERVAL, GoogleAccountSyncer, SyncWorker};
 
@@ -259,14 +261,17 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     api.clone(),
                 ));
                 let cache_dir = cfg.cache_dir();
-                let _cache_lock = CacheLock::try_shared(&cache_dir)?;
-                let cache = PassThroughCache::new(db.clone(), origin, cache_dir, cfg.cache.clone());
-                let syncer = Arc::new(GoogleAccountSyncer::with_auth_cache(
-                    db.clone(),
-                    Arc::clone(&key),
-                    Arc::clone(&auth_cache),
-                    api,
-                ));
+                let cache =
+                    PassThroughCache::try_new(db.clone(), origin, cache_dir, cfg.cache.clone())?;
+                let syncer = Arc::new(
+                    GoogleAccountSyncer::with_auth_cache(
+                        db.clone(),
+                        Arc::clone(&key),
+                        Arc::clone(&auth_cache),
+                        api,
+                    )
+                    .with_cache(cache.clone()),
+                );
                 let sync_worker = SyncWorker::new(
                     db.clone(),
                     syncer,
@@ -404,6 +409,8 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
 
                     let auth = GoogleAuth::new()?;
                     let api = GoogleApi::new()?;
+                    let cache_dir = cfg.cache_dir();
+                    let never_cancel = tokio_util::sync::CancellationToken::new();
                     let mut failures = 0usize;
                     for account in &accounts {
                         let email = account.email.as_deref().unwrap_or("?");
@@ -412,6 +419,8 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                             let api = &api;
                             let db = &db;
                             let account_id = account.id;
+                            let cache_dir = cache_dir.clone();
+                            let never_cancel = &never_cancel;
                             async move {
                                 let account_auth = AccountAuth::new(
                                     auth,
@@ -420,7 +429,14 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                                     creds.android_id,
                                 );
                                 let source = GoogleLibrary::new(api, &account_auth);
-                                sync_account(db, &source, account_id).await
+                                sync_account_with_cache_purge(
+                                    db,
+                                    &source,
+                                    account_id,
+                                    never_cancel,
+                                    Some(CachePurgeTarget::Dir(cache_dir)),
+                                )
+                                .await
                             }
                         })
                         .await;
@@ -462,8 +478,9 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     db.migrate().await?;
                     let report = gc_offline(&db, &cfg.cache_dir(), &cfg.cache, &SystemClock).await?;
                     println!(
-                        "cache gc OK: expired={} missing_file={} lru_evicted={} orphans={} freed_bytes={} remaining_bytes={}",
+                        "cache gc OK: expired={} ineligible={} missing_file={} lru_evicted={} orphans={} freed_bytes={} remaining_bytes={}",
                         report.expired_removed,
+                        report.ineligible_removed,
                         report.missing_file_removed,
                         report.lru_evicted,
                         report.orphans_removed,

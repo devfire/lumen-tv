@@ -198,6 +198,7 @@ impl SyncWorker {
                     Ok(report) => {
                         tracing::debug!(
                             expired = report.expired_removed,
+                            ineligible = report.ineligible_removed,
                             missing = report.missing_file_removed,
                             lru = report.lru_evicted,
                             orphans = report.orphans_removed,

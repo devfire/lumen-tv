@@ -9,6 +9,7 @@ use crate::config::CacheConfig;
 use crate::crypto::is_sha256_hex;
 use crate::db::Db;
 use crate::db::cache::CacheEntry;
+use crate::db::sync::PurgedCacheFile;
 use crate::error::{AppError, AppResult};
 
 use super::TMP_DIR_NAME;
@@ -26,6 +27,7 @@ pub const OFFLINE_ORPHAN_GRACE: Duration = Duration::from_secs(3600);
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GcReport {
     pub expired_removed: usize,
+    pub ineligible_removed: usize,
     pub missing_file_removed: usize,
     pub lru_evicted: usize,
     pub orphans_removed: usize,
@@ -33,27 +35,47 @@ pub struct GcReport {
     pub bytes_remaining: u64,
 }
 
+/// Best-effort unlink of disk files whose `cache_entries` rows were purged
+/// during a sync page commit (deleted, swept, trashed, archived, or locked).
+/// Returns the number of files removed from disk.
+pub async fn purge_cache_files(cache_dir: &Path, purged: &[PurgedCacheFile]) -> usize {
+    let mut removed = 0usize;
+    for file in purged {
+        match resolve_entry_path(cache_dir, &file.path) {
+            Ok(full_path) => {
+                if remove_file_if_exists(&full_path).await {
+                    removed += 1;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %file.path,
+                    error = %err,
+                    "skipping unsafe purged cache file path"
+                );
+            }
+        }
+    }
+    removed
+}
+
 /// Run cache garbage collection without constructing an origin (used by
 /// `lumen cache gc` CLI).
 ///
 /// Acquires an exclusive advisory lock on `<cache_dir>/.lumen-cache.lock`
-/// (refusing to race a running `lumen serve`) and only reaps orphan/temp files
-/// whose modification time is older than [`OFFLINE_ORPHAN_GRACE`].
+/// (creating `cache_dir` if needed and refusing to race a running `lumen serve`)
+/// and only reaps orphan/temp files whose modification time is older than
+/// [`OFFLINE_ORPHAN_GRACE`].
 pub async fn gc_offline(
     db: &Db,
     cache_dir: &Path,
     config: &CacheConfig,
     clock: &dyn Clock,
 ) -> AppResult<GcReport> {
-    let lock = if cache_dir.is_dir() {
-        let lock_dir = cache_dir.to_path_buf();
-        let acquired = tokio::task::spawn_blocking(move || CacheLock::try_exclusive(&lock_dir))
-            .await
-            .map_err(|e| AppError::Internal(format!("cache lock task failed: {e}")))??;
-        Some(acquired)
-    } else {
-        None
-    };
+    let lock_dir = cache_dir.to_path_buf();
+    let lock = tokio::task::spawn_blocking(move || CacheLock::try_exclusive(&lock_dir))
+        .await
+        .map_err(|e| AppError::Internal(format!("cache lock task failed: {e}")))??;
 
     let empty = HashSet::new();
     let report = gc_impl(
@@ -80,12 +102,14 @@ pub(super) async fn gc_impl(
     orphan_min_age: Option<Duration>,
 ) -> AppResult<GcReport> {
     let entries = db.list_cache_entries_lru().await?;
+    let ineligible_keys = db.list_ineligible_cache_keys().await?;
     gc_with_snapshot(
         db,
         cache_dir,
         config,
         clock,
         entries,
+        &ineligible_keys,
         active_keys,
         in_flight,
         orphan_min_age,
@@ -100,6 +124,7 @@ pub(super) async fn gc_with_snapshot(
     config: &CacheConfig,
     clock: &dyn Clock,
     entries: Vec<CacheEntry>,
+    ineligible_keys: &HashSet<String>,
     active_keys: &HashSet<String>,
     in_flight: Option<&InFlightMap>,
     orphan_min_age: Option<Duration>,
@@ -119,9 +144,10 @@ pub(super) async fn gc_with_snapshot(
     for entry in entries {
         let age_ms = now.saturating_sub(entry.fetched_at);
         let key_busy = active_keys.contains(&entry.key) || is_key_in_flight(in_flight, &entry.key);
+        let is_ineligible = ineligible_keys.contains(&entry.key);
         match entry.path.as_deref() {
             None => {
-                if age_ms >= neg_ttl_ms
+                if (is_ineligible || age_ms >= neg_ttl_ms)
                     && !key_busy
                     && db
                         .delete_cache_entry_if_unchanged(
@@ -132,7 +158,11 @@ pub(super) async fn gc_with_snapshot(
                         )
                         .await?
                 {
-                    report.expired_removed += 1;
+                    if is_ineligible {
+                        report.ineligible_removed += 1;
+                    } else {
+                        report.expired_removed += 1;
+                    }
                 }
             }
             Some(rel_path) => {
@@ -187,7 +217,7 @@ pub(super) async fn gc_with_snapshot(
                     continue;
                 }
                 let bytes = u64::try_from(entry.bytes).unwrap_or(0);
-                if age_ms >= max_age_ms && !key_busy {
+                if (is_ineligible || age_ms >= max_age_ms) && !key_busy {
                     if db
                         .delete_cache_entry_if_unchanged(
                             &entry.key,
@@ -198,7 +228,11 @@ pub(super) async fn gc_with_snapshot(
                         .await?
                     {
                         remove_file_if_exists(&full_path).await;
-                        report.expired_removed += 1;
+                        if is_ineligible {
+                            report.ineligible_removed += 1;
+                        } else {
+                            report.expired_removed += 1;
+                        }
                         report.bytes_freed = report.bytes_freed.saturating_add(bytes);
                     } else {
                         account_for_current_entry(

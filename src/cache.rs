@@ -28,29 +28,29 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use gc::{GcReport, OFFLINE_ORPHAN_GRACE, gc_offline};
+pub use gc::{GcReport, OFFLINE_ORPHAN_GRACE, gc_offline, purge_cache_files};
 pub use lock::CacheLock;
 pub use paths::cache_key;
 pub use types::{CacheDrainReport, CacheError, CacheHit, CacheStatus, Clock, SystemClock};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OnceCell, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::CacheConfig;
 use crate::db::Db;
 use crate::db::cache::{CacheEntry, NegativeKind};
+use crate::db::sync::PurgedCacheFile;
 use crate::error::AppResult;
 use crate::providers::{ImageOrigin, MediaRef, SizeBucket};
 
 use fetch::download_and_commit;
-use gc::gc_impl;
 use inner::{InFlightGuard, InFlightResult, Inner, TaskKind};
 use paths::{ms_to_age_secs, resolve_entry_path, secs_to_ms};
 use types::SharedFetchError;
@@ -69,6 +69,37 @@ pub struct PassThroughCache {
 }
 
 impl PassThroughCache {
+    /// Construct a cache and acquire an exclusive advisory lock on `cache_dir`
+    /// (creating `cache_dir` if needed). Fails with [`crate::error::AppError::CacheLocked`]
+    /// if another server or offline GC already holds the lock.
+    pub fn try_new(
+        db: Db,
+        origin: Arc<dyn ImageOrigin>,
+        cache_dir: PathBuf,
+        config: CacheConfig,
+    ) -> AppResult<Self> {
+        Self::try_with_clock(db, origin, cache_dir, config, Arc::new(SystemClock))
+    }
+
+    /// Like [`Self::try_new`] with an injected [`Clock`].
+    pub fn try_with_clock(
+        db: Db,
+        origin: Arc<dyn ImageOrigin>,
+        cache_dir: PathBuf,
+        config: CacheConfig,
+        clock: Arc<dyn Clock>,
+    ) -> AppResult<Self> {
+        let dir_lock = CacheLock::try_exclusive(&cache_dir)?;
+        Ok(Self::from_parts(
+            db,
+            origin,
+            cache_dir,
+            config,
+            clock,
+            Some(dir_lock),
+        ))
+    }
+
     pub fn new(
         db: Db,
         origin: Arc<dyn ImageOrigin>,
@@ -85,21 +116,28 @@ impl PassThroughCache {
         config: CacheConfig,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let dir_lock = if cache_dir.is_dir() {
-            match CacheLock::try_shared(&cache_dir) {
-                Ok(lock) => Some(lock),
-                Err(err) => {
-                    tracing::warn!(
-                        cache_dir = %cache_dir.display(),
-                        error = %err,
-                        "could not acquire shared cache directory lock"
-                    );
-                    None
-                }
+        let dir_lock = match CacheLock::try_exclusive(&cache_dir) {
+            Ok(lock) => Some(lock),
+            Err(err) => {
+                tracing::warn!(
+                    cache_dir = %cache_dir.display(),
+                    error = %err,
+                    "could not acquire exclusive cache directory lock"
+                );
+                None
             }
-        } else {
-            None
         };
+        Self::from_parts(db, origin, cache_dir, config, clock, dir_lock)
+    }
+
+    fn from_parts(
+        db: Db,
+        origin: Arc<dyn ImageOrigin>,
+        cache_dir: PathBuf,
+        config: CacheConfig,
+        clock: Arc<dyn Clock>,
+        dir_lock: Option<CacheLock>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 db,
@@ -112,6 +150,10 @@ impl PassThroughCache {
                 shutdown_token: CancellationToken::new(),
                 tasks: Mutex::new(JoinSet::new()),
                 panicked_tasks: AtomicUsize::new(0),
+                approx_bytes: AtomicU64::new(0),
+                approx_bytes_seeded: OnceCell::new(),
+                gc_scheduled: AtomicBool::new(false),
+                gc_lock: tokio::sync::Mutex::new(()),
                 _dir_lock: dir_lock,
             }),
         }
@@ -470,27 +512,28 @@ impl PassThroughCache {
         report
     }
 
-    /// Reap expired entries, missing-file rows, LRU-over-cap entries, and
-    /// orphan/temp files on disk while sparing any actively in-flight keys.
-    pub async fn gc(&self) -> AppResult<GcReport> {
-        let active_keys = self.snapshot_active_keys();
-        gc_impl(
-            &self.inner.db,
-            &self.inner.cache_dir,
-            &self.inner.config,
-            self.inner.clock.as_ref(),
-            &active_keys,
-            Some(&self.inner.in_flight),
-            None,
-        )
-        .await
+    /// Best-effort unlink of disk files whose `cache_entries` rows were purged
+    /// during sync (deleted, swept, trashed, archived, or locked), updating
+    /// approximate byte accounting.
+    pub async fn purge_files(&self, purged: &[PurgedCacheFile]) -> usize {
+        let removed = purge_cache_files(&self.inner.cache_dir, purged).await;
+        let purged_bytes: u64 = purged
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.bytes));
+        self.inner.subtract_approx_bytes(purged_bytes);
+        removed
     }
 
-    fn snapshot_active_keys(&self) -> HashSet<String> {
-        self.inner
-            .in_flight
-            .lock()
-            .map(|map| map.keys().cloned().collect())
-            .unwrap_or_default()
+    /// Reap expired entries, ineligible media entries, missing-file rows,
+    /// LRU-over-cap entries, and orphan/temp files on disk while sparing any
+    /// actively in-flight keys. Serialized across periodic janitor runs,
+    /// budget-triggered background GC, and direct callers.
+    pub async fn gc(&self) -> AppResult<GcReport> {
+        self.inner.run_gc().await
+    }
+
+    #[cfg(test)]
+    fn snapshot_active_keys(&self) -> std::collections::HashSet<String> {
+        self.inner.snapshot_active_keys()
     }
 }

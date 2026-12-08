@@ -9,6 +9,7 @@
 use sqlx::Row;
 
 use crate::error::{AppError, AppResult};
+use crate::providers::MediaKind;
 use crate::providers::google::parse::{CollectionItem, MediaItem};
 
 use super::{Db, now_ms, rollback_tx};
@@ -123,12 +124,51 @@ pub enum SyncGenerationOp {
     StampAndSweep { generation: i64 },
 }
 
+/// A cached file whose `cache_entries` row was purged during sync because its
+/// backing media item was deleted, swept, or transitioned to trashed/archived/
+/// locked/non-photo. Callers should unlink `path` on disk best-effort after
+/// the transaction commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgedCacheFile {
+    pub path: String,
+    pub bytes: u64,
+}
+
 /// Result of committing one sync page atomically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncPageCommit {
     pub cursor: SyncCursor,
     pub swept_items: u64,
     pub swept_albums: u64,
+    pub purged_cache_files: Vec<PurgedCacheFile>,
+}
+
+async fn purge_cache_entries_for_key(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    account_id: i64,
+    provider_key: &str,
+    purged: &mut Vec<PurgedCacheFile>,
+) -> AppResult<()> {
+    let rows = sqlx::query(
+        "DELETE FROM cache_entries \
+         WHERE account_id = ? AND provider_key = ? \
+         RETURNING path, bytes",
+    )
+    .bind(account_id)
+    .bind(provider_key)
+    .fetch_all(&mut **tx)
+    .await?;
+    for row in rows {
+        let path: Option<String> = row.try_get("path")?;
+        if let Some(path) = path {
+            let bytes_raw: i64 = row.try_get("bytes")?;
+            purged.push(PurgedCacheFile {
+                path,
+                bytes: u64::try_from(bytes_raw).unwrap_or(0),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Saturating u64 -> i64 for SQLite storage (wire values are realistic
@@ -405,6 +445,8 @@ impl Db {
             }
         };
 
+        let mut purged_cache_files: Vec<PurgedCacheFile> = Vec::new();
+
         for item in items {
             sqlx::query(
                 "INSERT INTO media_items ( \
@@ -447,9 +489,24 @@ impl Db {
             .bind(now_ms())
             .execute(&mut *tx)
             .await?;
+
+            if item.kind != MediaKind::Photo
+                || item.is_trashed
+                || item.is_archived
+                || item.is_locked
+            {
+                purge_cache_entries_for_key(
+                    &mut tx,
+                    account_id,
+                    &item.media_key,
+                    &mut purged_cache_files,
+                )
+                .await?;
+            }
         }
 
         for key in deletions {
+            purge_cache_entries_for_key(&mut tx, account_id, key, &mut purged_cache_files).await?;
             sqlx::query("DELETE FROM media_items WHERE account_id = ? AND provider_key = ?")
                 .bind(account_id)
                 .bind(key)
@@ -482,6 +539,30 @@ impl Db {
         }
 
         let (swept_items, swept_albums) = if sweep {
+            let swept_cache_rows = sqlx::query(
+                "DELETE FROM cache_entries \
+                 WHERE account_id = ? \
+                   AND provider_key IN ( \
+                       SELECT provider_key FROM media_items \
+                       WHERE account_id = ? AND sync_generation < ? \
+                   ) \
+                 RETURNING path, bytes",
+            )
+            .bind(account_id)
+            .bind(account_id)
+            .bind(next_generation)
+            .fetch_all(&mut *tx)
+            .await?;
+            for row in swept_cache_rows {
+                let path: Option<String> = row.try_get("path")?;
+                if let Some(path) = path {
+                    let bytes_raw: i64 = row.try_get("bytes")?;
+                    purged_cache_files.push(PurgedCacheFile {
+                        path,
+                        bytes: u64::try_from(bytes_raw).unwrap_or(0),
+                    });
+                }
+            }
             let items =
                 sqlx::query("DELETE FROM media_items WHERE account_id = ? AND sync_generation < ?")
                     .bind(account_id)
@@ -510,6 +591,7 @@ impl Db {
             },
             swept_items,
             swept_albums,
+            purged_cache_files,
         })
     }
 

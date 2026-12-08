@@ -109,15 +109,21 @@ async fn missing_file_on_disk_is_treated_as_miss() {
 
 #[tokio::test]
 async fn gc_evicts_expired_lru_and_orphans() {
+    use std::collections::HashSet;
+
     let (db, acct) = test_db().await;
     let dir = TestDir::new("gc");
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
-    let cfg = CacheConfig {
+    let seed_cfg = CacheConfig {
         ttl_secs: 60,
         grace_secs: 60,
         neg_ttl_secs: 30,
-        max_bytes: 250, // fits 2 items of 100 bytes, not 3
+        max_bytes: 1024, // high enough to seed all 4 items before invoking GC explicitly
         max_object_bytes: 200,
+    };
+    let gc_cfg = CacheConfig {
+        max_bytes: 250, // fits 2 items of 100 bytes, not 3
+        ..seed_cfg
     };
     let origin = Arc::new(ScriptedOrigin::new(vec![
         ScriptedResponse::Image {
@@ -141,7 +147,7 @@ async fn gc_evicts_expired_lru_and_orphans() {
         db.clone(),
         origin,
         dir.path().to_path_buf(),
-        cfg,
+        seed_cfg,
         clock.clone(),
     );
 
@@ -176,7 +182,17 @@ async fn gc_evicts_expired_lru_and_orphans() {
     let stale_tmp = dir.path().join(TMP_DIR_NAME).join("tmp-orphan.part");
     std::fs::write(&stale_tmp, b"partial").expect("tmp");
 
-    let report = cache.gc().await.expect("gc");
+    let report = gc_impl(
+        &db,
+        dir.path(),
+        &gc_cfg,
+        clock.as_ref(),
+        &HashSet::new(),
+        Some(&cache.inner.in_flight),
+        None,
+    )
+    .await
+    .expect("gc");
     assert_eq!(report.expired_removed, 1);
     assert_eq!(report.lru_evicted, 1);
     assert_eq!(report.orphans_removed, 2);
@@ -212,6 +228,8 @@ async fn path_traversal_in_db_entry_is_rejected_and_refetched() {
     db.upsert_cache_entry(&CacheEntry {
         key: key.clone(),
         account_id: Some(acct),
+        provider: Some("google".to_string()),
+        provider_key: Some("MK_EVIL".to_string()),
         path: Some("../../etc/passwd".to_string()),
         bytes: 100,
         content_type: Some("image/jpeg".to_string()),
@@ -479,6 +497,7 @@ async fn in_process_gc_does_not_delete_entry_refreshed_after_snapshot() {
         clock.as_ref(),
         stale_snapshot,
         &HashSet::new(),
+        &HashSet::new(),
         Some(&cache.inner.in_flight),
         None,
     )
@@ -494,4 +513,442 @@ async fn in_process_gc_does_not_delete_entry_refreshed_after_snapshot() {
         b"v2-updated-bytes"
     );
     assert_eq!(std::fs::read(&b2.path).expect("read b2"), b"same-bytes");
+}
+
+#[tokio::test]
+async fn commits_over_max_bytes_trigger_background_gc_and_seed_from_db() {
+    use std::time::Duration;
+
+    let (db, acct) = test_db().await;
+    let dir = TestDir::new("budget-gc");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let cfg = CacheConfig {
+        ttl_secs: 600,
+        grace_secs: 600,
+        neg_ttl_secs: 30,
+        max_bytes: 250, // fits 2 items of 100 bytes, not 3
+        max_object_bytes: 200,
+    };
+
+    // First cache instance commits 2 items (200 bytes <= 250 cap), then drops
+    // to simulate a server restart where `approx_bytes` must seed from SQLite.
+    let origin1 = Arc::new(ScriptedOrigin::new(vec![
+        ScriptedResponse::Image {
+            bytes: vec![1u8; 100],
+            content_type: "image/jpeg".to_string(),
+        },
+        ScriptedResponse::Image {
+            bytes: vec![2u8; 100],
+            content_type: "image/jpeg".to_string(),
+        },
+    ]));
+    let cache1 = PassThroughCache::try_with_clock(
+        db.clone(),
+        origin1,
+        dir.path().to_path_buf(),
+        cfg.clone(),
+        clock.clone(),
+    )
+    .expect("cache1");
+    let h1 = cache1
+        .get_or_fetch(&media(acct, "BUDGET_OLDEST"), SizeBucket::P1080)
+        .await
+        .expect("h1");
+    clock.advance_secs(1);
+    let h2 = cache1
+        .get_or_fetch(&media(acct, "BUDGET_SECOND"), SizeBucket::P1080)
+        .await
+        .expect("h2");
+    cache1.drain(Duration::from_secs(2)).await;
+    drop(cache1);
+
+    // Second cache instance starts with 0 in-memory approx_bytes, seeds 200
+    // bytes from SQLite before committing item 3, and automatically triggers
+    // background GC when item 3 pushes total to 300 > 250.
+    clock.advance_secs(1);
+    let origin2 = Arc::new(ScriptedOrigin::new(vec![ScriptedResponse::Image {
+        bytes: vec![3u8; 100],
+        content_type: "image/jpeg".to_string(),
+    }]));
+    let cache2 =
+        PassThroughCache::try_with_clock(db.clone(), origin2, dir.path().to_path_buf(), cfg, clock)
+            .expect("cache2");
+    let h3 = cache2
+        .get_or_fetch(&media(acct, "BUDGET_NEWEST"), SizeBucket::P1080)
+        .await
+        .expect("h3");
+
+    // Drain background tasks (including the budget-triggered GC task) without
+    // ever calling `cache2.gc()` manually.
+    let drain = cache2.drain(Duration::from_secs(2)).await;
+    assert!(!drain.timed_out, "background GC drain must not time out");
+    assert_eq!(drain.panicked, 0);
+
+    let summary = db.cache_summary().await.expect("summary");
+    assert!(
+        summary.total_bytes <= 250,
+        "expected budget-triggered GC to enforce max_bytes <= 250, got {}",
+        summary.total_bytes
+    );
+    assert!(!h1.path.exists(), "LRU oldest file should be evicted");
+    assert!(h2.path.exists(), "newer file h2 should remain");
+    assert!(h3.path.exists(), "newest file h3 should remain");
+}
+
+#[tokio::test]
+async fn exclusive_cache_lock_creates_missing_dir_and_blocks_second_server() {
+    use crate::error::AppError;
+
+    let (db, _acct) = test_db().await;
+    let dir = TestDir::new("exclusive-lock");
+    let nested_cache_dir = dir.path().join("not-yet-created").join("cache");
+    assert!(!nested_cache_dir.exists());
+
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(ScriptedOrigin::new(vec![]));
+    let server1 = PassThroughCache::try_with_clock(
+        db.clone(),
+        origin.clone(),
+        nested_cache_dir.clone(),
+        test_config(),
+        clock.clone(),
+    )
+    .expect("server1 acquires exclusive lock and creates cache_dir");
+    assert!(nested_cache_dir.is_dir(), "cache_dir must be created");
+
+    // A second server pointed at the same cache_dir must fail with CacheLocked.
+    let err = PassThroughCache::try_with_clock(
+        db.clone(),
+        origin,
+        nested_cache_dir.clone(),
+        test_config(),
+        clock.clone(),
+    )
+    .err()
+    .expect("second server must fail while first holds exclusive lock");
+    assert!(matches!(err, AppError::CacheLocked), "got {err:?}");
+
+    // Offline GC must also fail with CacheLocked while server1 is alive.
+    let gc_err = gc_offline(&db, &nested_cache_dir, &test_config(), clock.as_ref())
+        .await
+        .expect_err("gc_offline must fail while server1 holds exclusive lock");
+    assert!(matches!(gc_err, AppError::CacheLocked), "got {gc_err:?}");
+
+    drop(server1);
+
+    // Offline GC on a fresh non-existent cache dir creates it and succeeds.
+    let offline_only_dir = dir.path().join("offline-only-cache");
+    assert!(!offline_only_dir.exists());
+    let report = gc_offline(&db, &offline_only_dir, &test_config(), clock.as_ref())
+        .await
+        .expect("gc_offline creates missing dir and runs cleanly");
+    assert!(offline_only_dir.is_dir());
+    assert_eq!(report.orphans_removed, 0);
+}
+
+#[tokio::test]
+async fn gc_evicts_ineligible_media_entries_before_ttl_expiry() {
+    let (db, acct) = test_db().await;
+    let dir = TestDir::new("gc-ineligible");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(ScriptedOrigin::new(vec![
+        ScriptedResponse::Image {
+            bytes: b"locked-photo".to_vec(),
+            content_type: "image/jpeg".to_string(),
+        },
+        ScriptedResponse::Image {
+            bytes: b"eligible-photo".to_vec(),
+            content_type: "image/jpeg".to_string(),
+        },
+    ]));
+    let cache = PassThroughCache::try_with_clock(
+        db.clone(),
+        origin,
+        dir.path().to_path_buf(),
+        test_config(),
+        clock,
+    )
+    .expect("cache");
+
+    // Seed two eligible photos in media_items and cache both.
+    for key in ["MK_LOCKED_RACE", "MK_KEEP_OK"] {
+        sqlx::query(
+            "INSERT INTO media_items \
+             (account_id, provider, provider_key, dedup_key, kind, file_name, taken_at, updated_at) \
+             VALUES (?, 'google', ?, ?, 'photo', 'p.jpg', 1000, 1000)",
+        )
+        .bind(acct)
+        .bind(key)
+        .bind(format!("dedup-{key}"))
+        .execute(db.pool())
+        .await
+        .expect("insert media");
+    }
+
+    let h_locked = cache
+        .get_or_fetch(&media(acct, "MK_LOCKED_RACE"), SizeBucket::P1080)
+        .await
+        .expect("cache locked");
+    let h_keep = cache
+        .get_or_fetch(&media(acct, "MK_KEEP_OK"), SizeBucket::P1080)
+        .await
+        .expect("cache keep");
+    assert!(h_locked.path.exists());
+    assert!(h_keep.path.exists());
+
+    // Mark the first item as moved to Locked Folder directly in DB (simulating
+    // a race where an in-flight download committed after sync updated the row).
+    sqlx::query("UPDATE media_items SET is_locked = 1 WHERE account_id = ? AND provider_key = ?")
+        .bind(acct)
+        .bind("MK_LOCKED_RACE")
+        .execute(db.pool())
+        .await
+        .expect("lock media");
+
+    // Run GC immediately (0s elapsed, well before ttl + grace).
+    let report = cache.gc().await.expect("gc");
+    assert_eq!(report.ineligible_removed, 1);
+    assert_eq!(report.expired_removed, 0);
+    assert!(
+        !h_locked.path.exists(),
+        "locked photo disk file must be unlinked"
+    );
+    assert!(
+        db.get_cache_entry(&h_locked.key)
+            .await
+            .expect("get locked")
+            .is_none()
+    );
+    assert!(h_keep.path.exists(), "eligible photo must remain cached");
+}
+
+#[tokio::test]
+async fn sync_purges_cached_files_for_deleted_swept_trashed_archived_and_locked_photos() {
+    use std::collections::VecDeque;
+
+    use crate::db::sync::{SyncGenerationOp, SyncState};
+    use crate::providers::MediaKind;
+    use crate::providers::google::parse::{LibraryPage, MediaItem};
+    use crate::providers::google::sync::{
+        CachePurgeTarget, LibrarySource, sync_account_with_cache_purge,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    struct FakeLibrary {
+        pages: Mutex<VecDeque<LibraryPage>>,
+    }
+
+    #[async_trait]
+    impl LibrarySource for FakeLibrary {
+        async fn state(
+            &self,
+            _sync_token: &str,
+            _cancel: &CancellationToken,
+        ) -> crate::error::AppResult<LibraryPage> {
+            Ok(self
+                .pages
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .expect("scripted page"))
+        }
+        async fn page_init(
+            &self,
+            _resume_token: &str,
+            _cancel: &CancellationToken,
+        ) -> crate::error::AppResult<LibraryPage> {
+            Ok(self
+                .pages
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .expect("scripted page"))
+        }
+        async fn page(
+            &self,
+            _resume_token: &str,
+            _sync_token: &str,
+            _cancel: &CancellationToken,
+        ) -> crate::error::AppResult<LibraryPage> {
+            Ok(self
+                .pages
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .expect("scripted page"))
+        }
+    }
+
+    fn make_item(key: &str) -> MediaItem {
+        MediaItem {
+            media_key: key.to_string(),
+            dedup_key: format!("dedup-{key}"),
+            kind: MediaKind::Photo,
+            file_name: format!("{key}.jpg"),
+            width: Some(1920),
+            height: Some(1080),
+            utc_timestamp: 1_700_000_000_000,
+            tz_offset: 0,
+            size_bytes: 100,
+            content_version: 1,
+            is_trashed: false,
+            is_archived: false,
+            is_favorite: false,
+            is_locked: false,
+            location_name: None,
+            collection_key: None,
+        }
+    }
+
+    let (db, acct) = test_db().await;
+    let dir = TestDir::new("sync-purge");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let keys = [
+        "MK_LOCK",
+        "MK_TRASH",
+        "MK_ARCHIVE",
+        "MK_DELETE",
+        "MK_SWEEP",
+        "MK_KEEP",
+    ];
+    let origin = Arc::new(ScriptedOrigin::new(
+        keys.iter()
+            .map(|k| ScriptedResponse::Image {
+                bytes: format!("bytes-{k}").into_bytes(),
+                content_type: "image/jpeg".to_string(),
+            })
+            .collect(),
+    ));
+    let cache = PassThroughCache::try_with_clock(
+        db.clone(),
+        origin,
+        dir.path().to_path_buf(),
+        test_config(),
+        clock,
+    )
+    .expect("cache");
+
+    // Initial sync seeds all 6 photos as eligible in Ready state.
+    let initial_cursor = db.load_sync_cursor(acct).await.expect("cursor");
+    let initial_items: Vec<MediaItem> = keys.iter().map(|k| make_item(k)).collect();
+    db.apply_sync_page(
+        acct,
+        &initial_cursor,
+        &initial_items,
+        &[],
+        &SyncState::Ready {
+            sync_token: "S1".to_string(),
+            cycle: None,
+        },
+        SyncGenerationOp::StampAndSweep { generation: 1 },
+        &[],
+    )
+    .await
+    .expect("seed sync");
+
+    // Populate disk cache for all 6 photos.
+    let mut hits = std::collections::HashMap::new();
+    for k in keys {
+        let hit = cache
+            .get_or_fetch(&media(acct, k), SizeBucket::P1080)
+            .await
+            .expect("cache photo");
+        assert!(hit.path.exists());
+        hits.insert(k, hit);
+    }
+
+    // Delta sync transitions LOCK/TRASH/ARCHIVE to ineligible and deletes DELETE.
+    let mut locked = make_item("MK_LOCK");
+    locked.is_locked = true;
+    let mut trashed = make_item("MK_TRASH");
+    trashed.is_trashed = true;
+    let mut archived = make_item("MK_ARCHIVE");
+    archived.is_archived = true;
+
+    let delta_source = FakeLibrary {
+        pages: Mutex::new(VecDeque::from([LibraryPage {
+            sync_token: "S2".to_string(),
+            resume_token: String::new(),
+            trigger_next: false,
+            items: vec![locked, trashed, archived],
+            items_skipped: 0,
+            deletions: vec!["MK_DELETE".to_string()],
+            collections: vec![],
+            collections_skipped: 0,
+        }])),
+    };
+    let cancel = CancellationToken::new();
+    sync_account_with_cache_purge(
+        &db,
+        &delta_source,
+        acct,
+        &cancel,
+        Some(CachePurgeTarget::Live(cache.clone())),
+    )
+    .await
+    .expect("delta sync");
+
+    for removed in ["MK_LOCK", "MK_TRASH", "MK_ARCHIVE", "MK_DELETE"] {
+        let hit = &hits[removed];
+        assert!(
+            !hit.path.exists(),
+            "{removed} cached file must be unlinked immediately on sync"
+        );
+        assert!(
+            db.get_cache_entry(&hit.key).await.expect("get").is_none(),
+            "{removed} cache_entries row must be deleted immediately on sync"
+        );
+    }
+    for kept in ["MK_SWEEP", "MK_KEEP"] {
+        assert!(hits[kept].path.exists(), "{kept} must remain cached");
+    }
+
+    // Full resync (NeedsResync -> StampAndSweep) only returns MK_KEEP, sweeping MK_SWEEP.
+    sqlx::query(
+        "UPDATE sync_state SET status = 'needs_resync', sync_token = NULL, resume_token = NULL \
+         WHERE account_id = ?",
+    )
+    .bind(acct)
+    .execute(db.pool())
+    .await
+    .expect("mark needs_resync");
+
+    let resync_source = FakeLibrary {
+        pages: Mutex::new(VecDeque::from([LibraryPage {
+            sync_token: "S3".to_string(),
+            resume_token: String::new(),
+            trigger_next: false,
+            items: vec![make_item("MK_KEEP")],
+            items_skipped: 0,
+            deletions: vec![],
+            collections: vec![],
+            collections_skipped: 0,
+        }])),
+    };
+    sync_account_with_cache_purge(
+        &db,
+        &resync_source,
+        acct,
+        &cancel,
+        Some(CachePurgeTarget::Live(cache.clone())),
+    )
+    .await
+    .expect("full resync");
+
+    let swept_hit = &hits["MK_SWEEP"];
+    assert!(
+        !swept_hit.path.exists(),
+        "swept photo cached file must be unlinked immediately on full resync"
+    );
+    assert!(
+        db.get_cache_entry(&swept_hit.key)
+            .await
+            .expect("get swept")
+            .is_none(),
+        "swept photo cache_entries row must be deleted"
+    );
+    assert!(
+        hits["MK_KEEP"].path.exists(),
+        "surviving eligible photo must stay cached"
+    );
 }

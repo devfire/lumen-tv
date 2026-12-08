@@ -3,6 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use sha2::{Digest, Sha256};
@@ -19,7 +20,7 @@ use super::paths::{rel_path_for_object, representation_etag, resolve_entry_path}
 use super::types::{CommittedObject, SharedFetchError};
 
 pub(super) async fn download_and_commit(
-    inner: &Inner,
+    inner: &Arc<Inner>,
     item: &MediaRef,
     bucket: SizeBucket,
     key: &str,
@@ -47,21 +48,27 @@ pub(super) async fn download_and_commit(
         }
     };
 
-    // Remember any previous committed path for this key before replacing the
-    // DB row so we can clean up the superseded content-addressed file after
-    // commit (and avoid deleting a still-referenced file if upsert fails).
-    let previous_rel_path = inner
-        .db
-        .get_cache_entry(key)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|e| e.path);
+    // Ensure approximate total byte tracking is seeded from SQLite BEFORE we
+    // commit this entry so concurrent commits never double-count or miss bytes.
+    inner.ensure_approx_bytes_seeded().await;
+
+    // Remember any previous committed path and byte size for this key before
+    // replacing the DB row so we can clean up the superseded content-addressed
+    // file after commit and adjust approximate byte accounting accurately.
+    let previous_entry = inner.db.get_cache_entry(key).await.ok().flatten();
+    let previous_bytes = previous_entry
+        .as_ref()
+        .filter(|e| e.path.is_some())
+        .and_then(|e| u64::try_from(e.bytes).ok())
+        .unwrap_or(0);
+    let previous_rel_path = previous_entry.and_then(|e| e.path);
 
     let now = inner.clock.now_ms();
     let entry = CacheEntry {
         key: key.to_string(),
         account_id: Some(item.account_id),
+        provider: Some(item.provider.as_str().to_string()),
+        provider_key: Some(item.provider_key.clone()),
         path: Some(committed.rel_path.clone()),
         bytes: i64::try_from(committed.bytes_written).unwrap_or(i64::MAX),
         content_type: Some(committed.content_type.clone()),
@@ -79,6 +86,13 @@ pub(super) async fn download_and_commit(
         return Err(SharedFetchError::Internal(format!(
             "record cache entry in db: {db_err}"
         )));
+    }
+
+    // Update approximate total cached bytes and schedule a single-flight
+    // background GC if this commit pushed the cache over `config.max_bytes`.
+    let approx_total = inner.adjust_approx_bytes(committed.bytes_written, previous_bytes);
+    if approx_total > inner.config.max_bytes {
+        inner.maybe_trigger_budget_gc();
     }
 
     // Best-effort cleanup of a superseded content-addressed file. Any reader
@@ -139,8 +153,7 @@ async fn stream_and_commit_tmp(
         Ok(meta) => meta,
         Err(OriginError::NotFound) => {
             drop(writer);
-            record_negative_and_remove_stale(inner, key, item.account_id, NegativeKind::NotFound)
-                .await;
+            record_negative_and_remove_stale(inner, key, item, NegativeKind::NotFound).await;
             return Err(SharedFetchError::NotFound);
         }
         Err(OriginError::NeedsRelink) => {
@@ -148,21 +161,15 @@ async fn stream_and_commit_tmp(
         }
         Err(OriginError::TooLarge { max_bytes }) => {
             drop(writer);
-            record_negative_and_remove_stale(inner, key, item.account_id, NegativeKind::TooLarge)
-                .await;
+            record_negative_and_remove_stale(inner, key, item, NegativeKind::TooLarge).await;
             return Err(SharedFetchError::OriginRejected(format!(
                 "origin image exceeded max size ({max_bytes} bytes)"
             )));
         }
         Err(OriginError::InvalidContentType(ct)) => {
             drop(writer);
-            record_negative_and_remove_stale(
-                inner,
-                key,
-                item.account_id,
-                NegativeKind::InvalidContentType,
-            )
-            .await;
+            record_negative_and_remove_stale(inner, key, item, NegativeKind::InvalidContentType)
+                .await;
             return Err(SharedFetchError::OriginRejected(format!(
                 "origin returned disallowed content-type: {ct}"
             )));
@@ -175,13 +182,7 @@ async fn stream_and_commit_tmp(
         Err(OriginError::Upstream(msg)) => {
             if writer.exceeded {
                 drop(writer);
-                record_negative_and_remove_stale(
-                    inner,
-                    key,
-                    item.account_id,
-                    NegativeKind::TooLarge,
-                )
-                .await;
+                record_negative_and_remove_stale(inner, key, item, NegativeKind::TooLarge).await;
                 return Err(SharedFetchError::OriginRejected(format!(
                     "origin image exceeded max size ({max_bytes} bytes)"
                 )));
@@ -193,7 +194,7 @@ async fn stream_and_commit_tmp(
     // Defense-in-depth validation on the cache side regardless of origin impl.
     if writer.exceeded || writer.written > max_bytes {
         drop(writer);
-        record_negative_and_remove_stale(inner, key, item.account_id, NegativeKind::TooLarge).await;
+        record_negative_and_remove_stale(inner, key, item, NegativeKind::TooLarge).await;
         return Err(SharedFetchError::OriginRejected(format!(
             "origin image exceeded max size ({max_bytes} bytes)"
         )));
@@ -207,13 +208,8 @@ async fn stream_and_commit_tmp(
         Ok(ct) => ct,
         Err(err) => {
             drop(writer);
-            record_negative_and_remove_stale(
-                inner,
-                key,
-                item.account_id,
-                NegativeKind::InvalidContentType,
-            )
-            .await;
+            record_negative_and_remove_stale(inner, key, item, NegativeKind::InvalidContentType)
+                .await;
             return Err(SharedFetchError::OriginRejected(err.to_string()));
         }
     };
@@ -260,22 +256,29 @@ async fn stream_and_commit_tmp(
 async fn record_negative_and_remove_stale(
     inner: &Inner,
     key: &str,
-    account_id: i64,
+    item: &MediaRef,
     kind: NegativeKind,
 ) {
-    let previous_rel_path = inner
-        .db
-        .get_cache_entry(key)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|e| e.path);
+    let previous_entry = inner.db.get_cache_entry(key).await.ok().flatten();
+    let previous_bytes = previous_entry
+        .as_ref()
+        .filter(|e| e.path.is_some())
+        .and_then(|e| u64::try_from(e.bytes).ok())
+        .unwrap_or(0);
+    let previous_rel_path = previous_entry.and_then(|e| e.path);
 
     if inner.config.neg_ttl_secs > 0 {
         let now = inner.clock.now_ms();
         if let Err(db_err) = inner
             .db
-            .upsert_negative_cache_entry(key, account_id, kind, now)
+            .upsert_negative_cache_entry(
+                key,
+                item.account_id,
+                Some(item.provider.as_str()),
+                Some(item.provider_key.as_str()),
+                kind,
+                now,
+            )
             .await
         {
             tracing::warn!(
@@ -291,6 +294,7 @@ async fn record_negative_and_remove_stale(
         && let Ok(old_path) = resolve_entry_path(&inner.cache_dir, &old_rel)
     {
         remove_file_if_exists(&old_path).await;
+        inner.subtract_approx_bytes(previous_bytes);
     }
 }
 
