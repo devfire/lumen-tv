@@ -232,6 +232,29 @@ impl SyncWorker {
             .spawn_account_sync(account_id, PermitAcquisition::Immediate)
     }
 
+    /// Atomically transition `account_id` to `needs_resync` (while holding its
+    /// per-account lock so an in-flight sync is never disrupted) and start an
+    /// immediate background full resync.
+    pub async fn trigger_account_resync(&self, account_id: i64) -> AppResult<TriggerOutcome> {
+        if self.inner.shutdown.is_cancelled() {
+            return Ok(TriggerOutcome::ShuttingDown);
+        }
+        if self.inner.db.get_account(account_id).await?.is_none() {
+            self.inner.remove_idle_account_lock(account_id);
+            return Err(AppError::NotFound);
+        }
+        match self
+            .inner
+            .acquire_account_sync_guard(account_id, PermitAcquisition::Immediate)?
+        {
+            Ok(acquired) => {
+                self.inner.db.request_resync(account_id).await?;
+                Ok(self.inner.spawn_locked_account_sync(account_id, acquired))
+            }
+            Err(outcome) => Ok(outcome),
+        }
+    }
+
     /// Trigger a background sync after linking or relinking `account_id`. If
     /// an older sync is already in flight for this account, queues one
     /// follow-up run (`TriggerOutcome::Queued`) so the fresh credentials sync
@@ -263,6 +286,52 @@ impl SyncWorker {
         }
         let accounts = self.inner.db.list_accounts().await?;
         self.inner.dispatch_eligible_accounts(&accounts)
+    }
+
+    /// Transition every eligible idle account to `needs_resync` (while holding
+    /// its per-account lock) and start a full resync for each.
+    pub async fn trigger_all_eligible_resync(&self) -> AppResult<TriggerAllSummary> {
+        let mut summary = TriggerAllSummary::default();
+        if self.inner.shutdown.is_cancelled() {
+            summary.shutting_down = true;
+            return Ok(summary);
+        }
+        let accounts = self.inner.db.list_accounts().await?;
+        for account in &accounts {
+            if account.status == crate::db::accounts::AccountStatus::NeedsRelink {
+                summary.skipped_needs_relink += 1;
+                continue;
+            }
+            match self
+                .inner
+                .acquire_account_sync_guard(account.id, PermitAcquisition::Wait)?
+            {
+                Ok(acquired) => {
+                    self.inner.db.request_resync(account.id).await?;
+                    match self.inner.spawn_locked_account_sync(account.id, acquired) {
+                        TriggerOutcome::Started => summary.started += 1,
+                        TriggerOutcome::AlreadyRunning | TriggerOutcome::Queued => {
+                            summary.already_running += 1;
+                        }
+                        TriggerOutcome::Busy => summary.busy += 1,
+                        TriggerOutcome::ShuttingDown => {
+                            summary.shutting_down = true;
+                            break;
+                        }
+                    }
+                }
+                Err(TriggerOutcome::AlreadyRunning | TriggerOutcome::Queued) => {
+                    summary.already_running += 1;
+                }
+                Err(TriggerOutcome::Busy) => summary.busy += 1,
+                Err(TriggerOutcome::ShuttingDown) => {
+                    summary.shutting_down = true;
+                    break;
+                }
+                Err(TriggerOutcome::Started) => summary.started += 1,
+            }
+        }
+        Ok(summary)
     }
 
     /// True if `account_id` currently has an active sync holding its per-account lock.

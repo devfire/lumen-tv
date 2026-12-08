@@ -100,6 +100,10 @@ enum GoogleCommand {
         /// Only sync this account id (default: all linked accounts).
         #[arg(long)]
         account_id: Option<i64>,
+        /// Force a full mark-and-sweep resync (transitions Ready/Initializing
+        /// accounts to needs_resync before syncing).
+        #[arg(long, alias = "full")]
+        resync: bool,
     },
 }
 
@@ -387,7 +391,7 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 db.close().await;
                 res
             }
-            GoogleCommand::Sync { account_id } => {
+            GoogleCommand::Sync { account_id, resync } => {
                 let cfg = Config::load(&config_path)?;
                 cfg.validate()?;
                 let key = MasterKey::load(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
@@ -414,6 +418,11 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     let mut failures = 0usize;
                     for account in &accounts {
                         let email = account.email.as_deref().unwrap_or("?");
+                        if resync && let Err(e) = db.request_resync(account.id).await {
+                            failures += 1;
+                            eprintln!("failed to request full resync for {email}: {e}");
+                            continue;
+                        }
                         let result = sync_account_lifecycle(&db, account.id, &key, |creds| {
                             let auth = auth.clone();
                             let api = &api;
@@ -443,11 +452,15 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                         match result {
                             Ok(report) => {
                                 println!(
-                                    "synced {email}: pages={} items={} items_skipped={} deletions={} state={}",
+                                    "synced {email}: pages={} items={} items_skipped={} collections={} collections_skipped={} deletions={} collection_deletions={} swept_albums={} state={}",
                                     report.pages,
                                     report.items,
                                     report.items_skipped,
+                                    report.collections,
+                                    report.collections_skipped,
                                     report.deletions,
+                                    report.collection_deletions,
+                                    report.swept_albums,
                                     report.state
                                 );
                             }
@@ -567,5 +580,24 @@ mod tests {
         assert_eq!(dbg, "SecretText([redacted])");
         assert!(!dbg.contains(secret));
         assert!(!dbg.contains(&secret.len().to_string()));
+    }
+
+    #[test]
+    fn google_sync_cli_accepts_resync_and_full_alias() {
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).expect("parse google sync");
+            if let Command::Google {
+                action: GoogleCommand::Sync { resync, .. },
+            } = cli.command
+            {
+                Some(resync)
+            } else {
+                None
+            }
+            .expect("expected GoogleCommand::Sync")
+        };
+        assert!(!parse(&["lumen", "google", "sync"]));
+        assert!(parse(&["lumen", "google", "sync", "--resync"]));
+        assert!(parse(&["lumen", "google", "sync", "--full"]));
     }
 }

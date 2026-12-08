@@ -239,7 +239,7 @@ pub fn sub_fields(fields: &Fields, num: u32, depth: usize) -> WireResult<Option<
     }
 }
 
-pub fn nested_string(fields: &Fields, path: &[u32]) -> WireResult<Option<String>> {
+pub fn nested_string(fields: &Fields, path: &[u32], depth: usize) -> WireResult<Option<String>> {
     let mut current: Option<Fields> = None;
     for (i, num) in path.iter().enumerate() {
         let scope = match &current {
@@ -249,7 +249,11 @@ pub fn nested_string(fields: &Fields, path: &[u32]) -> WireResult<Option<String>
         if i + 1 == path.len() {
             return Ok(get_string(scope, *num));
         }
-        current = sub_fields(scope, *num, i + 1)?;
+        let next_depth = depth
+            .checked_add(i)
+            .and_then(|d| d.checked_add(1))
+            .ok_or(WireError::TooDeep)?;
+        current = sub_fields(scope, *num, next_depth)?;
         if current.is_none() {
             return Ok(None);
         }
@@ -257,7 +261,7 @@ pub fn nested_string(fields: &Fields, path: &[u32]) -> WireResult<Option<String>
     Ok(None)
 }
 
-pub fn nested_varint(fields: &Fields, path: &[u32]) -> WireResult<Option<u64>> {
+pub fn nested_varint(fields: &Fields, path: &[u32], depth: usize) -> WireResult<Option<u64>> {
     let mut current: Option<Fields> = None;
     for (i, num) in path.iter().enumerate() {
         let scope = match &current {
@@ -267,7 +271,11 @@ pub fn nested_varint(fields: &Fields, path: &[u32]) -> WireResult<Option<u64>> {
         if i + 1 == path.len() {
             return Ok(get_varint(scope, *num));
         }
-        current = sub_fields(scope, *num, i + 1)?;
+        let next_depth = depth
+            .checked_add(i)
+            .and_then(|d| d.checked_add(1))
+            .ok_or(WireError::TooDeep)?;
+        current = sub_fields(scope, *num, next_depth)?;
         if current.is_none() {
             return Ok(None);
         }
@@ -370,6 +378,33 @@ mod tests {
         assert_eq!(
             get_all_len(&fields, 2),
             vec![b"first".as_slice(), b"second".as_slice()]
+        );
+    }
+
+    #[test]
+    fn nested_string_and_varint_enforce_caller_depth_cap() {
+        let inner = encode_fields(&vec![
+            (1, Wire::Len(b"ok".to_vec())),
+            (2, Wire::Varint(42)),
+        ]);
+        let outer = encode_fields(&vec![(1, Wire::Len(inner))]);
+        let fields = parse_fields(&outer).expect("parse");
+
+        assert_eq!(
+            nested_string(&fields, &[1, 1], 0).expect("depth 0"),
+            Some("ok".to_string())
+        );
+        assert_eq!(
+            nested_varint(&fields, &[1, 2], 0).expect("depth 0"),
+            Some(42)
+        );
+        assert_eq!(
+            nested_string(&fields, &[1, 1], MAX_PROTO_DEPTH),
+            Err(WireError::TooDeep)
+        );
+        assert_eq!(
+            nested_varint(&fields, &[1, 2], MAX_PROTO_DEPTH),
+            Err(WireError::TooDeep)
         );
     }
 }

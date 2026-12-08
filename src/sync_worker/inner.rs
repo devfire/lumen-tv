@@ -46,6 +46,12 @@ impl Drop for Inner {
     }
 }
 
+pub(super) struct AcquiredAccountSync {
+    pub(super) acct_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(super) acct_guard: OwnedMutexGuard<()>,
+    pub(super) initial_permit: Option<OwnedSemaphorePermit>,
+}
+
 impl Inner {
     fn lock_for_account(&self, account_id: i64) -> AppResult<Arc<tokio::sync::Mutex<()>>> {
         let mut map = self
@@ -165,29 +171,40 @@ impl Inner {
         self.interval.saturating_add(self.jitter.jitter(max_jitter))
     }
 
-    pub(super) fn spawn_account_sync(
+    pub(super) fn acquire_account_sync_guard(
         &self,
         account_id: i64,
         mode: PermitAcquisition,
-    ) -> AppResult<TriggerOutcome> {
+    ) -> AppResult<Result<AcquiredAccountSync, TriggerOutcome>> {
         if self.shutdown.is_cancelled() {
-            return Ok(TriggerOutcome::ShuttingDown);
+            return Ok(Err(TriggerOutcome::ShuttingDown));
         }
         let acct_lock = self.lock_for_account(account_id)?;
         let Ok(acct_guard) = Arc::clone(&acct_lock).try_lock_owned() else {
-            return Ok(TriggerOutcome::AlreadyRunning);
+            return Ok(Err(TriggerOutcome::AlreadyRunning));
         };
         let initial_permit = match Arc::clone(&self.concurrency_sem).try_acquire_owned() {
             Ok(permit) => Some(permit),
             Err(_) => match mode {
                 PermitAcquisition::Immediate => {
                     drop(acct_guard);
-                    return Ok(TriggerOutcome::Busy);
+                    return Ok(Err(TriggerOutcome::Busy));
                 }
                 PermitAcquisition::Wait => None,
             },
         };
+        Ok(Ok(AcquiredAccountSync {
+            acct_lock,
+            acct_guard,
+            initial_permit,
+        }))
+    }
 
+    pub(super) fn spawn_locked_account_sync(
+        &self,
+        account_id: i64,
+        acquired: AcquiredAccountSync,
+    ) -> TriggerOutcome {
         let syncer = Arc::clone(&self.syncer);
         let concurrency_sem = Arc::clone(&self.concurrency_sem);
         let pending_reruns = Arc::clone(&self.pending_reruns);
@@ -197,18 +214,29 @@ impl Inner {
                 syncer,
                 concurrency_sem,
                 account_id,
-                acct_lock,
-                acct_guard,
-                initial_permit,
+                acquired.acct_lock,
+                acquired.acct_guard,
+                acquired.initial_permit,
                 pending_reruns,
                 cancel,
             )
             .await
         });
         if spawned {
-            Ok(TriggerOutcome::Started)
+            TriggerOutcome::Started
         } else {
-            Ok(TriggerOutcome::ShuttingDown)
+            TriggerOutcome::ShuttingDown
+        }
+    }
+
+    pub(super) fn spawn_account_sync(
+        &self,
+        account_id: i64,
+        mode: PermitAcquisition,
+    ) -> AppResult<TriggerOutcome> {
+        match self.acquire_account_sync_guard(account_id, mode)? {
+            Ok(acquired) => Ok(self.spawn_locked_account_sync(account_id, acquired)),
+            Err(outcome) => Ok(outcome),
         }
     }
 
@@ -321,7 +349,11 @@ async fn run_account_sync_task(
                     pages = report.pages,
                     items = report.items,
                     items_skipped = report.items_skipped,
+                    collections = report.collections,
+                    collections_skipped = report.collections_skipped,
                     deletions = report.deletions,
+                    collection_deletions = report.collection_deletions,
+                    swept_albums = report.swept_albums,
                     state = %report.state,
                     "background library sync finished"
                 );

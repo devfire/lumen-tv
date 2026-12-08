@@ -481,6 +481,7 @@ pub async fn poll_pairing(
                 | AppError::UnsupportedMediaType(_)
                 | AppError::NeedsRelink
                 | AppError::SyncConflict
+                | AppError::SyncTokenRejected(_)
                 | AppError::Cancelled
                 | AppError::CacheLocked
                 | AppError::PairingAlreadyApproved

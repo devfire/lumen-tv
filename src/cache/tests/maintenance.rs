@@ -842,6 +842,7 @@ async fn sync_purges_cached_files_for_deleted_swept_trashed_archived_and_locked_
         },
         SyncGenerationOp::StampAndSweep { generation: 1 },
         &[],
+        &[],
     )
     .await
     .expect("seed sync");
@@ -873,6 +874,7 @@ async fn sync_purges_cached_files_for_deleted_swept_trashed_archived_and_locked_
             items: vec![locked, trashed, archived],
             items_skipped: 0,
             deletions: vec!["MK_DELETE".to_string()],
+            collection_deletions: vec![],
             collections: vec![],
             collections_skipped: 0,
         }])),
@@ -921,6 +923,7 @@ async fn sync_purges_cached_files_for_deleted_swept_trashed_archived_and_locked_
             items: vec![make_item("MK_KEEP")],
             items_skipped: 0,
             deletions: vec![],
+            collection_deletions: vec![],
             collections: vec![],
             collections_skipped: 0,
         }])),

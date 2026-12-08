@@ -69,6 +69,7 @@ pub struct LibraryPage {
     pub collections: Vec<CollectionItem>,
     pub collections_skipped: usize,
     pub deletions: Vec<String>,
+    pub collection_deletions: Vec<String>,
 }
 
 fn opt_sub_fields(fields: &Fields, num: u32, depth: usize, media_key: &str) -> Option<Fields> {
@@ -88,8 +89,8 @@ fn opt_sub_fields(fields: &Fields, num: u32, depth: usize, media_key: &str) -> O
     }
 }
 
-fn opt_nested_varint(fields: &Fields, path: &[u32], media_key: &str) -> Option<u64> {
-    match nested_varint(fields, path) {
+fn opt_nested_varint(fields: &Fields, path: &[u32], depth: usize, media_key: &str) -> Option<u64> {
+    match nested_varint(fields, path, depth) {
         Ok(val) => val,
         Err(e) => {
             // Optional metadata path has an unexpected wire shape; ignore it
@@ -105,8 +106,13 @@ fn opt_nested_varint(fields: &Fields, path: &[u32], media_key: &str) -> Option<u
     }
 }
 
-fn opt_nested_string(fields: &Fields, path: &[u32], media_key: &str) -> Option<String> {
-    match nested_string(fields, path) {
+fn opt_nested_string(
+    fields: &Fields,
+    path: &[u32],
+    depth: usize,
+    media_key: &str,
+) -> Option<String> {
+    match nested_string(fields, path, depth) {
         Ok(val) => val,
         Err(e) => {
             // Optional metadata path has an unexpected wire shape; ignore it
@@ -123,6 +129,10 @@ fn opt_nested_string(fields: &Fields, path: &[u32], media_key: &str) -> Option<S
 }
 
 pub fn parse_media_item(raw: &[u8]) -> WireResult<MediaItem> {
+    parse_media_item_at(raw, 0)
+}
+
+fn parse_media_item_at(raw: &[u8], depth: usize) -> WireResult<MediaItem> {
     let item = parse_fields(raw)?;
     let media_key = get_string(&item, 1)
         .filter(|k| !k.is_empty())
@@ -145,43 +155,49 @@ pub fn parse_media_item(raw: &[u8]) -> WireResult<MediaItem> {
         location_name: None,
         collection_key: None,
     };
-    if let Some(d2) = opt_sub_fields(&item, 2, 1, &out.media_key) {
+    let child_depth = depth.saturating_add(1);
+    if let Some(d2) = opt_sub_fields(&item, 2, child_depth, &out.media_key) {
         out.file_name = get_string(&d2, 4).unwrap_or_default();
         out.utc_timestamp = get_varint(&d2, 7).unwrap_or(0);
         // Varint encodes the signed offset as two's-complement bits.
         out.tz_offset = get_varint(&d2, 8).unwrap_or(0).cast_signed();
         out.size_bytes = get_varint(&d2, 10).unwrap_or(0);
         out.content_version = get_varint(&d2, 26).unwrap_or(0);
-        out.is_trashed = opt_nested_varint(&d2, &[16, 3], &out.media_key).unwrap_or(0) != 0;
-        out.is_archived = opt_nested_varint(&d2, &[29, 1], &out.media_key).unwrap_or(0) == 1;
-        out.is_favorite = opt_nested_varint(&d2, &[31, 1], &out.media_key).unwrap_or(0) == 1;
-        out.is_locked = opt_nested_varint(&d2, &[39, 1], &out.media_key).unwrap_or(0) == 1;
-        out.dedup_key =
-            extract_dedup_key(&d2, &out.media_key).unwrap_or_else(|| out.media_key.clone());
+        out.is_trashed =
+            opt_nested_varint(&d2, &[16, 3], child_depth, &out.media_key).unwrap_or(0) != 0;
+        out.is_archived =
+            opt_nested_varint(&d2, &[29, 1], child_depth, &out.media_key).unwrap_or(0) == 1;
+        out.is_favorite =
+            opt_nested_varint(&d2, &[31, 1], child_depth, &out.media_key).unwrap_or(0) == 1;
+        out.is_locked =
+            opt_nested_varint(&d2, &[39, 1], child_depth, &out.media_key).unwrap_or(0) == 1;
+        out.dedup_key = extract_dedup_key(&d2, child_depth, &out.media_key)
+            .unwrap_or_else(|| out.media_key.clone());
         out.collection_key =
-            opt_nested_string(&d2, &[1, 1], &out.media_key).filter(|k| !k.is_empty());
+            opt_nested_string(&d2, &[1, 1], child_depth, &out.media_key).filter(|k| !k.is_empty());
     }
-    if let Some(d5) = opt_sub_fields(&item, 5, 1, &out.media_key) {
+    if let Some(d5) = opt_sub_fields(&item, 5, child_depth, &out.media_key) {
         out.kind = media_kind_from_google_type(get_varint(&d5, 1).unwrap_or(0));
         // photo: 5.2.1.9.{1,2}; video: 5.3.4.{4,5}
-        out.width = opt_nested_varint(&d5, &[2, 1, 9, 1], &out.media_key);
-        out.height = opt_nested_varint(&d5, &[2, 1, 9, 2], &out.media_key);
+        out.width = opt_nested_varint(&d5, &[2, 1, 9, 1], child_depth, &out.media_key);
+        out.height = opt_nested_varint(&d5, &[2, 1, 9, 2], child_depth, &out.media_key);
         if out.width.is_none() {
-            out.width = opt_nested_varint(&d5, &[3, 4, 4], &out.media_key);
+            out.width = opt_nested_varint(&d5, &[3, 4, 4], child_depth, &out.media_key);
             out.height = out
                 .height
-                .or_else(|| opt_nested_varint(&d5, &[3, 4, 5], &out.media_key));
+                .or_else(|| opt_nested_varint(&d5, &[3, 4, 5], child_depth, &out.media_key));
         }
     }
-    out.location_name = opt_nested_string(&item, &[17, 5, 2, 1], &out.media_key);
+    out.location_name = opt_nested_string(&item, &[17, 5, 2, 1], depth, &out.media_key);
     Ok(out)
 }
 
 /// gpmc dedup logic: first string-ish value in `2.21` whose field number
 /// starts with '1', else URL-safe base64 of the hash bytes at `2.13.1`,
 /// else `None` (caller falls back to the media key).
-fn extract_dedup_key(details: &Fields, media_key: &str) -> Option<String> {
-    if let Some(container) = opt_sub_fields(details, 21, 2, media_key) {
+fn extract_dedup_key(details: &Fields, depth: usize, media_key: &str) -> Option<String> {
+    let child_depth = depth.saturating_add(1);
+    if let Some(container) = opt_sub_fields(details, 21, child_depth, media_key) {
         let mut candidates: Vec<(u32, String)> = container
             .iter()
             .filter(|(n, _)| n.to_string().starts_with('1'))
@@ -197,7 +213,7 @@ fn extract_dedup_key(details: &Fields, media_key: &str) -> Option<String> {
             return Some(s);
         }
     }
-    if let Some(hash_msg) = opt_sub_fields(details, 13, 2, media_key)
+    if let Some(hash_msg) = opt_sub_fields(details, 13, child_depth, media_key)
         && let Some(hash) = get_len(&hash_msg, 1)
         && !hash.is_empty()
     {
@@ -209,12 +225,12 @@ fn extract_dedup_key(details: &Fields, media_key: &str) -> Option<String> {
 /// Collection (album) entry: `1` key, `2.5` title, `2.7` provider item
 /// count, `2.8` collection type. Missing/empty key yields `None` (the caller
 /// counts it as skipped rather than failing the page).
-fn parse_collection_item(raw: &[u8]) -> WireResult<Option<CollectionItem>> {
+fn parse_collection_item(raw: &[u8], depth: usize) -> WireResult<Option<CollectionItem>> {
     let coll = parse_fields(raw)?;
     let Some(key) = get_string(&coll, 1).filter(|k| !k.is_empty()) else {
         return Ok(None);
     };
-    let details = opt_sub_fields(&coll, 2, 0, &key);
+    let details = opt_sub_fields(&coll, 2, depth.saturating_add(1), &key);
     let (title, item_count, collection_type) = match details.as_ref() {
         Some(d) => (
             get_string(d, 5).filter(|t| !t.is_empty()),
@@ -231,30 +247,45 @@ fn parse_collection_item(raw: &[u8]) -> WireResult<Option<CollectionItem>> {
     }))
 }
 
-fn parse_deletion_key(raw: &[u8]) -> WireResult<Option<String>> {
+#[derive(Debug, PartialEq, Eq)]
+enum Deletion {
+    Media(String),
+    Collection(String),
+}
+
+fn parse_deletion_key(raw: &[u8], depth: usize) -> WireResult<Option<Deletion>> {
     let d = parse_fields(raw).map_err(|e| WireError::MalformedDeletion(Box::new(e)))?;
-    let kind = nested_varint(&d, &[1, 1])
+    let kind = nested_varint(&d, &[1, 1], depth)
         .map_err(|e| WireError::MalformedDeletion(Box::new(e)))?
         .unwrap_or(0);
-    if kind == 1 {
-        let key = nested_string(&d, &[1, 2, 1])
-            .map_err(|e| WireError::MalformedDeletion(Box::new(e)))?
-            .filter(|k| !k.is_empty())
-            .ok_or(WireError::MissingDeletionKey)?;
-        return Ok(Some(key));
+    match kind {
+        1 => {
+            let key = nested_string(&d, &[1, 2, 1], depth)
+                .map_err(|e| WireError::MalformedDeletion(Box::new(e)))?
+                .filter(|k| !k.is_empty())
+                .ok_or(WireError::MissingDeletionKey)?;
+            Ok(Some(Deletion::Media(key)))
+        }
+        2 => {
+            let key = nested_string(&d, &[1, 2, 1], depth)
+                .map_err(|e| WireError::MalformedDeletion(Box::new(e)))?
+                .filter(|k| !k.is_empty())
+                .ok_or(WireError::MissingDeletionKey)?;
+            Ok(Some(Deletion::Collection(key)))
+        }
+        _ => Ok(None),
     }
-    Ok(None)
 }
 
 /// `parse_db_update` equivalent: root `1.1` resume, `1.2` items, `1.3`
 /// collections, `1.6` sync, `1.7` trigger (==2), `1.9` deletions (`1.1`
-/// type==1 -> `1.2.1` key).
+/// type==1 -> media `1.2.1` key, type==2 -> collection `1.2.1` key).
 ///
 /// Any unparsable deletion entry fails the entire page so the caller does not
 /// advance the sync token past a deletion that was never applied.
 pub fn parse_library_page(body: &[u8]) -> WireResult<LibraryPage> {
     let root = parse_fields(body)?;
-    let inner = sub_fields(&root, 1, 0)?.ok_or(WireError::MissingTemplateField)?;
+    let inner = sub_fields(&root, 1, 1)?.ok_or(WireError::MissingTemplateField)?;
     let mut page = LibraryPage {
         resume_token: get_string(&inner, 1).unwrap_or_default(),
         sync_token: get_string(&inner, 6).unwrap_or_default(),
@@ -264,9 +295,10 @@ pub fn parse_library_page(body: &[u8]) -> WireResult<LibraryPage> {
         collections: Vec::new(),
         collections_skipped: 0,
         deletions: Vec::new(),
+        collection_deletions: Vec::new(),
     };
     for raw in get_all_len(&inner, 3) {
-        match parse_collection_item(raw) {
+        match parse_collection_item(raw, 2) {
             Ok(Some(coll)) => page.collections.push(coll),
             Ok(None) => page.collections_skipped += 1,
             Err(e) => {
@@ -276,7 +308,7 @@ pub fn parse_library_page(body: &[u8]) -> WireResult<LibraryPage> {
         }
     }
     for raw in get_all_len(&inner, 2) {
-        match parse_media_item(raw) {
+        match parse_media_item_at(raw, 2) {
             Ok(item) => page.items.push(item),
             Err(e) => {
                 tracing::warn!(error = %e, "skipping unparsable media item");
@@ -285,8 +317,10 @@ pub fn parse_library_page(body: &[u8]) -> WireResult<LibraryPage> {
         }
     }
     for raw in get_all_len(&inner, 9) {
-        if let Some(key) = parse_deletion_key(raw)? {
-            page.deletions.push(key);
+        match parse_deletion_key(raw, 2)? {
+            Some(Deletion::Media(key)) => page.deletions.push(key),
+            Some(Deletion::Collection(key)) => page.collection_deletions.push(key),
+            None => {}
         }
     }
     Ok(page)
@@ -580,13 +614,37 @@ mod tests {
             Err(WireError::MissingDeletionKey)
         );
 
-        // 5. Non-media deletion (type != 1) is ignored even if field 2 has unrelated bytes.
-        let non_media = msg(vec![len_field(
+        // 5. Unknown deletion kind (not media=1 or collection=2) is ignored even
+        // if field 2 has unrelated bytes.
+        let unknown_kind = msg(vec![len_field(
+            1,
+            msg(vec![var_field(1, 99), len_field(2, b"hello".to_vec())]),
+        )]);
+        let page =
+            parse_library_page(&wrap(vec![unknown_kind])).expect("unknown deletion is ignored");
+        assert_eq!(page.deletions, vec!["DEADKEY".to_string()]);
+        assert!(page.collection_deletions.is_empty());
+
+        // 6. Collection deletion (type==2) extracts collection_key into collection_deletions,
+        // and malformed/missing key fails the page.
+        let coll_deletion = msg(vec![len_field(
+            1,
+            msg(vec![
+                var_field(1, 2),
+                len_field(2, msg(vec![len_field(1, b"DEADALB".to_vec())])),
+            ]),
+        )]);
+        let page = parse_library_page(&wrap(vec![coll_deletion]))
+            .expect("collection deletion is parsed");
+        assert_eq!(page.deletions, vec!["DEADKEY".to_string()]);
+        assert_eq!(page.collection_deletions, vec!["DEADALB".to_string()]);
+
+        let bad_coll_deletion = msg(vec![len_field(
             1,
             msg(vec![var_field(1, 2), len_field(2, b"hello".to_vec())]),
         )]);
-        let page =
-            parse_library_page(&wrap(vec![non_media])).expect("non-media deletion is ignored");
-        assert_eq!(page.deletions, vec!["DEADKEY".to_string()]);
+        let err = parse_library_page(&wrap(vec![bad_coll_deletion]))
+            .expect_err("malformed collection deletion must fail page");
+        assert!(matches!(err, WireError::MalformedDeletion(_)), "{err:?}");
     }
 }

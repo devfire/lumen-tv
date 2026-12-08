@@ -201,6 +201,8 @@ impl AccountSyncer for RecordingSyncer {
             collections: 0,
             collections_skipped: 0,
             deletions: 0,
+            collection_deletions: 0,
+            swept_albums: 0,
             state: "ready".to_string(),
         })
     }
@@ -1585,4 +1587,86 @@ async fn web_framework_rejections_include_security_headers() {
         .expect("400");
     assert_eq!(r_400.status(), StatusCode::BAD_REQUEST);
     assert_web_security_headers(&r_400);
+}
+
+#[tokio::test]
+async fn post_sync_full_mode_transitions_account_to_needs_resync_and_rejects_invalid_mode() {
+    use lumen_tv::db::sync::{SyncGenerationOp, SyncState};
+
+    let (mut state, _clock, key, _dir) = make_state("web-full-resync", Some("pw-resync")).await;
+    let account_id = state
+        .db
+        .upsert_google_account(
+            &key,
+            "resync@example.com",
+            &SecretText::new("master-tok"),
+            "android-1",
+        )
+        .await
+        .expect("seed account")
+        .id;
+    let initial = state.db.load_sync_cursor(account_id).await.expect("cursor");
+    state
+        .db
+        .apply_sync_page(
+            account_id,
+            &initial,
+            &[],
+            &[],
+            &SyncState::Ready {
+                sync_token: "S1".to_string(),
+                cycle: None,
+            },
+            SyncGenerationOp::StampAndSweep { generation: 1 },
+            &[],
+            &[],
+        )
+        .await
+        .expect("seed ready");
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let syncer = Arc::new(RecordingSyncer::gated(Arc::clone(&gate)));
+    let worker = SyncWorker::new(state.db.clone(), syncer, Duration::from_secs(3600));
+    state = state.with_sync_worker(worker.clone());
+
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&state, "pw-resync").await;
+
+    // Invalid mode is rejected with 400 without touching sync_state.
+    let bad = router(state.clone())
+        .oneshot(form_post(
+            "/sync",
+            Some(&cookie),
+            &format!("csrf_token={csrf}&account_id={account_id}&mode=bogus"),
+        ))
+        .await
+        .expect("bad mode");
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        state.db.load_sync_state(account_id).await.expect("state"),
+        SyncState::Ready {
+            sync_token: "S1".to_string(),
+            cycle: None,
+        }
+    );
+
+    // Valid mode=full transitions Ready -> NeedsResync and starts background sync.
+    let resp = router(state.clone())
+        .oneshot(form_post(
+            "/sync",
+            Some(&cookie),
+            &format!("csrf_token={csrf}&account_id={account_id}&mode=full"),
+        ))
+        .await
+        .expect("full resync");
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()[LOCATION], "/?msg=resync_started");
+    assert_eq!(
+        state.db.load_sync_state(account_id).await.expect("state"),
+        SyncState::NeedsResync
+    );
+
+    gate.notify_waiters();
+    worker
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await;
 }

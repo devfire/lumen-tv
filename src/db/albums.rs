@@ -68,9 +68,9 @@ impl Db {
         row.as_ref().map(album_from_row).transpose()
     }
 
-    /// List all albums visible to `device_id`, ordered by title, each with
-    /// its eligible deduplicated photo count and a deterministic cover
-    /// (lowest representative media id).
+    /// List all albums visible to `device_id` that have at least one eligible
+    /// slideshow photo, ordered by title, each with its eligible deduplicated
+    /// photo count and a deterministic cover (lowest representative media id).
     pub async fn list_albums_for_device(&self, device_id: i64) -> AppResult<Vec<AlbumSummary>> {
         let rows = sqlx::query(
             "WITH ranked AS ( \
@@ -100,6 +100,7 @@ impl Db {
                  ON r.account_id = a.account_id \
                 AND r.collection_key = a.provider_key AND r.rn = 1 \
              GROUP BY a.id \
+             HAVING COUNT(r.id) > 0 \
              ORDER BY (a.title IS NULL OR a.title = ''), a.title, a.id",
         )
         .bind(device_id)
@@ -230,5 +231,30 @@ mod tests {
                 .expect("get hidden")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn list_albums_for_device_excludes_zero_eligible_photo_albums() {
+        let (db, account, _other, device_id) = seed().await;
+        let visible = insert_album(&db, account, "ALB_OK", "Visible").await;
+        let _empty = insert_album(&db, account, "ALB_EMPTY", "Empty").await;
+        let _video_only = insert_album(&db, account, "ALB_VID", "Videos").await;
+        let _trashed_only = insert_album(&db, account, "ALB_TRASH", "Trashed").await;
+
+        insert_copy(&db, account, "k_ok", "D_OK", Some("ALB_OK"), "photo").await;
+        insert_copy(&db, account, "k_vid", "D_VID", Some("ALB_VID"), "video").await;
+        let trashed_id =
+            insert_copy(&db, account, "k_tr", "D_TR", Some("ALB_TRASH"), "photo").await;
+        sqlx::query("UPDATE media_items SET is_trashed = 1 WHERE id = ?")
+            .bind(trashed_id)
+            .execute(db.pool())
+            .await
+            .expect("trash");
+
+        let summaries = db.list_albums_for_device(device_id).await.expect("list");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].album.id, visible);
+        assert_eq!(summaries[0].eligible_count, 1);
+        assert!(summaries[0].cover_media_id.is_some());
     }
 }

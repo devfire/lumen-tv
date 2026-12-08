@@ -94,6 +94,8 @@ pub struct SyncReport {
     pub collections: usize,
     pub collections_skipped: usize,
     pub deletions: usize,
+    pub collection_deletions: usize,
+    pub swept_albums: usize,
     pub state: String,
 }
 
@@ -153,6 +155,7 @@ fn status_after_sync_error(
         | AppError::PairingAlreadyApproved
         | AppError::RateLimited { .. }
         | AppError::Cancelled
+        | AppError::SyncTokenRejected(_)
         | AppError::Upstream(_)
         | AppError::Internal(_) => match phase {
             SyncPhase::BeforeSyncing => None,
@@ -341,23 +344,62 @@ pub async fn sync_account_with_cache_purge(
     let result = ctx.run().await;
     match result {
         Ok(()) => {
-            if ctx.report.items_skipped > 0 {
+            if ctx.report.items_skipped > 0 || ctx.report.collections_skipped > 0 {
                 tracing::warn!(
                     account_id,
                     pages = ctx.report.pages,
                     items = ctx.report.items,
                     items_skipped = ctx.report.items_skipped,
+                    collections = ctx.report.collections,
+                    collections_skipped = ctx.report.collections_skipped,
                     deletions = ctx.report.deletions,
-                    "sync completed with skipped media items"
+                    collection_deletions = ctx.report.collection_deletions,
+                    swept_albums = ctx.report.swept_albums,
+                    "sync completed with skipped items or collections"
                 );
             }
             Ok(ctx.report)
         }
         Err(e) => {
             // Never clobber last_error when aborting due to a concurrent sync
-            // conflict; otherwise guard the write with our last seen cursor
-            // version so a stale sync cannot overwrite a newer sync's state.
-            if !matches!(e, AppError::SyncConflict) {
+            // conflict; on deterministic stale-token rejection from Ready or
+            // Initializing, transition atomically to NeedsResync via CAS so the
+            // next run performs a full resync instead of wedging forever.
+            if matches!(e, AppError::SyncTokenRejected(_))
+                && let Some(cursor) = &ctx.cursor
+                && matches!(
+                    cursor.state,
+                    SyncState::Ready { .. } | SyncState::Initializing { .. }
+                )
+            {
+                match db
+                    .mark_needs_resync_if_cursor(account_id, cursor, Some(&e.to_string()))
+                    .await
+                {
+                    Ok(_) => {
+                        tracing::warn!(
+                            account_id,
+                            sync_error = %e,
+                            "upstream rejected sync/resume token; transitioned account to needs_resync"
+                        );
+                    }
+                    Err(AppError::SyncConflict) => {
+                        tracing::debug!(
+                            account_id,
+                            sync_error = %e,
+                            "skipping needs_resync transition after concurrent sync update"
+                        );
+                    }
+                    Err(db_err) => {
+                        tracing::warn!(
+                            account_id,
+                            sync_error = %e,
+                            db_error = %db_err,
+                            "failed to transition account to needs_resync after token rejection"
+                        );
+                    }
+                }
+            } else if !matches!(e, AppError::SyncConflict) {
                 let write_res = match &ctx.cursor {
                     Some(cursor) => db
                         .set_sync_error_if_version(account_id, cursor.version, &e.to_string())
@@ -483,6 +525,7 @@ impl Ctx<'_> {
                 next,
                 gen_op,
                 &page.collections,
+                &page.collection_deletions,
             )
             .await?;
         self.cursor = Some(commit.cursor);
@@ -497,6 +540,12 @@ impl Ctx<'_> {
             .deletions
             .saturating_add(page.deletions.len())
             .saturating_add(swept);
+        self.report.collection_deletions = self
+            .report
+            .collection_deletions
+            .saturating_add(page.collection_deletions.len());
+        let swept_albums = usize::try_from(commit.swept_albums).unwrap_or(usize::MAX);
+        self.report.swept_albums = self.report.swept_albums.saturating_add(swept_albums);
         if !commit.purged_cache_files.is_empty() {
             let unlinked = match &self.cache_purge {
                 Some(CachePurgeTarget::Live(cache)) => {
@@ -521,12 +570,27 @@ impl Ctx<'_> {
                 "swept stale media items absent from full resync"
             );
         }
+        if commit.swept_albums > 0 {
+            tracing::info!(
+                account_id = self.account_id,
+                swept_albums = commit.swept_albums,
+                "swept stale albums absent from full resync"
+            );
+        }
         if page.items_skipped > 0 {
             tracing::warn!(
                 account_id = self.account_id,
                 page = self.report.pages,
                 items_skipped = page.items_skipped,
                 "sync page skipped unparsable media items"
+            );
+        }
+        if page.collections_skipped > 0 {
+            tracing::warn!(
+                account_id = self.account_id,
+                page = self.report.pages,
+                collections_skipped = page.collections_skipped,
+                "sync page skipped unparsable collections"
             );
         }
         Ok(())
@@ -818,6 +882,7 @@ mod tests {
             collections: vec![],
             collections_skipped: 0,
             deletions: vec![],
+            collection_deletions: vec![],
         }
     }
 
@@ -846,6 +911,7 @@ mod tests {
                 cycle: None,
             },
             SyncGenerationOp::Stamp { generation: 1 },
+            &[],
             &[],
         )
         .await
@@ -1604,6 +1670,7 @@ mod tests {
                         },
                         SyncGenerationOp::Preserve,
                         &[],
+                        &[],
                     )
                     .await?;
                 // Return our stale view that still carries GHOST and S_STALE.
@@ -2004,6 +2071,7 @@ mod tests {
             &SyncState::NeedsResync,
             SyncGenerationOp::Preserve,
             &[],
+            &[],
         )
         .await
         .expect("mark needs_resync");
@@ -2086,6 +2154,7 @@ mod tests {
             &SyncState::NeedsResync,
             SyncGenerationOp::Preserve,
             &[],
+            &[],
         )
         .await
         .expect("mark needs_resync");
@@ -2165,5 +2234,178 @@ mod tests {
             last_error, None,
             "clean shutdown cancellation must not record a sync error"
         );
+    }
+
+    #[tokio::test]
+    async fn stale_token_rejection_transitions_ready_and_initializing_to_needs_resync_and_recovers()
+    {
+        use crate::providers::google::parse::CollectionItem;
+
+        let (db, id) = test_db().await;
+        // Seed Ready state with one photo and two albums (one will be swept on resync).
+        let init_cur = db.load_sync_cursor(id).await.expect("cursor");
+        db.apply_sync_page(
+            id,
+            &init_cur,
+            &[item("KEEP"), item("STALE")],
+            &[],
+            &SyncState::Ready {
+                sync_token: "S_STALE".to_string(),
+                cycle: None,
+            },
+            SyncGenerationOp::StampAndSweep { generation: 1 },
+            &[
+                CollectionItem {
+                    collection_key: "ALB_KEEP".to_string(),
+                    title: Some("Keep".to_string()),
+                    item_count: 1,
+                    collection_type: 1,
+                },
+                CollectionItem {
+                    collection_key: "ALB_STALE".to_string(),
+                    title: Some("Stale".to_string()),
+                    item_count: 1,
+                    collection_type: 1,
+                },
+            ],
+            &[],
+        )
+        .await
+        .expect("seed ready");
+
+        // 1. Delta sync encounters SyncTokenRejected -> transitions Ready -> NeedsResync.
+        let rejected = FakeSource::default();
+        rejected
+            .states
+            .lock()
+            .expect("l")
+            .push_back(Err(AppError::SyncTokenRejected(
+                "HTTP 400 stale sync token".to_string(),
+            )));
+        let err = sync_account(&db, &rejected, id)
+            .await
+            .expect_err("must return SyncTokenRejected");
+        assert!(matches!(err, AppError::SyncTokenRejected(_)), "{err:?}");
+        let cursor = db.load_sync_cursor(id).await.expect("cursor");
+        assert_eq!(cursor.state, SyncState::NeedsResync);
+        assert_eq!(cursor.sync_generation, 1);
+
+        // 2. Next sync starts fresh init (empty sync token), sweeps STALE item and ALB_STALE album.
+        let recovery = FakeSource::default();
+        let mut recovery_page = page(vec![item("KEEP")], "", "S_FRESH");
+        recovery_page.collections.push(CollectionItem {
+            collection_key: "ALB_KEEP".to_string(),
+            title: Some("Keep".to_string()),
+            item_count: 1,
+            collection_type: 1,
+        });
+        recovery.states.lock().expect("l").push_back(Ok(recovery_page));
+        let report = sync_account(&db, &recovery, id)
+            .await
+            .expect("resync recovery must succeed");
+        assert_eq!(
+            recovery.state_calls.lock().expect("l").as_slice(),
+            &[String::new()]
+        );
+        assert_eq!(report.collections, 1);
+        assert_eq!(report.swept_albums, 1);
+        assert_eq!(report.deletions, 1);
+        let album_keys: Vec<String> = sqlx::query_scalar(
+            "SELECT provider_key FROM albums WHERE account_id = ? ORDER BY provider_key",
+        )
+        .bind(id)
+        .fetch_all(db.pool())
+        .await
+        .expect("albums");
+        assert_eq!(album_keys, vec!["ALB_KEEP".to_string()]);
+
+        // 3. Initializing state encountering SyncTokenRejected also transitions to NeedsResync.
+        let ready_cur = db.load_sync_cursor(id).await.expect("cur");
+        db.apply_sync_page(
+            id,
+            &ready_cur,
+            &[],
+            &[],
+            &SyncState::Initializing {
+                resume_token: "R_STALE".to_string(),
+                pending_sync_token: Some("S_PEND".to_string()),
+            },
+            SyncGenerationOp::Stamp { generation: 3 },
+            &[],
+            &[],
+        )
+        .await
+        .expect("seed initializing");
+
+        let init_rejected = FakeSource::default();
+        init_rejected
+            .inits
+            .lock()
+            .expect("l")
+            .push_back(Err(AppError::SyncTokenRejected(
+                "HTTP 410 expired resume token".to_string(),
+            )));
+        let err = sync_account(&db, &init_rejected, id)
+            .await
+            .expect_err("must return SyncTokenRejected");
+        assert!(matches!(err, AppError::SyncTokenRejected(_)), "{err:?}");
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::NeedsResync
+        );
+    }
+
+    #[tokio::test]
+    async fn delta_collection_deletion_removes_album_and_reports_count() {
+        use crate::providers::google::parse::CollectionItem;
+
+        let (db, id) = test_db().await;
+        let init_cur = db.load_sync_cursor(id).await.expect("cursor");
+        db.apply_sync_page(
+            id,
+            &init_cur,
+            &[item("K1")],
+            &[],
+            &SyncState::Ready {
+                sync_token: "S1".to_string(),
+                cycle: None,
+            },
+            SyncGenerationOp::StampAndSweep { generation: 1 },
+            &[
+                CollectionItem {
+                    collection_key: "ALB_KEEP".to_string(),
+                    title: Some("Keep".to_string()),
+                    item_count: 1,
+                    collection_type: 1,
+                },
+                CollectionItem {
+                    collection_key: "ALB_DEL".to_string(),
+                    title: Some("Deleted".to_string()),
+                    item_count: 0,
+                    collection_type: 1,
+                },
+            ],
+            &[],
+        )
+        .await
+        .expect("seed");
+
+        let delta = FakeSource::default();
+        let mut p = page(vec![], "", "S2");
+        p.collection_deletions = vec!["ALB_DEL".to_string()];
+        delta.states.lock().expect("l").push_back(Ok(p));
+
+        let report = sync_account(&db, &delta, id).await.expect("delta");
+        assert_eq!(report.collection_deletions, 1);
+        assert_eq!(report.swept_albums, 0);
+
+        let album_keys: Vec<String> = sqlx::query_scalar(
+            "SELECT provider_key FROM albums WHERE account_id = ? ORDER BY provider_key",
+        )
+        .bind(id)
+        .fetch_all(db.pool())
+        .await
+        .expect("albums");
+        assert_eq!(album_keys, vec!["ALB_KEEP".to_string()]);
     }
 }

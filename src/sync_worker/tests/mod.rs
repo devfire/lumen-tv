@@ -84,6 +84,8 @@ impl AccountSyncer for GatedSyncer {
             collections: 0,
             collections_skipped: 0,
             deletions: 0,
+            collection_deletions: 0,
+            swept_albums: 0,
             state: "ready".to_string(),
         })
     }

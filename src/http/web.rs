@@ -647,6 +647,7 @@ fn flash_message(code: Option<&str>) -> Option<(FlashKind, &'static str)> {
             "TV approved. It will finish pairing on its next poll.",
         )),
         "sync_started" => Some((FlashKind::Ok, "Background library sync started.")),
+        "resync_started" => Some((FlashKind::Ok, "Background full resync started.")),
         "sync_already_running" => Some((FlashKind::Warn, "Sync is already running.")),
         "sync_skipped_relink" => Some((
             FlashKind::Warn,
@@ -1183,6 +1184,7 @@ async fn post_link(
                 | AppError::PayloadTooLarge(_)
                 | AppError::UnsupportedMediaType(_)
                 | AppError::SyncConflict
+                | AppError::SyncTokenRejected(_)
                 | AppError::Cancelled
                 | AppError::CacheLocked
                 | AppError::PairingExpired
@@ -1352,6 +1354,7 @@ async fn post_pair(
                     | AppError::UnsupportedMediaType(_)
                     | AppError::NeedsRelink
                     | AppError::SyncConflict
+                | AppError::SyncTokenRejected(_)
                     | AppError::Cancelled
                     | AppError::CacheLocked
                     | AppError::RateLimited { .. }
@@ -1389,10 +1392,22 @@ async fn post_sync(
     let mut form = FormFields::parse(&body)?;
     let csrf = form.take_secret("csrf_token")?;
     let account_id_raw = form.take_unique("account_id")?;
+    let mode_raw = form.take_unique("mode")?;
     form.finish()?;
     if !session.verify_csrf(csrf.as_ref()) {
         return Ok(csrf_forbidden());
     }
+
+    let full_resync = match mode_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("delta") => false,
+        Some("full") => true,
+        Some(_) => return Ok(plain_error(StatusCode::BAD_REQUEST, "invalid sync mode")),
+    };
+    let started_msg = if full_resync {
+        "/?msg=resync_started"
+    } else {
+        "/?msg=sync_started"
+    };
 
     let Some(worker) = &state.sync_worker else {
         return Ok(redirect_see_other("/?msg=sync_unavailable"));
@@ -1408,9 +1423,14 @@ async fn post_sync(
                 let Ok(account_id) = raw_id.parse::<i64>() else {
                     return Ok(plain_error(StatusCode::BAD_REQUEST, "invalid account_id"));
                 };
-                match worker.trigger_account(account_id).await {
+                let outcome = if full_resync {
+                    worker.trigger_account_resync(account_id).await
+                } else {
+                    worker.trigger_account(account_id).await
+                };
+                match outcome {
                     Ok(TriggerOutcome::Started | TriggerOutcome::Queued) => {
-                        redirect_see_other("/?msg=sync_started")
+                        redirect_see_other(started_msg)
                     }
                     Ok(TriggerOutcome::AlreadyRunning) => {
                         redirect_see_other("/?msg=sync_already_running")
@@ -1428,24 +1448,31 @@ async fn post_sync(
                     }
                 }
             }
-            None => match worker.trigger_all_eligible().await {
-                Ok(summary) if summary.shutting_down => {
-                    redirect_see_other("/?msg=sync_shutting_down")
+            None => {
+                let outcome = if full_resync {
+                    worker.trigger_all_eligible_resync().await
+                } else {
+                    worker.trigger_all_eligible().await
+                };
+                match outcome {
+                    Ok(summary) if summary.shutting_down => {
+                        redirect_see_other("/?msg=sync_shutting_down")
+                    }
+                    Ok(summary) if summary.started > 0 => redirect_see_other(started_msg),
+                    Ok(summary) if summary.already_running > 0 => {
+                        redirect_see_other("/?msg=sync_already_running")
+                    }
+                    Ok(summary) if summary.skipped_needs_relink > 0 => {
+                        redirect_see_other("/?msg=sync_skipped_relink")
+                    }
+                    Ok(summary) if summary.busy > 0 => redirect_see_other("/?msg=sync_busy"),
+                    Ok(_) => redirect_see_other("/"),
+                    Err(err) => {
+                        tracing::error!(error = %err, "web sync-all trigger failed");
+                        plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+                    }
                 }
-                Ok(summary) if summary.started > 0 => redirect_see_other("/?msg=sync_started"),
-                Ok(summary) if summary.already_running > 0 => {
-                    redirect_see_other("/?msg=sync_already_running")
-                }
-                Ok(summary) if summary.skipped_needs_relink > 0 => {
-                    redirect_see_other("/?msg=sync_skipped_relink")
-                }
-                Ok(summary) if summary.busy > 0 => redirect_see_other("/?msg=sync_busy"),
-                Ok(_) => redirect_see_other("/"),
-                Err(err) => {
-                    tracing::error!(error = %err, "web sync-all trigger failed");
-                    plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-                }
-            },
+            }
         },
     )
 }

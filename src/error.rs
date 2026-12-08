@@ -81,6 +81,11 @@ pub enum AppError {
     #[error("sync conflict: account state changed concurrently")]
     SyncConflict,
 
+    /// Upstream deterministically rejected a stale or expired sync/resume
+    /// token; the account has been transitioned to `needs_resync`.
+    #[error("sync token rejected by upstream: {0}")]
+    SyncTokenRejected(String),
+
     /// An in-flight operation was cleanly cancelled (e.g. during graceful
     /// shutdown).
     #[error("operation cancelled")]
@@ -134,6 +139,7 @@ impl AppError {
             Self::UnsupportedMediaType(_) => "unsupported_media_type",
             Self::NeedsRelink => "needs_relink",
             Self::SyncConflict => "sync_conflict",
+            Self::SyncTokenRejected(_) => "sync_token_rejected",
             Self::Cancelled => "cancelled",
             Self::CacheLocked => "cache_locked",
             Self::PairingExpired => "pairing_expired",
@@ -160,7 +166,7 @@ impl AppError {
             | Self::PairingAlreadyApproved => StatusCode::CONFLICT,
             Self::PairingExpired | Self::PairingLocked => StatusCode::GONE,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-            Self::Upstream(_) => StatusCode::BAD_GATEWAY,
+            Self::Upstream(_) | Self::SyncTokenRejected(_) => StatusCode::BAD_GATEWAY,
             Self::Cancelled => StatusCode::SERVICE_UNAVAILABLE,
             Self::Config(_)
             | Self::Db(_)
@@ -215,6 +221,7 @@ impl IntoResponse for AppError {
             | Self::UnsupportedMediaType(_)
             | Self::NeedsRelink
             | Self::SyncConflict
+            | Self::SyncTokenRejected(_)
             | Self::Cancelled
             | Self::CacheLocked
             | Self::PairingExpired
@@ -238,6 +245,7 @@ impl IntoResponse for AppError {
             | Self::UnsupportedMediaType(_)
             | Self::NeedsRelink
             | Self::SyncConflict
+            | Self::SyncTokenRejected(_)
             | Self::Cancelled
             | Self::CacheLocked
             | Self::PairingExpired

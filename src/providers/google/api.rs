@@ -200,7 +200,8 @@ impl GoogleApi {
         cancel: &CancellationToken,
     ) -> AppResult<LibraryPage> {
         let body = patch_token(STATE_TEMPLATE, 6, sync_token)?;
-        self.post_library(auth, body, cancel).await
+        self.post_library(auth, body, !sync_token.is_empty(), cancel)
+            .await
     }
 
     /// Init paging: resume token only.
@@ -211,7 +212,8 @@ impl GoogleApi {
         cancel: &CancellationToken,
     ) -> AppResult<LibraryPage> {
         let body = patch_token(PAGE_INIT_TEMPLATE, 4, resume_token)?;
-        self.post_library(auth, body, cancel).await
+        self.post_library(auth, body, !resume_token.is_empty(), cancel)
+            .await
     }
 
     /// Delta paging within one cycle: resume + the cycle's sync token.
@@ -224,13 +226,15 @@ impl GoogleApi {
     ) -> AppResult<LibraryPage> {
         let body = patch_token(PAGE_TEMPLATE, 4, resume_token)?;
         let body = patch_token(&body, 6, sync_token)?;
-        self.post_library(auth, body, cancel).await
+        let has_token = !resume_token.is_empty() || !sync_token.is_empty();
+        self.post_library(auth, body, has_token, cancel).await
     }
 
     async fn post_library(
         &self,
         auth: &AccountAuth,
         body: Vec<u8>,
+        has_token: bool,
         cancel: &CancellationToken,
     ) -> AppResult<LibraryPage> {
         let policy = self.library_retry_policy;
@@ -384,9 +388,13 @@ impl GoogleApi {
                         "unreadable body".to_string()
                     }
                 };
-                return Err(AppError::Upstream(format!(
-                    "library RPC returned HTTP {status} ({detail}); token may be revoked or RPC shape changed"
-                )));
+                let msg = format!(
+                    "library RPC returned HTTP {status} ({detail}); token may be stale/revoked or RPC shape changed"
+                );
+                if has_token && matches!(status.as_u16(), 400 | 410 | 412) {
+                    return Err(AppError::SyncTokenRejected(msg));
+                }
+                return Err(AppError::Upstream(msg));
             }
 
             let bytes = match read_capped(
@@ -1699,6 +1707,68 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "cancellation took too long: {:?}",
             started.elapsed()
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn post_library_maps_400_and_410_with_token_to_sync_token_rejected() {
+        let server = MockServer::start().await;
+        mount_bearer(&server, "tok", 1).await;
+
+        Mock::given(method("POST"))
+            .and(path("/library"))
+            .respond_with(ResponseTemplate::new(400))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/library"))
+            .respond_with(ResponseTemplate::new(410))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/library"))
+            .respond_with(ResponseTemplate::new(400))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (api, auth) = setup_api(&server, fast_policy()).await;
+        let cancel = CancellationToken::new();
+
+        // Non-empty sync_token + 400 -> SyncTokenRejected.
+        let err = api
+            .library_state(&auth, "STALE_SYNC", &cancel)
+            .await
+            .expect_err("stale sync token must fail");
+        assert!(
+            matches!(err, AppError::SyncTokenRejected(_)),
+            "expected SyncTokenRejected, got {err:?}"
+        );
+
+        // Non-empty resume_token + 410 -> SyncTokenRejected.
+        let err = api
+            .library_page_init(&auth, "STALE_RESUME", &cancel)
+            .await
+            .expect_err("stale resume token must fail");
+        assert!(
+            matches!(err, AppError::SyncTokenRejected(_)),
+            "expected SyncTokenRejected, got {err:?}"
+        );
+
+        // Empty sync_token (fresh init) + 400 -> plain Upstream (no token was sent).
+        let err = api
+            .library_state(&auth, "", &cancel)
+            .await
+            .expect_err("fresh init 400 must fail");
+        assert!(
+            matches!(err, AppError::Upstream(_)),
+            "expected Upstream for empty token, got {err:?}"
         );
         server.verify().await;
     }

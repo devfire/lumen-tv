@@ -118,11 +118,19 @@
       {% endmatch %}
     </div>
     {% if sync_available %}
-    <form method="post" action="/sync" style="margin: 0;">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <input type="hidden" name="account_id" value="{{ acct.id }}">
-      <button type="submit" class="btn-secondary btn-sm">Sync now</button>
-    </form>
+    <div class="actions">
+      <form method="post" action="/sync" style="margin: 0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="account_id" value="{{ acct.id }}">
+        <button type="submit" class="btn-secondary btn-sm">Sync now</button>
+      </form>
+      <form method="post" action="/sync" style="margin: 0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="account_id" value="{{ acct.id }}">
+        <input type="hidden" name="mode" value="full">
+        <button type="submit" class="btn-secondary btn-sm">Full resync</button>
+      </form>
+    </div>
     {% endif %}
   </div>
   {% endfor %}

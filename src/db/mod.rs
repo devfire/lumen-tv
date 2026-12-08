@@ -925,6 +925,7 @@ mod tests {
                     },
                     SyncGenerationOp::StampAndSweep { generation: 1 },
                     &[],
+                    &[],
                 )
                 .await
         })

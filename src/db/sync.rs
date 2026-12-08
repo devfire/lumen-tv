@@ -301,6 +301,7 @@ impl Db {
         next: &SyncState,
         gen_op: SyncGenerationOp,
         collections: &[CollectionItem],
+        collection_deletions: &[String],
     ) -> AppResult<SyncPageCommit> {
         match next {
             SyncState::Ready { sync_token, .. } if sync_token.is_empty() => {
@@ -538,6 +539,14 @@ impl Db {
             .await?;
         }
 
+        for key in collection_deletions {
+            sqlx::query("DELETE FROM albums WHERE account_id = ? AND provider_key = ?")
+                .bind(account_id)
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+        }
+
         let (swept_items, swept_albums) = if sweep {
             let swept_cache_rows = sqlx::query(
                 "DELETE FROM cache_entries \
@@ -643,6 +652,87 @@ impl Db {
         };
         Ok(res.rows_affected() > 0)
     }
+
+    /// Atomically transition an account's `sync_state` from `expected`
+    /// (`Ready` or `Initializing`) to [`SyncState::NeedsResync`] via
+    /// compare-and-swap, preserving `sync_generation`, clearing tokens,
+    /// bumping `version`, and optionally recording `last_error`.
+    ///
+    /// Returns [`AppError::SyncConflict`] if another writer concurrently
+    /// modified `sync_state`.
+    pub async fn mark_needs_resync_if_cursor(
+        &self,
+        account_id: i64,
+        expected: &SyncCursor,
+        last_error: Option<&str>,
+    ) -> AppResult<SyncCursor> {
+        let Some(expected_version) = expected.version else {
+            return Err(AppError::SyncConflict);
+        };
+        let next_version = expected_version
+            .checked_add(1)
+            .ok_or_else(|| AppError::Internal("sync_state version overflow".to_string()))?;
+        let exp_tokens = expected.state.persisted_tokens();
+        let mut tx = self.begin_immediate().await?;
+        let res = sqlx::query(
+            "UPDATE sync_state \
+             SET status = 'needs_resync', \
+                 sync_token = NULL, \
+                 resume_token = NULL, \
+                 pending_sync_token = NULL, \
+                 pending_trigger_next = 0, \
+                 last_error = ?, \
+                 version = ? \
+             WHERE account_id = ? \
+               AND status = ? \
+               AND NULLIF(sync_token, '') IS ? \
+               AND NULLIF(resume_token, '') IS ? \
+               AND NULLIF(pending_sync_token, '') IS ? \
+               AND pending_trigger_next = ? \
+               AND sync_generation = ? \
+               AND version = ?",
+        )
+        .bind(last_error)
+        .bind(next_version)
+        .bind(account_id)
+        .bind(expected.state.status_str())
+        .bind(exp_tokens.sync_token)
+        .bind(exp_tokens.resume_token)
+        .bind(exp_tokens.pending_sync_token)
+        .bind(exp_tokens.pending_trigger_next)
+        .bind(expected.sync_generation)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() != 1 {
+            rollback_tx(tx).await;
+            return Err(AppError::SyncConflict);
+        }
+        tx.commit().await?;
+        Ok(SyncCursor {
+            state: SyncState::NeedsResync,
+            version: Some(next_version),
+            sync_generation: expected.sync_generation,
+        })
+    }
+
+    /// Request a full resync for `account_id`, atomically transitioning
+    /// `Ready` or `Initializing` to [`SyncState::NeedsResync`] via CAS.
+    ///
+    /// Returns `Ok(true)` if the state was transitioned to `NeedsResync`,
+    /// or `Ok(false)` if the account is already `Uninitialized` or
+    /// `NeedsResync` (so its next sync will already be a full init).
+    pub async fn request_resync(&self, account_id: i64) -> AppResult<bool> {
+        let cursor = self.load_sync_cursor(account_id).await?;
+        match cursor.state {
+            SyncState::Uninitialized | SyncState::NeedsResync => Ok(false),
+            SyncState::Ready { .. } | SyncState::Initializing { .. } => {
+                self.mark_needs_resync_if_cursor(account_id, &cursor, None)
+                    .await?;
+                Ok(true)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -702,6 +792,7 @@ mod tests {
                 &next,
                 SyncGenerationOp::Stamp { generation: 1 },
                 &[],
+                &[],
             )
             .await
             .expect("apply");
@@ -730,6 +821,7 @@ mod tests {
                     cycle: None,
                 },
                 SyncGenerationOp::StampAndSweep { generation: 1 },
+                &[],
                 &[],
             )
             .await
@@ -949,6 +1041,7 @@ mod tests {
                 },
                 SyncGenerationOp::Preserve,
                 &[],
+                &[],
             )
             .await
             .expect_err("empty ready sync_token must fail");
@@ -969,6 +1062,7 @@ mod tests {
                     }),
                 },
                 SyncGenerationOp::Preserve,
+                &[],
                 &[],
             )
             .await
@@ -991,6 +1085,7 @@ mod tests {
                 },
                 SyncGenerationOp::Preserve,
                 &[],
+                &[],
             )
             .await
             .expect_err("empty delta pending_sync_token must fail");
@@ -1011,6 +1106,7 @@ mod tests {
                 },
                 SyncGenerationOp::Stamp { generation: 1 },
                 &[],
+                &[],
             )
             .await
             .expect_err("empty initializing resume_token must fail");
@@ -1027,6 +1123,7 @@ mod tests {
                     pending_sync_token: Some("S1".to_string()),
                 },
                 SyncGenerationOp::StampAndSweep { generation: 1 },
+                &[],
                 &[],
             )
             .await
@@ -1049,6 +1146,7 @@ mod tests {
                 },
                 SyncGenerationOp::StampAndSweep { generation: 1 },
                 &[],
+                &[],
             )
             .await
             .expect_err("sweep with active delta cycle must fail");
@@ -1067,6 +1165,7 @@ mod tests {
                 },
                 SyncGenerationOp::StampAndSweep { generation: 2 },
                 &[],
+                &[],
             )
             .await
             .expect("gen 2")
@@ -1082,6 +1181,7 @@ mod tests {
                     cycle: None,
                 },
                 SyncGenerationOp::Stamp { generation: 1 },
+                &[],
                 &[],
             )
             .await
@@ -1110,6 +1210,7 @@ mod tests {
                 },
                 SyncGenerationOp::StampAndSweep { generation: 1 },
                 &[],
+                &[],
             )
             .await
             .expect("process B wins initial insert")
@@ -1126,6 +1227,7 @@ mod tests {
                     cycle: None,
                 },
                 SyncGenerationOp::StampAndSweep { generation: 1 },
+                &[],
                 &[],
             )
             .await
@@ -1154,6 +1256,7 @@ mod tests {
                 &mid_state,
                 SyncGenerationOp::Preserve,
                 &[],
+                &[],
             )
             .await
             .expect("mid-cycle commit succeeds")
@@ -1173,6 +1276,7 @@ mod tests {
                     cycle: None,
                 },
                 SyncGenerationOp::Preserve,
+                &[],
                 &[],
             )
             .await
@@ -1217,6 +1321,7 @@ mod tests {
                 },
                 SyncGenerationOp::StampAndSweep { generation: 1 },
                 &[],
+                &[],
             )
             .await
             .expect("seed a1")
@@ -1232,6 +1337,7 @@ mod tests {
                 cycle: None,
             },
             SyncGenerationOp::Preserve,
+            &[],
             &[],
         )
         .await
@@ -1260,6 +1366,7 @@ mod tests {
                 },
                 SyncGenerationOp::Preserve,
                 &[],
+                &[],
             )
             .await
             .expect("mid-cycle")
@@ -1284,6 +1391,7 @@ mod tests {
                     pending_sync_token: Some("S3".to_string()),
                 },
                 SyncGenerationOp::Stamp { generation: 2 },
+                &[],
                 &[],
             )
             .await
@@ -1311,6 +1419,7 @@ mod tests {
                 },
                 SyncGenerationOp::StampAndSweep { generation: 2 },
                 &[],
+                &[],
             )
             .await
             .expect("sweep gen 2");
@@ -1334,5 +1443,141 @@ mod tests {
         .await
         .expect("a2 keys");
         assert_eq!(a2_keys, vec!["OTHER_ACCT".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn request_resync_transitions_ready_and_initializing_via_cas() {
+        let (db, id) = test_db().await;
+
+        // Uninitialized -> no-op.
+        assert!(!db.request_resync(id).await.expect("uninit"));
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Uninitialized
+        );
+
+        // Ready -> NeedsResync, preserving sync_generation and bumping version.
+        let initial = db.load_sync_cursor(id).await.expect("cursor");
+        let cur = db
+            .apply_sync_page(
+                id,
+                &initial,
+                &[item("K1")],
+                &[],
+                &SyncState::Ready {
+                    sync_token: "S1".to_string(),
+                    cycle: None,
+                },
+                SyncGenerationOp::StampAndSweep { generation: 3 },
+                &[],
+                &[],
+            )
+            .await
+            .expect("ready")
+            .cursor;
+        assert!(db.request_resync(id).await.expect("ready -> needs_resync"));
+        let after = db.load_sync_cursor(id).await.expect("after");
+        assert_eq!(after.state, SyncState::NeedsResync);
+        assert_eq!(after.sync_generation, 3);
+        assert_eq!(after.version, cur.version.map(|v| v + 1));
+
+        // Already NeedsResync -> no-op.
+        assert!(!db.request_resync(id).await.expect("already needs_resync"));
+
+        // Initializing -> NeedsResync.
+        let init_cur = db
+            .apply_sync_page(
+                id,
+                &after,
+                &[],
+                &[],
+                &SyncState::Initializing {
+                    resume_token: "R1".to_string(),
+                    pending_sync_token: Some("S2".to_string()),
+                },
+                SyncGenerationOp::Stamp { generation: 4 },
+                &[],
+                &[],
+            )
+            .await
+            .expect("init")
+            .cursor;
+        assert!(db.request_resync(id).await.expect("init -> needs_resync"));
+        let after_init = db.load_sync_cursor(id).await.expect("after init");
+        assert_eq!(after_init.state, SyncState::NeedsResync);
+        assert_eq!(after_init.sync_generation, 4);
+        assert_eq!(after_init.version, init_cur.version.map(|v| v + 1));
+    }
+
+    #[tokio::test]
+    async fn migration_0009_transitions_pre_0006_ready_accounts_without_albums_to_needs_resync() {
+        let (db, legacy_id) = test_db().await;
+        let modern_id = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'modern@b.c', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("modern account")
+        .last_insert_rowid();
+
+        // Legacy account: Ready, has media_items with collection_key IS NULL, 0 albums.
+        let c1 = db.load_sync_cursor(legacy_id).await.expect("c1");
+        db.apply_sync_page(
+            legacy_id,
+            &c1,
+            &[item("OLD1")],
+            &[],
+            &SyncState::Ready {
+                sync_token: "S_OLD".to_string(),
+                cycle: None,
+            },
+            SyncGenerationOp::StampAndSweep { generation: 1 },
+            &[],
+            &[],
+        )
+        .await
+        .expect("seed legacy");
+
+        // Modern account: Ready, already has an album.
+        let c2 = db.load_sync_cursor(modern_id).await.expect("c2");
+        db.apply_sync_page(
+            modern_id,
+            &c2,
+            &[item("NEW1")],
+            &[],
+            &SyncState::Ready {
+                sync_token: "S_NEW".to_string(),
+                cycle: None,
+            },
+            SyncGenerationOp::StampAndSweep { generation: 1 },
+            &[CollectionItem {
+                collection_key: "ALB1".to_string(),
+                title: Some("Trip".to_string()),
+                item_count: 1,
+                collection_type: 1,
+            }],
+            &[],
+        )
+        .await
+        .expect("seed modern");
+
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261208000009_resync_ready_without_albums.sql"
+        ))
+        .execute(db.pool())
+        .await
+        .expect("run 0009 migration SQL");
+
+        assert_eq!(
+            db.load_sync_state(legacy_id).await.expect("legacy state"),
+            SyncState::NeedsResync
+        );
+        assert_eq!(
+            db.load_sync_state(modern_id).await.expect("modern state"),
+            SyncState::Ready {
+                sync_token: "S_NEW".to_string(),
+                cycle: None,
+            }
+        );
     }
 }
