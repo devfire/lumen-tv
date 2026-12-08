@@ -106,6 +106,24 @@ impl Db {
         &self.pool
     }
 
+    /// Begin a write transaction with `BEGIN IMMEDIATE` so SQLite acquires the
+    /// write lock upfront and honors `busy_timeout` instead of failing
+    /// immediately with `SQLITE_BUSY_SNAPSHOT` on a deferred read-to-write
+    /// upgrade in WAL mode.
+    pub(crate) async fn begin_immediate(
+        &self,
+    ) -> AppResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+    }
+
+    /// Begin a read-only transaction (`BEGIN DEFERRED`) that pins a consistent
+    /// WAL MVCC snapshot on its first `SELECT`, preventing torn reads across
+    /// multi-query reads.
+    pub async fn begin_read(&self) -> AppResult<ReadTx<'_>> {
+        let tx = self.pool.begin().await?;
+        Ok(ReadTx { tx })
+    }
+
     pub async fn ping(&self) -> AppResult<()> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())
@@ -128,6 +146,34 @@ impl Db {
             devices: row.try_get("devices")?,
             cache_entries: row.try_get("cache_entries")?,
         })
+    }
+}
+
+/// Synchronously roll back a transaction on early-return error paths so any
+/// SQLite write lock acquired by `BEGIN IMMEDIATE` is released before
+/// returning, without masking the caller's domain error.
+pub(crate) async fn rollback_tx(tx: sqlx::Transaction<'_, sqlx::Sqlite>) {
+    if let Err(err) = tx.rollback().await {
+        tracing::warn!(error = %err, "failed to roll back SQLite transaction");
+    }
+}
+
+/// A read-only SQLite transaction holding a consistent WAL MVCC snapshot across
+/// multiple `SELECT` statements.
+///
+/// Finish with [`Self::finish`] so the transaction closes synchronously instead
+/// of deferring rollback to `Drop`.
+#[must_use = "finish the read transaction with `.finish().await` to release the connection synchronously"]
+pub struct ReadTx<'a> {
+    pub(crate) tx: sqlx::Transaction<'a, sqlx::Sqlite>,
+}
+
+impl ReadTx<'_> {
+    /// Close the read-only transaction synchronously, releasing its WAL read
+    /// snapshot and returning the pooled connection.
+    pub async fn finish(self) -> AppResult<()> {
+        self.tx.commit().await?;
+        Ok(())
     }
 }
 
@@ -413,5 +459,306 @@ mod tests {
         .await
         .expect("item gen");
         assert_eq!(item_gen, 0);
+    }
+
+    /// Hold an active WAL write lock on `writer_db` while `op` runs on another
+    /// `Db` connection, committing `writer_db` after a short delay well within
+    /// `busy_timeout(5s)`.
+    ///
+    /// A `BEGIN DEFERRED` read-then-write transaction immediately fails with
+    /// `SQLITE_BUSY_SNAPSHOT` (bypassing `busy_timeout`), whereas
+    /// `BEGIN IMMEDIATE` waits cleanly for `writer_db` to commit and succeeds.
+    async fn run_against_concurrent_wal_writer<Fut, T>(writer_db: &Db, op: Fut) -> T
+    where
+        Fut: std::future::Future<Output = T>,
+    {
+        let mut writer_tx = writer_db
+            .begin_immediate()
+            .await
+            .expect("begin writer immediate");
+        // Write a row so the WAL write transaction holds the RESERVED/EXCLUSIVE
+        // lock and advances the WAL frame on commit.
+        sqlx::query(
+            "INSERT INTO cache_entries \
+             (key, account_id, path, bytes, content_type, etag, negative_kind, fetched_at, last_access) \
+             VALUES ('wal-contention-marker', NULL, NULL, 0, NULL, NULL, 'not_found', 1, 1) \
+             ON CONFLICT(key) DO UPDATE SET last_access = last_access + 1",
+        )
+        .execute(&mut *writer_tx)
+        .await
+        .expect("writer write");
+
+        let holder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            writer_tx.commit().await.expect("writer commit");
+        });
+
+        let result = op.await;
+        holder.await.expect("holder join");
+        result
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upsert_google_account_waits_for_concurrent_wal_writer_instead_of_busy_snapshot() {
+        use crate::crypto::{MasterKey, SecretText};
+
+        let dir = TestDir::new("wal-upsert-account");
+        let db_path = dir.path().join("lumen.db");
+        let serve_db = Db::open(&db_path).await.expect("open serve db");
+        serve_db.migrate().await.expect("migrate");
+        let cli_db = Db::open(&db_path).await.expect("open cli db");
+        let key = MasterKey::generate().expect("key");
+
+        // Initial insert under concurrent WAL writer.
+        let inserted = run_against_concurrent_wal_writer(&serve_db, async {
+            cli_db
+                .upsert_google_account(
+                    &key,
+                    "alice@example.com",
+                    &SecretText::new("master-1"),
+                    "android-1",
+                )
+                .await
+        })
+        .await
+        .expect("insert must wait for busy_timeout instead of SQLITE_BUSY_SNAPSHOT");
+        assert_eq!(inserted.secret_generation, 1);
+        assert_eq!(
+            inserted.master_token(&key).expect("decrypt").expose(),
+            "master-1"
+        );
+
+        // Relink update under concurrent WAL writer.
+        let relinked = run_against_concurrent_wal_writer(&serve_db, async {
+            cli_db
+                .upsert_google_account(
+                    &key,
+                    "alice@example.com",
+                    &SecretText::new("master-2"),
+                    "android-2",
+                )
+                .await
+        })
+        .await
+        .expect("relink must wait for busy_timeout instead of SQLITE_BUSY_SNAPSHOT");
+        assert_eq!(relinked.id, inserted.id);
+        assert_eq!(relinked.secret_generation, 2);
+        assert_eq!(
+            relinked.master_token(&key).expect("decrypt").expose(),
+            "master-2"
+        );
+
+        cli_db.close().await;
+        serve_db.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pairing_approve_and_poll_wait_for_concurrent_wal_writer_instead_of_busy_snapshot() {
+        use crate::crypto::sha256_hex;
+        use crate::db::devices::{PAIRING_TTL_MS, PollOutcome};
+
+        let dir = TestDir::new("wal-pairing");
+        let db_path = dir.path().join("lumen.db");
+        let serve_db = Db::open(&db_path).await.expect("open serve db");
+        serve_db.migrate().await.expect("migrate");
+        let cli_db = Db::open(&db_path).await.expect("open cli db");
+
+        let acct_id = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'p@example.com', 0)",
+        )
+        .execute(serve_db.pool())
+        .await
+        .expect("account")
+        .last_insert_rowid();
+
+        let now = 1_700_000_000_000;
+        let started = serve_db
+            .start_pairing(now, PAIRING_TTL_MS)
+            .await
+            .expect("start pairing");
+        let dc_hash = sha256_hex(started.device_code.expose().as_bytes());
+
+        // CLI approves pairing while `lumen serve` holds a WAL write lock.
+        let approved = run_against_concurrent_wal_writer(&serve_db, async {
+            cli_db
+                .approve_pairing(&started.user_code, "Den TV", &[acct_id], now + 1_000)
+                .await
+        })
+        .await
+        .expect("approve_pairing must wait for busy_timeout instead of SQLITE_BUSY_SNAPSHOT");
+        assert_eq!(approved.name, "Den TV");
+
+        // TV polls to claim device token while another process holds a WAL write lock.
+        let outcome = run_against_concurrent_wal_writer(&cli_db, async {
+            serve_db.poll_pairing(&dc_hash, now + 2_000).await
+        })
+        .await
+        .expect("poll_pairing must wait for busy_timeout instead of SQLITE_BUSY_SNAPSHOT");
+        let claimed_id = match outcome {
+            PollOutcome::Approved { device_id, .. } => Some(device_id),
+            PollOutcome::Pending => None,
+        }
+        .expect("expected Approved outcome");
+        assert_eq!(claimed_id, approved.id);
+
+        cli_db.close().await;
+        serve_db.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn apply_sync_page_waits_for_concurrent_wal_writer() {
+        use crate::db::sync::{SyncGenerationOp, SyncState};
+
+        let dir = TestDir::new("wal-sync-page");
+        let db_path = dir.path().join("lumen.db");
+        let serve_db = Db::open(&db_path).await.expect("open serve db");
+        serve_db.migrate().await.expect("migrate");
+        let other_db = Db::open(&db_path).await.expect("open other db");
+
+        let acct_id = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 's@example.com', 0)",
+        )
+        .execute(serve_db.pool())
+        .await
+        .expect("account")
+        .last_insert_rowid();
+        let cursor = serve_db.load_sync_cursor(acct_id).await.expect("cursor");
+
+        let commit = run_against_concurrent_wal_writer(&other_db, async {
+            serve_db
+                .apply_sync_page(
+                    acct_id,
+                    &cursor,
+                    &[],
+                    &[],
+                    &SyncState::Ready {
+                        sync_token: "S1".to_string(),
+                        cycle: None,
+                    },
+                    SyncGenerationOp::StampAndSweep { generation: 1 },
+                    &[],
+                )
+                .await
+        })
+        .await
+        .expect("apply_sync_page must wait for busy_timeout cleanly");
+        assert_eq!(commit.cursor.version, Some(1));
+
+        other_db.close().await;
+        serve_db.close().await;
+    }
+
+    #[tokio::test]
+    async fn read_tx_pins_wal_snapshot_across_concurrent_deletes_and_trash() {
+        let dir = TestDir::new("wal-read-snapshot");
+        let db_path = dir.path().join("lumen.db");
+        let reader_db = Db::open(&db_path).await.expect("open reader");
+        reader_db.migrate().await.expect("migrate");
+        let writer_db = Db::open(&db_path).await.expect("open writer");
+
+        let acct_id = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'snap@example.com', 0)",
+        )
+        .execute(writer_db.pool())
+        .await
+        .expect("account")
+        .last_insert_rowid();
+        let (device, _tok) = writer_db
+            .create_device_direct("TV", &[acct_id], 1_000)
+            .await
+            .expect("device");
+        let album_id = sqlx::query(
+            "INSERT INTO albums (account_id, provider_key, title, item_count, collection_type, \
+                                 sync_generation, created_at, updated_at) \
+             VALUES (?, 'ALB1', 'Trips', 2, 1, 1, 0, 0)",
+        )
+        .bind(acct_id)
+        .execute(writer_db.pool())
+        .await
+        .expect("album")
+        .last_insert_rowid();
+        let p1 = sqlx::query(
+            "INSERT INTO media_items (account_id, provider, provider_key, dedup_key, kind, collection_key) \
+             VALUES (?, 'google', 'k1', 'd1', 'photo', 'ALB1')",
+        )
+        .bind(acct_id)
+        .execute(writer_db.pool())
+        .await
+        .expect("p1")
+        .last_insert_rowid();
+        let p2 = sqlx::query(
+            "INSERT INTO media_items (account_id, provider, provider_key, dedup_key, kind, collection_key) \
+             VALUES (?, 'google', 'k2', 'd2', 'photo', 'ALB1')",
+        )
+        .bind(acct_id)
+        .execute(writer_db.pool())
+        .await
+        .expect("p2")
+        .last_insert_rowid();
+
+        let album = reader_db
+            .get_album_for_device(device.id, album_id)
+            .await
+            .expect("get album")
+            .expect("album exists");
+
+        // Pin WAL read snapshot on `reader_db`.
+        let mut tx = reader_db.begin_read().await.expect("begin_read");
+        let ids = tx
+            .list_eligible_photo_ids(device.id)
+            .await
+            .expect("list ids");
+        assert_eq!(ids.len(), 2);
+        let album_ids = tx
+            .list_eligible_photo_ids_in_album(device.id, &album)
+            .await
+            .expect("list album ids");
+        assert_eq!(album_ids.len(), 2);
+
+        // Concurrently delete p1 and trash p2 on `writer_db` and commit.
+        sqlx::query("DELETE FROM media_items WHERE id = ?")
+            .bind(p1)
+            .execute(writer_db.pool())
+            .await
+            .expect("delete p1");
+        sqlx::query("UPDATE media_items SET is_trashed = 1 WHERE id = ?")
+            .bind(p2)
+            .execute(writer_db.pool())
+            .await
+            .expect("trash p2");
+
+        // Inside `tx`, both items remain visible and eligible from the pinned snapshot.
+        let records = tx
+            .get_media_items_by_ids(&ids)
+            .await
+            .expect("batch fetch in snapshot");
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|r| r.is_slideshow_eligible()));
+        let single = tx
+            .get_media_item(p1)
+            .await
+            .expect("single fetch in snapshot")
+            .expect("p1 visible in snapshot");
+        assert!(single.is_slideshow_eligible());
+        tx.finish().await.expect("finish read tx");
+
+        // After closing the read transaction, new queries observe the committed changes.
+        assert!(
+            reader_db
+                .list_eligible_photo_ids(device.id)
+                .await
+                .expect("post-tx list")
+                .is_empty()
+        );
+        assert!(
+            reader_db
+                .get_media_item(p1)
+                .await
+                .expect("post-tx get")
+                .is_none()
+        );
+
+        writer_db.close().await;
+        reader_db.close().await;
     }
 }

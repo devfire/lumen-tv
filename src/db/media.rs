@@ -9,12 +9,12 @@
 //!   highest `content_version`, then highest pixel area (`width * height`),
 //!   then lowest `id`.
 
-use sqlx::{QueryBuilder, Row, Sqlite};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteExecutor};
 
 use crate::error::{AppError, AppResult};
 use crate::providers::{MediaKind, ProviderKind};
 
-use super::Db;
+use super::{Db, ReadTx};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaRecord {
@@ -94,44 +94,118 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<MediaRecord> {
     })
 }
 
+async fn get_media_item_exec<'e, E>(executor: E, media_id: i64) -> AppResult<Option<MediaRecord>>
+where
+    E: SqliteExecutor<'e>,
+{
+    let row = sqlx::query(
+        "SELECT id, account_id, provider, provider_key, dedup_key, kind, width, height, \
+                content_version, taken_at, tz_offset, location_name, \
+                is_trashed, is_archived, is_locked \
+         FROM media_items WHERE id = ?",
+    )
+    .bind(media_id)
+    .fetch_optional(executor)
+    .await?;
+    row.as_ref().map(record_from_row).transpose()
+}
+
+async fn get_media_items_by_ids_exec<'e, E>(executor: E, ids: &[i64]) -> AppResult<Vec<MediaRecord>>
+where
+    E: SqliteExecutor<'e>,
+{
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        "SELECT id, account_id, provider, provider_key, dedup_key, kind, width, height, \
+                content_version, taken_at, tz_offset, location_name, \
+                is_trashed, is_archived, is_locked \
+         FROM media_items WHERE id IN (",
+    );
+    let mut separated = qb.separated(", ");
+    for &id in ids {
+        separated.push_bind(id);
+    }
+    separated.push_unseparated(")");
+    let rows = qb.build().fetch_all(executor).await?;
+    rows.iter().map(record_from_row).collect()
+}
+
+async fn list_eligible_photo_ids_scoped_exec<'e, E>(
+    executor: E,
+    device_id: i64,
+    album: Option<&super::albums::AlbumRecord>,
+) -> AppResult<Vec<i64>>
+where
+    E: SqliteExecutor<'e>,
+{
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        "WITH ranked AS ( \
+             SELECT \
+                 m.id, \
+                 ROW_NUMBER() OVER ( \
+                     PARTITION BY m.account_id, \
+                         CASE WHEN m.dedup_key = '' THEN m.provider_key ELSE m.dedup_key END \
+                     ORDER BY \
+                         m.content_version DESC, \
+                         (COALESCE(m.width, 0) * COALESCE(m.height, 0)) DESC, \
+                         m.id ASC \
+                 ) AS rn \
+             FROM media_items m \
+             INNER JOIN device_accounts da \
+                 ON da.account_id = m.account_id AND da.device_id = ",
+    );
+    qb.push_bind(device_id);
+    qb.push(" WHERE ");
+    qb.push(slideshow_eligible_sql!());
+    if let Some(album) = album {
+        qb.push(" AND m.account_id = ");
+        qb.push_bind(album.account_id);
+        qb.push(" AND m.collection_key = ");
+        qb.push_bind(album.provider_key.as_str());
+    }
+    qb.push(" ) SELECT id FROM ranked WHERE rn = 1");
+    let ids: Vec<i64> = qb.build_query_scalar().fetch_all(executor).await?;
+    Ok(ids)
+}
+
+impl ReadTx<'_> {
+    pub async fn get_media_item(&mut self, media_id: i64) -> AppResult<Option<MediaRecord>> {
+        get_media_item_exec(&mut *self.tx, media_id).await
+    }
+
+    pub async fn get_media_items_by_ids(&mut self, ids: &[i64]) -> AppResult<Vec<MediaRecord>> {
+        get_media_items_by_ids_exec(&mut *self.tx, ids).await
+    }
+
+    pub async fn list_eligible_photo_ids(&mut self, device_id: i64) -> AppResult<Vec<i64>> {
+        list_eligible_photo_ids_scoped_exec(&mut *self.tx, device_id, None).await
+    }
+
+    pub async fn list_eligible_photo_ids_in_album(
+        &mut self,
+        device_id: i64,
+        album: &super::albums::AlbumRecord,
+    ) -> AppResult<Vec<i64>> {
+        list_eligible_photo_ids_scoped_exec(&mut *self.tx, device_id, Some(album)).await
+    }
+}
+
 impl Db {
     pub async fn get_media_item(&self, media_id: i64) -> AppResult<Option<MediaRecord>> {
-        let row = sqlx::query(
-            "SELECT id, account_id, provider, provider_key, dedup_key, kind, width, height, \
-                    content_version, taken_at, tz_offset, location_name, \
-                    is_trashed, is_archived, is_locked \
-             FROM media_items WHERE id = ?",
-        )
-        .bind(media_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.as_ref().map(record_from_row).transpose()
+        get_media_item_exec(&self.pool, media_id).await
     }
 
     /// Fetch media records for a small set of row ids (bound parameters only).
     pub async fn get_media_items_by_ids(&self, ids: &[i64]) -> AppResult<Vec<MediaRecord>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-            "SELECT id, account_id, provider, provider_key, dedup_key, kind, width, height, \
-                    content_version, taken_at, tz_offset, location_name, \
-                    is_trashed, is_archived, is_locked \
-             FROM media_items WHERE id IN (",
-        );
-        let mut separated = qb.separated(", ");
-        for &id in ids {
-            separated.push_bind(id);
-        }
-        separated.push_unseparated(")");
-        let rows = qb.build().fetch_all(&self.pool).await?;
-        rows.iter().map(record_from_row).collect()
+        get_media_items_by_ids_exec(&self.pool, ids).await
     }
 
     /// Return the row ids of all eligible deduplicated photos visible to
     /// `device_id` (one representative per `(account_id, dedup_key)` group).
     pub async fn list_eligible_photo_ids(&self, device_id: i64) -> AppResult<Vec<i64>> {
-        self.list_eligible_photo_ids_scoped(device_id, None).await
+        list_eligible_photo_ids_scoped_exec(&self.pool, device_id, None).await
     }
 
     /// Like [`Self::list_eligible_photo_ids`], optionally restricted to the
@@ -142,43 +216,7 @@ impl Db {
         device_id: i64,
         album: &super::albums::AlbumRecord,
     ) -> AppResult<Vec<i64>> {
-        self.list_eligible_photo_ids_scoped(device_id, Some(album))
-            .await
-    }
-
-    async fn list_eligible_photo_ids_scoped(
-        &self,
-        device_id: i64,
-        album: Option<&super::albums::AlbumRecord>,
-    ) -> AppResult<Vec<i64>> {
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-            "WITH ranked AS ( \
-                 SELECT \
-                     m.id, \
-                     ROW_NUMBER() OVER ( \
-                         PARTITION BY m.account_id, \
-                             CASE WHEN m.dedup_key = '' THEN m.provider_key ELSE m.dedup_key END \
-                         ORDER BY \
-                             m.content_version DESC, \
-                             (COALESCE(m.width, 0) * COALESCE(m.height, 0)) DESC, \
-                             m.id ASC \
-                     ) AS rn \
-                 FROM media_items m \
-                 INNER JOIN device_accounts da \
-                     ON da.account_id = m.account_id AND da.device_id = ",
-        );
-        qb.push_bind(device_id);
-        qb.push(" WHERE ");
-        qb.push(slideshow_eligible_sql!());
-        if let Some(album) = album {
-            qb.push(" AND m.account_id = ");
-            qb.push_bind(album.account_id);
-            qb.push(" AND m.collection_key = ");
-            qb.push_bind(album.provider_key.as_str());
-        }
-        qb.push(" ) SELECT id FROM ranked WHERE rn = 1");
-        let ids: Vec<i64> = qb.build_query_scalar().fetch_all(&self.pool).await?;
-        Ok(ids)
+        list_eligible_photo_ids_scoped_exec(&self.pool, device_id, Some(album)).await
     }
 
     /// Exact count of eligible deduplicated photos visible to `device_id`.

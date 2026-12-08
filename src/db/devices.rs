@@ -19,7 +19,7 @@ use crate::db::accounts::AccountStatus;
 use crate::error::{AppError, AppResult};
 use crate::providers::ProviderKind;
 
-use super::Db;
+use super::{Db, rollback_tx};
 
 /// Default pairing lifetime: 10 minutes.
 pub const PAIRING_TTL_SECS: u64 = 600;
@@ -199,7 +199,7 @@ impl Db {
         let user_code_hash = sha256_hex(normalized_user.as_bytes());
         let expires_at = now_ms.saturating_add(ttl_ms);
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_immediate().await?;
         sqlx::query("DELETE FROM pairings WHERE expires_at <= ?")
             .bind(now_ms)
             .execute(&mut *tx)
@@ -260,7 +260,7 @@ impl Db {
         now_ms: i64,
     ) -> AppResult<Device> {
         let normalized = normalize_user_code(user_code);
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_immediate().await?;
 
         let row = match normalized.as_deref() {
             Some(code) => {
@@ -296,12 +296,15 @@ impl Db {
         let approved_device_id: Option<i64> = row.try_get("approved_device_id")?;
 
         if approved_device_id.is_some() {
+            rollback_tx(tx).await;
             return Err(AppError::PairingAlreadyApproved);
         }
         if expires_at <= now_ms {
+            rollback_tx(tx).await;
             return Err(AppError::PairingExpired);
         }
         if attempts >= PAIRING_MAX_ATTEMPTS {
+            rollback_tx(tx).await;
             return Err(AppError::PairingLocked);
         }
 
@@ -334,6 +337,7 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() != 1 {
+            rollback_tx(tx).await;
             return Err(AppError::PairingAlreadyApproved);
         }
 
@@ -361,7 +365,7 @@ impl Db {
         if !is_sha256_hex(device_code_hash) {
             return Err(AppError::NotFound);
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_immediate().await?;
         let row = sqlx::query(
             "SELECT attempts, expires_at, approved_device_id \
              FROM pairings WHERE device_code_hash = ?",
@@ -371,6 +375,7 @@ impl Db {
         .await?;
 
         let Some(row) = row else {
+            rollback_tx(tx).await;
             return Err(AppError::NotFound);
         };
         let attempts: i64 = row.try_get("attempts")?;
@@ -394,8 +399,10 @@ impl Db {
 
         let Some(device_id) = approved_device_id else {
             if attempts >= PAIRING_MAX_ATTEMPTS {
+                rollback_tx(tx).await;
                 return Err(AppError::PairingLocked);
             }
+            tx.rollback().await?;
             return Ok(PollOutcome::Pending);
         };
 
@@ -461,7 +468,7 @@ impl Db {
         let token_hash = sha256_hex(token_raw.as_bytes());
         let clean_name = sanitize_device_name(name);
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_immediate().await?;
         let device_id = sqlx::query(
             "INSERT INTO devices (name, token_hash, slideshow_seed, created_at) \
              VALUES (?, ?, ?, ?)",
@@ -578,7 +585,7 @@ impl Db {
 
     /// Link additional accounts to an existing device.
     pub async fn link_device_accounts(&self, device_id: i64, account_ids: &[i64]) -> AppResult<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_immediate().await?;
         insert_device_accounts(&mut tx, device_id, account_ids).await?;
         tx.commit().await?;
         Ok(())

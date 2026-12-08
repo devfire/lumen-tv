@@ -131,7 +131,7 @@ impl Db {
     ) -> AppResult<Account> {
         let provider = ProviderKind::Google;
         let normalized_email = normalize_email(email);
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_immediate().await?;
 
         let existing =
             sqlx::query("SELECT id FROM accounts WHERE provider = ? AND email = ? COLLATE NOCASE")
@@ -180,10 +180,19 @@ impl Db {
         .bind(account_id)
         .execute(&mut *tx)
         .await?;
+
+        let row = sqlx::query(
+            "SELECT id, provider, email, secret_enc, android_id, status, secret_generation, created_at \
+             FROM accounts WHERE id = ?",
+        )
+        .bind(account_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         tx.commit().await?;
 
-        self.get_account(account_id)
-            .await?
+        row.as_ref()
+            .map(account_from_row)
+            .transpose()?
             .ok_or(AppError::Internal(
                 "account vanished after upsert".to_string(),
             ))

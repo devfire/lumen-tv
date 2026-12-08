@@ -11,7 +11,7 @@ use sqlx::Row;
 use crate::error::{AppError, AppResult};
 use crate::providers::google::parse::{CollectionItem, MediaItem};
 
-use super::{Db, now_ms};
+use super::{Db, now_ms, rollback_tx};
 
 /// In-progress delta cycle state persisted while paging within a single delta
 /// cycle so crashes, transient errors, cancellations, or page-budget stops can
@@ -324,7 +324,7 @@ impl Db {
         let last_sync_at: Option<i64> =
             matches!(next, SyncState::Ready { cycle: None, .. }).then(now_ms);
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_immediate().await?;
 
         // Claim the sync_state transition FIRST inside the transaction so
         // SQLite acquires the write lock immediately and aborts before writing
@@ -332,6 +332,7 @@ impl Db {
         let new_version = match expected.version {
             None => {
                 if expected.state != SyncState::Uninitialized {
+                    rollback_tx(tx).await;
                     return Err(AppError::SyncConflict);
                 }
                 let res = sqlx::query(
@@ -352,6 +353,7 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
                 if res.rows_affected() != 1 {
+                    rollback_tx(tx).await;
                     return Err(AppError::SyncConflict);
                 }
                 1
@@ -396,6 +398,7 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
                 if res.rows_affected() != 1 {
+                    rollback_tx(tx).await;
                     return Err(AppError::SyncConflict);
                 }
                 next_version

@@ -151,15 +151,20 @@ pub async fn next_slide(
     prefetch_count: usize,
     album: Option<&AlbumRecord>,
 ) -> AppResult<Option<NextSlide>> {
+    // Pin a single read transaction snapshot across the id scan and the item
+    // lookup so a concurrent sync commit cannot delete or trash `cur_id`
+    // between queries and cause a spurious 404.
+    let mut tx = db.begin_read().await?;
     let mut ids = match album {
         Some(album) => {
-            db.list_eligible_photo_ids_in_album(device.id, album)
+            tx.list_eligible_photo_ids_in_album(device.id, album)
                 .await?
         }
-        None => db.list_eligible_photo_ids(device.id).await?,
+        None => tx.list_eligible_photo_ids(device.id).await?,
     };
     let count = ids.len();
     let Some(pos) = next_position(position, count) else {
+        tx.finish().await?;
         return Ok(None);
     };
 
@@ -172,7 +177,8 @@ pub async fn next_slide(
 
     let picked = select_at_positions(&mut ids, device.slideshow_seed, &wanted);
     let picked_ids: Vec<i64> = picked.iter().map(|&(_, id)| id).collect();
-    let records = db.get_media_items_by_ids(&picked_ids).await?;
+    let records = tx.get_media_items_by_ids(&picked_ids).await?;
+    tx.finish().await?;
     let mut by_id: HashMap<i64, MediaRecord> = records
         .into_iter()
         .filter(MediaRecord::is_slideshow_eligible)
@@ -213,23 +219,28 @@ pub async fn prev_slide(
     position: Option<u64>,
     album: Option<&AlbumRecord>,
 ) -> AppResult<Option<(SlideEntry, u64)>> {
+    let mut tx = db.begin_read().await?;
     let mut ids = match album {
         Some(album) => {
-            db.list_eligible_photo_ids_in_album(device.id, album)
+            tx.list_eligible_photo_ids_in_album(device.id, album)
                 .await?
         }
-        None => db.list_eligible_photo_ids(device.id).await?,
+        None => tx.list_eligible_photo_ids(device.id).await?,
     };
     let count = ids.len();
     let Some(pos) = prev_position(position, count) else {
+        tx.finish().await?;
         return Ok(None);
     };
 
     let picked = select_at_positions(&mut ids, device.slideshow_seed, &[pos]);
     let Some(&(cur_pos, cur_id)) = picked.first() else {
+        tx.finish().await?;
         return Ok(None);
     };
-    let Some(item) = db.get_media_item(cur_id).await? else {
+    let item = tx.get_media_item(cur_id).await?;
+    tx.finish().await?;
+    let Some(item) = item else {
         return Ok(None);
     };
     if !item.is_slideshow_eligible() {
@@ -255,23 +266,26 @@ pub async fn peek_slides(
     n: usize,
     album: Option<&AlbumRecord>,
 ) -> AppResult<(Vec<SlideEntry>, u64)> {
+    let mut tx = db.begin_read().await?;
     let mut ids = match album {
         Some(album) => {
-            db.list_eligible_photo_ids_in_album(device.id, album)
+            tx.list_eligible_photo_ids_in_album(device.id, album)
                 .await?
         }
-        None => db.list_eligible_photo_ids(device.id).await?,
+        None => tx.list_eligible_photo_ids(device.id).await?,
     };
     let count = ids.len();
     let total = u64::try_from(count).unwrap_or(u64::MAX);
     let positions = peek_positions(position, n, count);
     if positions.is_empty() {
+        tx.finish().await?;
         return Ok((Vec::new(), total));
     }
 
     let picked = select_at_positions(&mut ids, device.slideshow_seed, &positions);
     let picked_ids: Vec<i64> = picked.iter().map(|&(_, id)| id).collect();
-    let records = db.get_media_items_by_ids(&picked_ids).await?;
+    let records = tx.get_media_items_by_ids(&picked_ids).await?;
+    tx.finish().await?;
     let by_id: HashMap<i64, MediaRecord> = records
         .into_iter()
         .filter(MediaRecord::is_slideshow_eligible)
@@ -354,5 +368,130 @@ mod tests {
         assert_eq!(peek_positions(Some(3), 3, 5), vec![4, 0, 1]);
         assert_eq!(peek_positions(Some(0), 99, 12).len(), MAX_PEEK);
         assert_eq!(peek_positions(Some(0), 0, 5), Vec::<usize>::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slideshow_navigation_never_tears_under_concurrent_deletes_and_trashes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).expect("rng");
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("lumen-slideshow-snap-{hex}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                drop(std::fs::remove_dir_all(&self.0));
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let db_path = dir.join("lumen.db");
+
+        let reader_db = Db::open(&db_path).await.expect("open reader");
+        reader_db.migrate().await.expect("migrate");
+        let writer_db = Db::open(&db_path).await.expect("open writer");
+
+        let acct_id = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'slide@example.com', 0)",
+        )
+        .execute(writer_db.pool())
+        .await
+        .expect("account")
+        .last_insert_rowid();
+        let (device, _tok) = writer_db
+            .create_device_direct_with_seed("TV", &[acct_id], 1_000, 42)
+            .await
+            .expect("device");
+
+        // Seed 10 permanent photos + 10 churned photos that the concurrent writer
+        // repeatedly trashes/restores and deletes/re-inserts.
+        for i in 0..20 {
+            sqlx::query(
+                "INSERT INTO media_items (account_id, provider, provider_key, dedup_key, kind) \
+                 VALUES (?, 'google', ?, ?, 'photo')",
+            )
+            .bind(acct_id)
+            .bind(format!("k-{i}"))
+            .bind(format!("d-{i}"))
+            .execute(writer_db.pool())
+            .await
+            .expect("seed photo");
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = Arc::clone(&stop);
+        let writer = tokio::spawn(async move {
+            let mut round = 0u64;
+            while !stop_writer.load(Ordering::Relaxed) {
+                let trash = i64::from(round.is_multiple_of(2));
+                sqlx::query(
+                    "UPDATE media_items SET is_trashed = ? \
+                     WHERE account_id = ? AND provider_key IN ('k-10','k-11','k-12','k-13','k-14')",
+                )
+                .bind(trash)
+                .bind(acct_id)
+                .execute(writer_db.pool())
+                .await
+                .expect("toggle trash");
+
+                if round.is_multiple_of(2) {
+                    sqlx::query(
+                        "DELETE FROM media_items \
+                         WHERE account_id = ? AND provider_key IN ('k-15','k-16','k-17','k-18','k-19')",
+                    )
+                    .bind(acct_id)
+                    .execute(writer_db.pool())
+                    .await
+                    .expect("delete churn");
+                } else {
+                    for i in 15..20 {
+                        sqlx::query(
+                            "INSERT OR IGNORE INTO media_items \
+                             (account_id, provider, provider_key, dedup_key, kind) \
+                             VALUES (?, 'google', ?, ?, 'photo')",
+                        )
+                        .bind(acct_id)
+                        .bind(format!("k-{i}"))
+                        .bind(format!("d-{i}"))
+                        .execute(writer_db.pool())
+                        .await
+                        .expect("reinsert churn");
+                    }
+                }
+                round += 1;
+            }
+            writer_db.close().await;
+        });
+
+        // At least 10 photos are always eligible; snapshot-consistent navigation
+        // must never return None or a truncated peek list.
+        for pos in 0..40u64 {
+            let next = next_slide(&reader_db, &device, Some(pos), PREFETCH_LOOKAHEAD, None)
+                .await
+                .expect("next_slide")
+                .expect("non-empty library must never yield None");
+            assert!(next.total >= 10);
+            assert!(next.current.item.is_slideshow_eligible());
+            assert_eq!(next.prefetch.len(), PREFETCH_LOOKAHEAD);
+
+            let (prev_entry, prev_total) = prev_slide(&reader_db, &device, Some(pos), None)
+                .await
+                .expect("prev_slide")
+                .expect("non-empty library must never yield None");
+            assert!(prev_total >= 10);
+            assert!(prev_entry.item.is_slideshow_eligible());
+
+            let (peek_entries, peek_total) = peek_slides(&reader_db, &device, Some(pos), 4, None)
+                .await
+                .expect("peek_slides");
+            assert!(peek_total >= 10);
+            assert_eq!(peek_entries.len(), 4);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer.await.expect("writer join");
+        reader_db.close().await;
     }
 }
