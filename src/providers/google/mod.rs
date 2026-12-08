@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tokio::io::AsyncWrite;
+use tokio_util::sync::CancellationToken;
 
 use crate::crypto::{MasterKey, SecretText, sha256_hex};
 use crate::db::Db;
@@ -27,6 +28,7 @@ use crate::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket
 
 use self::api::GoogleApi;
 use self::auth::{AccountAuth, AuthError, GoogleAuth, generate_android_id};
+use self::sync::AccountCredentials;
 
 fn map_exchange_error(err: AuthError) -> AppError {
     match err {
@@ -103,28 +105,32 @@ struct CachedAccountAuth {
     auth: Arc<AccountAuth>,
 }
 
-/// Production [`ImageOrigin`] backed by Google Photos' mobile thumbnail
-/// endpoint and per-account single-flight bearer caches.
-pub struct GoogleImageOrigin {
+/// Shared, `secret_generation`-aware per-account [`AccountAuth`] registry.
+///
+/// Shared by [`GoogleImageOrigin`], [`crate::sync_worker::GoogleAccountSyncer`],
+/// and [`crate::http::web::GoogleAccountLinker`] so library syncs and thumbnail
+/// fetches reuse cached bearer tokens with single-flight refresh, and
+/// relink / `NeedsRelink` invalidations take effect immediately across all
+/// callers.
+pub struct GoogleAuthCache {
     db: Db,
     master_key: Arc<MasterKey>,
     auth: GoogleAuth,
-    api: GoogleApi,
     accounts: Mutex<HashMap<i64, CachedAccountAuth>>,
 }
 
-impl GoogleImageOrigin {
-    pub fn new(db: Db, master_key: Arc<MasterKey>, auth: GoogleAuth, api: GoogleApi) -> Self {
+impl GoogleAuthCache {
+    pub fn new(db: Db, master_key: Arc<MasterKey>, auth: GoogleAuth) -> Self {
         Self {
             db,
             master_key,
             auth,
-            api,
             accounts: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Drop any cached bearer provider for `account_id` (e.g. after relink).
+    /// Drop any cached bearer provider for `account_id` (e.g. after relink or
+    /// account removal).
     pub fn invalidate_account(&self, account_id: i64) {
         if let Ok(mut map) = self.accounts.lock() {
             map.remove(&account_id);
@@ -133,7 +139,7 @@ impl GoogleImageOrigin {
 
     /// Drop the cached bearer provider for `account_id` only if it still
     /// corresponds to `expected_generation`.
-    fn invalidate_account_if_generation(&self, account_id: i64, expected_generation: i64) {
+    pub fn invalidate_account_if_generation(&self, account_id: i64, expected_generation: i64) {
         if let Ok(mut map) = self.accounts.lock()
             && map
                 .get(&account_id)
@@ -143,25 +149,90 @@ impl GoogleImageOrigin {
         }
     }
 
-    async fn account_auth(&self, account_id: i64) -> Result<(Arc<AccountAuth>, i64), OriginError> {
-        let account = self
-            .db
-            .get_account(account_id)
-            .await
-            .map_err(|e| {
-                OriginError::Upstream(format!("failed loading account {account_id}: {e}"))
-            })?
-            .ok_or(OriginError::NotFound)?;
+    /// Returns the cached `secret_generation` for `account_id`, if any.
+    pub fn cached_generation(&self, account_id: i64) -> Option<i64> {
+        self.accounts
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&account_id).map(|cached| cached.secret_generation))
+    }
+
+    /// Return a cached [`AccountAuth`] for `account_id` matching `creds`, or
+    /// construct and cache one if absent or superseded by a newer generation.
+    pub fn get_or_insert_with_credentials(
+        &self,
+        account_id: i64,
+        creds: AccountCredentials,
+    ) -> AppResult<Arc<AccountAuth>> {
+        let secret_generation = creds.secret_generation;
+        let fingerprint = creds.secret_fingerprint;
+
+        {
+            let map = self
+                .accounts
+                .lock()
+                .map_err(|_| AppError::Internal("account auth cache lock poisoned".to_string()))?;
+            if let Some(cached) = map.get(&account_id)
+                && cached.secret_generation == secret_generation
+                && cached.secret_fingerprint == fingerprint
+            {
+                return Ok(Arc::clone(&cached.auth));
+            }
+        }
+
+        let fresh = Arc::new(AccountAuth::new(
+            self.auth.clone(),
+            creds.email,
+            creds.master_token,
+            creds.android_id,
+        ));
+
+        let mut map = self
+            .accounts
+            .lock()
+            .map_err(|_| AppError::Internal("account auth cache lock poisoned".to_string()))?;
+        if let Some(cached) = map.get(&account_id)
+            && cached.secret_generation == secret_generation
+            && cached.secret_fingerprint == fingerprint
+        {
+            return Ok(Arc::clone(&cached.auth));
+        }
+        map.insert(
+            account_id,
+            CachedAccountAuth {
+                secret_generation,
+                secret_fingerprint: fingerprint,
+                auth: Arc::clone(&fresh),
+            },
+        );
+        Ok(fresh)
+    }
+
+    /// Load an active account from SQLite (rejecting missing or `NeedsRelink`
+    /// accounts and evicting any stale cached entry) and return its shared
+    /// [`AccountAuth`] alongside its `secret_generation`.
+    pub async fn get_active_account(
+        &self,
+        account_id: i64,
+    ) -> Result<(Arc<AccountAuth>, i64), OriginError> {
+        let Some(account) = self.db.get_account(account_id).await.map_err(|e| {
+            OriginError::Upstream(format!("failed loading account {account_id}: {e}"))
+        })?
+        else {
+            self.invalidate_account(account_id);
+            return Err(OriginError::NotFound);
+        };
 
         if account.status == AccountStatus::NeedsRelink {
+            self.invalidate_account_if_generation(account_id, account.secret_generation);
             return Err(OriginError::NeedsRelink);
         }
 
         let secret_generation = account.secret_generation;
-        let secret_blob = account
-            .secret_enc
-            .as_deref()
-            .ok_or(OriginError::NeedsRelink)?;
+        let Some(secret_blob) = account.secret_enc.as_deref() else {
+            self.invalidate_account_if_generation(account_id, secret_generation);
+            return Err(OriginError::NeedsRelink);
+        };
         let fingerprint = sha256_hex(secret_blob);
 
         // Short critical section: never hold std::sync::Mutex across .await.
@@ -191,34 +262,47 @@ impl GoogleImageOrigin {
             .master_token(&self.master_key)
             .map_err(|e| OriginError::Upstream(format!("failed decrypting account secret: {e}")))?;
 
-        let fresh = Arc::new(AccountAuth::new(
-            self.auth.clone(),
-            email,
-            master,
-            android_id,
-        ));
+        let auth = self
+            .get_or_insert_with_credentials(
+                account_id,
+                AccountCredentials {
+                    email,
+                    master_token: master,
+                    android_id,
+                    secret_generation,
+                    secret_fingerprint: fingerprint,
+                },
+            )
+            .map_err(|e| OriginError::Upstream(e.to_string()))?;
+        Ok((auth, secret_generation))
+    }
+}
 
-        let mut map = self
-            .accounts
-            .lock()
-            .map_err(|_| OriginError::Upstream("account auth cache lock poisoned".to_string()))?;
-        // Double-check so concurrent first fetches for the same account share
-        // the exact same AccountAuth (and thus its single-flight bearer mutex).
-        if let Some(cached) = map.get(&account_id)
-            && cached.secret_generation == secret_generation
-            && cached.secret_fingerprint == fingerprint
-        {
-            return Ok((Arc::clone(&cached.auth), secret_generation));
+/// Production [`ImageOrigin`] backed by Google Photos' mobile thumbnail
+/// endpoint and per-account single-flight bearer caches.
+pub struct GoogleImageOrigin {
+    db: Db,
+    auth_cache: Arc<GoogleAuthCache>,
+    api: GoogleApi,
+}
+
+impl GoogleImageOrigin {
+    pub fn new(db: Db, master_key: Arc<MasterKey>, auth: GoogleAuth, api: GoogleApi) -> Self {
+        let auth_cache = Arc::new(GoogleAuthCache::new(db.clone(), master_key, auth));
+        Self::with_auth_cache(db, auth_cache, api)
+    }
+
+    pub fn with_auth_cache(db: Db, auth_cache: Arc<GoogleAuthCache>, api: GoogleApi) -> Self {
+        Self {
+            db,
+            auth_cache,
+            api,
         }
-        map.insert(
-            account_id,
-            CachedAccountAuth {
-                secret_generation,
-                secret_fingerprint: fingerprint,
-                auth: Arc::clone(&fresh),
-            },
-        );
-        Ok((fresh, secret_generation))
+    }
+
+    /// Drop any cached bearer provider for `account_id` (e.g. after relink).
+    pub fn invalidate_account(&self, account_id: i64) {
+        self.auth_cache.invalidate_account(account_id);
     }
 }
 
@@ -230,8 +314,10 @@ impl ImageOrigin for GoogleImageOrigin {
         size: SizeBucket,
         max_bytes: u64,
         out: &mut (dyn AsyncWrite + Send + Unpin),
+        cancel: &CancellationToken,
     ) -> Result<FetchMeta, OriginError> {
-        let (account_auth, secret_generation) = self.account_auth(item.account_id).await?;
+        let (account_auth, secret_generation) =
+            self.auth_cache.get_active_account(item.account_id).await?;
         let (width, height) = size.dimensions_for(item.width, item.height);
         let result = self
             .api
@@ -243,10 +329,12 @@ impl ImageOrigin for GoogleImageOrigin {
                 item.content_version,
                 max_bytes,
                 out,
+                cancel,
             )
             .await;
         if matches!(result, Err(OriginError::NeedsRelink)) {
-            self.invalidate_account_if_generation(item.account_id, secret_generation);
+            self.auth_cache
+                .invalidate_account_if_generation(item.account_id, secret_generation);
             match self
                 .db
                 .set_account_status_if_generation(
@@ -486,8 +574,9 @@ mod tests {
         let media_bg = media.clone();
         let old_fetch = tokio::spawn(async move {
             let mut out = Vec::new();
+            let cancel = CancellationToken::new();
             origin_bg
-                .fetch_image(&media_bg, SizeBucket::P720, 1024, &mut out)
+                .fetch_image(&media_bg, SizeBucket::P720, 1024, &mut out, &cancel)
                 .await
         });
         entered_fut.await;
@@ -517,8 +606,9 @@ mod tests {
         let stored = db.get_account(acct.id).await.expect("get").expect("some");
         assert_eq!(stored.status, AccountStatus::Ok);
         let mut fresh_out = Vec::new();
+        let cancel = CancellationToken::new();
         let meta = origin
-            .fetch_image(&media, SizeBucket::P720, 1024, &mut fresh_out)
+            .fetch_image(&media, SizeBucket::P720, 1024, &mut fresh_out, &cancel)
             .await
             .expect("fresh fetch with generation-2 creds must succeed");
         assert_eq!(meta.content_type, "image/jpeg");
@@ -590,5 +680,352 @@ mod tests {
                 "expected Upstream for status={status} body={body:?}, got {err:?}"
             );
         }
+    }
+
+    fn minimal_library_page_bytes(sync_token: &str) -> Vec<u8> {
+        use super::wire::{Wire, encode_fields};
+        let inner = encode_fields(&vec![(6, Wire::Len(sync_token.as_bytes().to_vec()))]);
+        encode_fields(&vec![(1, Wire::Len(inner))])
+    }
+
+    #[tokio::test]
+    async fn shared_auth_cache_reuses_bearer_between_syncer_and_image_origin() {
+        use crate::sync_worker::{AccountSyncer, GoogleAccountSyncer};
+
+        let db = Db::open_in_memory().await.expect("db");
+        db.migrate().await.expect("migrate");
+        let key = Arc::new(MasterKey::generate().expect("key"));
+        let acct = db
+            .upsert_google_account(
+                &key,
+                "alice@example.com",
+                &SecretText::new("master-shared"),
+                "1111111111111111",
+            )
+            .await
+            .expect("seed");
+
+        let server = MockServer::start().await;
+        // Expect exactly ONE bearer mint across both library sync and image fetch.
+        Mock::given(method("POST"))
+            .and(path("/bearer"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("Auth=shared-bearer\nExpiry={FUTURE_EXPIRY}\n")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/library"))
+            .and(header("authorization", "Bearer shared-bearer"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(minimal_library_page_bytes("sync-1")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/gpa/KEY1=k-sg-w1280-h720-rj-no"))
+            .and(header("authorization", "Bearer shared-bearer"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/jpeg")
+                    .set_body_bytes(b"\xff\xd8\xff\xe0shared-jpg".to_vec()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = http_client().expect("client");
+        let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
+        let api = GoogleApi::with_parts(
+            client,
+            ApiEndpoints {
+                library: format!("{}/library", server.uri()),
+                thumbnail_base: format!("{}/gpa", server.uri()),
+            },
+        );
+        let auth_cache = Arc::new(GoogleAuthCache::new(db.clone(), Arc::clone(&key), auth));
+        let syncer = GoogleAccountSyncer::with_auth_cache(
+            db.clone(),
+            Arc::clone(&key),
+            Arc::clone(&auth_cache),
+            api.clone(),
+        );
+        let origin = GoogleImageOrigin::with_auth_cache(db.clone(), Arc::clone(&auth_cache), api);
+
+        let cancel = CancellationToken::new();
+        let report = syncer
+            .sync_account(acct.id, cancel.clone())
+            .await
+            .expect("sync must succeed");
+        assert_eq!(report.pages, 1);
+        assert_eq!(auth_cache.cached_generation(acct.id), Some(1));
+
+        let media = MediaRef {
+            media_id: 1,
+            account_id: acct.id,
+            provider: crate::providers::ProviderKind::Google,
+            provider_key: "KEY1".to_string(),
+            content_version: 0,
+            width: Some(1280),
+            height: Some(720),
+        };
+        let mut out = Vec::new();
+        let meta = origin
+            .fetch_image(&media, SizeBucket::P720, 1024, &mut out, &cancel)
+            .await
+            .expect("image fetch must reuse cached bearer");
+        assert_eq!(meta.content_type, "image/jpeg");
+        assert_eq!(out, b"\xff\xd8\xff\xe0shared-jpg");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn syncer_needs_relink_evicts_shared_auth_cache_entry() {
+        use crate::sync_worker::{AccountSyncer, GoogleAccountSyncer};
+
+        let db = Db::open_in_memory().await.expect("db");
+        db.migrate().await.expect("migrate");
+        let key = Arc::new(MasterKey::generate().expect("key"));
+        let acct = db
+            .upsert_google_account(
+                &key,
+                "alice@example.com",
+                &SecretText::new("master-revoked"),
+                "1111111111111111",
+            )
+            .await
+            .expect("seed");
+
+        let server = MockServer::start().await;
+        // First bearer mint succeeds (populates cache via image fetch).
+        Mock::given(method("POST"))
+            .and(path("/bearer"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("Auth=tok-v1\nExpiry={FUTURE_EXPIRY}\n")),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Second bearer mint (triggered by 401 refresh during sync) returns BadAuthentication.
+        Mock::given(method("POST"))
+            .and(path("/bearer"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("Error=BadAuthentication\n"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/gpa/KEY1=k-sg-w1280-h720-rj-no"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/jpeg")
+                    .set_body_bytes(b"\xff\xd8\xff\xe0img".to_vec()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Library call returns 401 to force a bearer refresh on the shared AccountAuth.
+        Mock::given(method("POST"))
+            .and(path("/library"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = http_client().expect("client");
+        let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
+        let api = GoogleApi::with_parts(
+            client,
+            ApiEndpoints {
+                library: format!("{}/library", server.uri()),
+                thumbnail_base: format!("{}/gpa", server.uri()),
+            },
+        );
+        let auth_cache = Arc::new(GoogleAuthCache::new(db.clone(), Arc::clone(&key), auth));
+        let origin =
+            GoogleImageOrigin::with_auth_cache(db.clone(), Arc::clone(&auth_cache), api.clone());
+        let syncer = GoogleAccountSyncer::with_auth_cache(
+            db.clone(),
+            Arc::clone(&key),
+            Arc::clone(&auth_cache),
+            api,
+        );
+
+        let media = MediaRef {
+            media_id: 1,
+            account_id: acct.id,
+            provider: crate::providers::ProviderKind::Google,
+            provider_key: "KEY1".to_string(),
+            content_version: 0,
+            width: Some(1280),
+            height: Some(720),
+        };
+        let cancel = CancellationToken::new();
+        let mut out = Vec::new();
+        origin
+            .fetch_image(&media, SizeBucket::P720, 1024, &mut out, &cancel)
+            .await
+            .expect("initial image fetch populates shared cache");
+        assert_eq!(auth_cache.cached_generation(acct.id), Some(1));
+
+        let err = syncer
+            .sync_account(acct.id, cancel)
+            .await
+            .expect_err("revoked master token must surface NeedsRelink");
+        assert!(matches!(err, AppError::NeedsRelink), "unexpected: {err:?}");
+        assert_eq!(
+            auth_cache.cached_generation(acct.id),
+            None,
+            "NeedsRelink from syncer must immediately evict cached AccountAuth"
+        );
+        let stored = db.get_account(acct.id).await.expect("get").expect("some");
+        assert_eq!(stored.status, AccountStatus::NeedsRelink);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn pass_through_cache_drain_cancels_in_flight_google_retry_backoff() {
+        use crate::cache::PassThroughCache;
+        use crate::config::CacheConfig;
+        use std::time::Duration;
+
+        struct NotifyRetryAfter {
+            notified: Arc<Notify>,
+        }
+        impl Respond for NotifyRetryAfter {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                self.notified.notify_one();
+                ResponseTemplate::new(503).insert_header("retry-after", "30")
+            }
+        }
+
+        let db = Db::open_in_memory().await.expect("db");
+        db.migrate().await.expect("migrate");
+        let key = Arc::new(MasterKey::generate().expect("key"));
+        let acct = db
+            .upsert_google_account(
+                &key,
+                "alice@example.com",
+                &SecretText::new("master-drain"),
+                "1111111111111111",
+            )
+            .await
+            .expect("seed");
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bearer"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("Auth=tok\nExpiry={FUTURE_EXPIRY}\n")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let seen = Arc::new(Notify::new());
+        Mock::given(method("GET"))
+            .respond_with(NotifyRetryAfter {
+                notified: Arc::clone(&seen),
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = http_client().expect("client");
+        let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
+        let api = GoogleApi::with_parts(
+            client,
+            ApiEndpoints {
+                library: format!("{}/library", server.uri()),
+                thumbnail_base: format!("{}/gpa", server.uri()),
+            },
+        )
+        .with_retry_policy(RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::from_secs(30),
+            max_delay: Duration::from_secs(30),
+            per_attempt_timeout: Duration::from_secs(18),
+            overall_deadline: Duration::from_secs(60),
+            use_jitter: false,
+        });
+        let origin = Arc::new(GoogleImageOrigin::new(
+            db.clone(),
+            Arc::clone(&key),
+            auth,
+            api,
+        ));
+        struct TempCacheDir(std::path::PathBuf);
+        impl TempCacheDir {
+            fn new() -> Self {
+                let mut raw = [0u8; 8];
+                getrandom::fill(&mut raw).expect("random");
+                let suffix = u64::from_le_bytes(raw);
+                let path = std::env::temp_dir().join(format!(
+                    "lumen-google-drain-test-{}-{suffix:016x}",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&path).expect("create temp dir");
+                Self(path)
+            }
+        }
+        impl Drop for TempCacheDir {
+            fn drop(&mut self) {
+                drop(std::fs::remove_dir_all(&self.0));
+            }
+        }
+
+        let tmp_dir = TempCacheDir::new();
+        let cache = PassThroughCache::new(
+            db.clone(),
+            origin,
+            tmp_dir.0.clone(),
+            CacheConfig::default(),
+        );
+
+        let media = MediaRef {
+            media_id: 1,
+            account_id: acct.id,
+            provider: crate::providers::ProviderKind::Google,
+            provider_key: "KEY1".to_string(),
+            content_version: 0,
+            width: Some(1280),
+            height: Some(720),
+        };
+        let cache_bg = cache.clone();
+        let fetch_task =
+            tokio::spawn(async move { cache_bg.get_or_fetch(&media, SizeBucket::P720).await });
+
+        seen.notified().await;
+        tokio::task::yield_now().await;
+
+        let started = std::time::Instant::now();
+        let report = cache.drain(Duration::from_secs(5)).await;
+        assert!(
+            !report.timed_out,
+            "cache drain must complete without timing out"
+        );
+        assert_eq!(report.aborted, 0, "fetch task must exit cleanly, not abort");
+        assert!(
+            report.completed >= 1,
+            "expected completed fetch task, got {report:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cache drain took too long: {:?}",
+            started.elapsed()
+        );
+        let fetch_err = fetch_task
+            .await
+            .expect("join")
+            .expect_err("cancelled fetch must return error");
+        assert!(
+            matches!(fetch_err, crate::cache::CacheError::Upstream(_)),
+            "unexpected error: {fetch_err:?}"
+        );
+        server.verify().await;
     }
 }

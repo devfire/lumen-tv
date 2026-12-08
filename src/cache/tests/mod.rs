@@ -117,6 +117,7 @@ impl ImageOrigin for ScriptedOrigin {
         _size: SizeBucket,
         _max_bytes: u64,
         out: &mut (dyn AsyncWrite + Send + Unpin),
+        _cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<FetchMeta, OriginError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let cur = self.in_flight_now.fetch_add(1, Ordering::SeqCst) + 1;

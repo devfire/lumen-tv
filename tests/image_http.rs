@@ -122,6 +122,7 @@ impl ImageOrigin for FakeOrigin {
         size: SizeBucket,
         _max_bytes: u64,
         out: &mut (dyn AsyncWrite + Send + Unpin),
+        _cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<FetchMeta, OriginError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen_buckets.lock().expect("lock").push(size);

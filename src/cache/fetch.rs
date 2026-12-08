@@ -132,7 +132,7 @@ async fn stream_and_commit_tmp(
 
     let fetch_res = inner
         .origin
-        .fetch_image(item, bucket, max_bytes, &mut writer)
+        .fetch_image(item, bucket, max_bytes, &mut writer, &inner.shutdown_token)
         .await;
 
     let meta = match fetch_res {
@@ -166,6 +166,11 @@ async fn stream_and_commit_tmp(
             return Err(SharedFetchError::OriginRejected(format!(
                 "origin returned disallowed content-type: {ct}"
             )));
+        }
+        Err(OriginError::Cancelled) => {
+            return Err(SharedFetchError::OriginTransient(
+                "origin fetch cancelled during shutdown".to_string(),
+            ));
         }
         Err(OriginError::Upstream(msg)) => {
             if writer.exceeded {

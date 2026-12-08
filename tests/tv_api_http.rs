@@ -104,6 +104,7 @@ impl ImageOrigin for EchoOrigin {
         size: SizeBucket,
         _max_bytes: u64,
         out: &mut (dyn AsyncWrite + Send + Unpin),
+        _cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<FetchMeta, OriginError> {
         let payload = format!("img:{}:{}", item.provider_key, size.as_str()).into_bytes();
         out.write_all(&payload)

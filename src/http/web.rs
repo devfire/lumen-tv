@@ -50,7 +50,7 @@ use crate::db::Db;
 use crate::db::accounts::{Account, AccountStatus};
 use crate::error::{AppError, AppResult};
 use crate::providers::google::auth::GoogleAuth;
-use crate::providers::google::{GoogleImageOrigin, link_google_account};
+use crate::providers::google::{GoogleAuthCache, link_google_account};
 use crate::sync_worker::TriggerOutcome;
 
 use super::{AppState, PeerIp};
@@ -94,7 +94,7 @@ pub struct GoogleAccountLinker {
     db: Db,
     master_key: Arc<MasterKey>,
     auth: GoogleAuth,
-    image_origin: Option<Arc<GoogleImageOrigin>>,
+    auth_cache: Option<Arc<GoogleAuthCache>>,
 }
 
 impl GoogleAccountLinker {
@@ -102,13 +102,13 @@ impl GoogleAccountLinker {
         db: Db,
         master_key: Arc<MasterKey>,
         auth: GoogleAuth,
-        image_origin: Option<Arc<GoogleImageOrigin>>,
+        auth_cache: Option<Arc<GoogleAuthCache>>,
     ) -> Self {
         Self {
             db,
             master_key,
             auth,
-            image_origin,
+            auth_cache,
         }
     }
 }
@@ -118,8 +118,8 @@ impl AccountLinker for GoogleAccountLinker {
     async fn link_google(&self, oauth_token: &SecretText) -> AppResult<Account> {
         let account =
             link_google_account(&self.db, &self.master_key, &self.auth, oauth_token).await?;
-        if let Some(origin) = &self.image_origin {
-            origin.invalidate_account(account.id);
+        if let Some(cache) = &self.auth_cache {
+            cache.invalidate_account(account.id);
         }
         Ok(account)
     }
@@ -1118,6 +1118,7 @@ async fn post_link(
                 | AppError::Unauthorized(_)
                 | AppError::NotFound
                 | AppError::SyncConflict
+                | AppError::Cancelled
                 | AppError::CacheLocked
                 | AppError::PairingExpired
                 | AppError::PairingLocked
@@ -1280,6 +1281,7 @@ async fn post_pair(
                     | AppError::Unauthorized(_)
                     | AppError::NeedsRelink
                     | AppError::SyncConflict
+                    | AppError::Cancelled
                     | AppError::CacheLocked
                     | AppError::RateLimited { .. }
                     | AppError::Upstream(_)

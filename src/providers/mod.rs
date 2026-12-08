@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::AsyncWrite;
+use tokio_util::sync::CancellationToken;
 
 use crate::db::media::MediaRecord;
 use crate::error::AppError;
@@ -202,6 +203,8 @@ pub enum OriginError {
     InvalidContentType(String),
     #[error("origin image exceeded max size ({max_bytes} bytes)")]
     TooLarge { max_bytes: u64 },
+    #[error("origin fetch cancelled")]
+    Cancelled,
     #[error("origin fetch failed: {0}")]
     Upstream(String),
 }
@@ -243,6 +246,7 @@ pub trait ImageOrigin: Send + Sync {
         size: SizeBucket,
         max_bytes: u64,
         out: &mut (dyn AsyncWrite + Send + Unpin),
+        cancel: &CancellationToken,
     ) -> Result<FetchMeta, OriginError>;
 }
 

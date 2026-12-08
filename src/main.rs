@@ -22,7 +22,7 @@ use lumen_tv::http::{AppState, serve};
 use lumen_tv::providers::google::api::GoogleApi;
 use lumen_tv::providers::google::auth::{AccountAuth, GoogleAuth};
 use lumen_tv::providers::google::sync::{GoogleLibrary, sync_account, sync_account_lifecycle};
-use lumen_tv::providers::google::{GoogleImageOrigin, link_google_account};
+use lumen_tv::providers::google::{GoogleAuthCache, GoogleImageOrigin, link_google_account};
 use lumen_tv::sync_worker::{DEFAULT_CACHE_GC_INTERVAL, GoogleAccountSyncer, SyncWorker};
 
 #[derive(Parser)]
@@ -248,20 +248,23 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 }
                 let auth = GoogleAuth::new()?;
                 let api = GoogleApi::new()?;
-                let origin = Arc::new(GoogleImageOrigin::new(
+                let auth_cache = Arc::new(GoogleAuthCache::new(
                     db.clone(),
                     Arc::clone(&key),
                     auth.clone(),
+                ));
+                let origin = Arc::new(GoogleImageOrigin::with_auth_cache(
+                    db.clone(),
+                    Arc::clone(&auth_cache),
                     api.clone(),
                 ));
                 let cache_dir = cfg.cache_dir();
                 let _cache_lock = CacheLock::try_shared(&cache_dir)?;
-                let cache =
-                    PassThroughCache::new(db.clone(), origin.clone(), cache_dir, cfg.cache.clone());
-                let syncer = Arc::new(GoogleAccountSyncer::new(
+                let cache = PassThroughCache::new(db.clone(), origin, cache_dir, cfg.cache.clone());
+                let syncer = Arc::new(GoogleAccountSyncer::with_auth_cache(
                     db.clone(),
                     Arc::clone(&key),
-                    auth.clone(),
+                    Arc::clone(&auth_cache),
                     api,
                 ));
                 let sync_worker = SyncWorker::new(
@@ -276,7 +279,7 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     db.clone(),
                     Arc::clone(&key),
                     auth,
-                    Some(origin),
+                    Some(auth_cache),
                 ));
                 let mut state = AppState::new(db.clone(), cache)
                     .with_sync_worker(sync_worker)

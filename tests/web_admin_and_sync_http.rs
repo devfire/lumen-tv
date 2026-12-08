@@ -96,6 +96,7 @@ impl ImageOrigin for UnusedOrigin {
         _size: SizeBucket,
         _max_bytes: u64,
         _out: &mut (dyn AsyncWrite + Send + Unpin),
+        _cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<FetchMeta, OriginError> {
         Err(OriginError::NotFound)
     }

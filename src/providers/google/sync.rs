@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use crate::crypto::{MasterKey, SecretText};
+use crate::crypto::{MasterKey, SecretText, sha256_hex};
 use crate::db::Db;
 use crate::db::accounts::AccountStatus;
 use crate::db::sync::{DeltaCycle, SyncCursor, SyncGenerationOp, SyncState};
@@ -29,9 +29,18 @@ const MAX_PAGES_PER_RUN: usize = 1_000;
 /// [`GoogleLibrary`] in production and by scripted fakes in tests.
 #[async_trait]
 pub trait LibrarySource: Send + Sync {
-    async fn state(&self, sync_token: &str) -> AppResult<LibraryPage>;
-    async fn page_init(&self, resume_token: &str) -> AppResult<LibraryPage>;
-    async fn page(&self, resume_token: &str, sync_token: &str) -> AppResult<LibraryPage>;
+    async fn state(&self, sync_token: &str, cancel: &CancellationToken) -> AppResult<LibraryPage>;
+    async fn page_init(
+        &self,
+        resume_token: &str,
+        cancel: &CancellationToken,
+    ) -> AppResult<LibraryPage>;
+    async fn page(
+        &self,
+        resume_token: &str,
+        sync_token: &str,
+        cancel: &CancellationToken,
+    ) -> AppResult<LibraryPage>;
 }
 
 /// Production `LibrarySource`: `GoogleApi` calls bound to one account's
@@ -49,17 +58,28 @@ impl<'a> GoogleLibrary<'a> {
 
 #[async_trait]
 impl LibrarySource for GoogleLibrary<'_> {
-    async fn state(&self, sync_token: &str) -> AppResult<LibraryPage> {
-        self.api.library_state(self.auth, sync_token).await
+    async fn state(&self, sync_token: &str, cancel: &CancellationToken) -> AppResult<LibraryPage> {
+        self.api.library_state(self.auth, sync_token, cancel).await
     }
 
-    async fn page_init(&self, resume_token: &str) -> AppResult<LibraryPage> {
-        self.api.library_page_init(self.auth, resume_token).await
-    }
-
-    async fn page(&self, resume_token: &str, sync_token: &str) -> AppResult<LibraryPage> {
+    async fn page_init(
+        &self,
+        resume_token: &str,
+        cancel: &CancellationToken,
+    ) -> AppResult<LibraryPage> {
         self.api
-            .library_page(self.auth, resume_token, sync_token)
+            .library_page_init(self.auth, resume_token, cancel)
+            .await
+    }
+
+    async fn page(
+        &self,
+        resume_token: &str,
+        sync_token: &str,
+        cancel: &CancellationToken,
+    ) -> AppResult<LibraryPage> {
+        self.api
+            .library_page(self.auth, resume_token, sync_token, cancel)
             .await
     }
 }
@@ -82,6 +102,8 @@ pub struct AccountCredentials {
     pub email: String,
     pub master_token: SecretText,
     pub android_id: String,
+    pub secret_generation: i64,
+    pub secret_fingerprint: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +146,7 @@ fn status_after_sync_error(
         | AppError::PairingLocked
         | AppError::PairingAlreadyApproved
         | AppError::RateLimited { .. }
+        | AppError::Cancelled
         | AppError::Upstream(_)
         | AppError::Internal(_) => match phase {
             SyncPhase::BeforeSyncing => None,
@@ -170,6 +193,11 @@ where
     let mut phase = SyncPhase::BeforeSyncing;
 
     let result: AppResult<SyncReport> = async {
+        let secret_fingerprint = account
+            .secret_enc
+            .as_deref()
+            .map(sha256_hex)
+            .unwrap_or_default();
         let master_token = account.master_token(key)?;
         let email = account
             .email
@@ -200,6 +228,8 @@ where
             email,
             master_token,
             android_id,
+            secret_generation,
+            secret_fingerprint,
         })
         .await
     }
@@ -468,7 +498,14 @@ impl Ctx<'_> {
                     return Ok(());
                 }
                 self.check_page_budget()?;
-                let page = self.source.state("").await?;
+                let page = match self.source.state("", self.cancel).await {
+                    Ok(page) => page,
+                    Err(AppError::Cancelled) => {
+                        self.report.state = "paused (shutdown)".to_string();
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
                 let pending_sync = (!page.sync_token.is_empty()).then(|| page.sync_token.clone());
                 let resume = self
                     .apply_init_page(&page, pending_sync.clone(), generation)
@@ -491,7 +528,14 @@ impl Ctx<'_> {
             }
             seen_resumes.insert(resume.clone());
             self.check_page_budget()?;
-            let page = self.source.page_init(&resume).await?;
+            let page = match self.source.page_init(&resume, self.cancel).await {
+                Ok(page) => page,
+                Err(AppError::Cancelled) => {
+                    self.report.state = "paused (shutdown)".to_string();
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
             if !page.resume_token.is_empty() && seen_resumes.contains(&page.resume_token) {
                 return Err(AppError::Upstream(
                     "sync aborted: resume token did not advance".to_string(),
@@ -576,7 +620,14 @@ impl Ctx<'_> {
                         return Ok(());
                     }
                     self.check_page_budget()?;
-                    let page = self.source.state(&sync_token).await?;
+                    let page = match self.source.state(&sync_token, self.cancel).await {
+                        Ok(page) => page,
+                        Err(AppError::Cancelled) => {
+                            self.report.state = "paused (shutdown)".to_string();
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    };
                     let trigger = page.trigger_next;
                     let new_sync = if page.sync_token.is_empty() {
                         sync_token.clone()
@@ -599,7 +650,14 @@ impl Ctx<'_> {
                 }
                 seen_resumes.insert(resume.clone());
                 self.check_page_budget()?;
-                let p = self.source.page(&resume, &sync_token).await?;
+                let p = match self.source.page(&resume, &sync_token, self.cancel).await {
+                    Ok(page) => page,
+                    Err(AppError::Cancelled) => {
+                        self.report.state = "paused (shutdown)".to_string();
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
                 if !p.resume_token.is_empty() && seen_resumes.contains(&p.resume_token) {
                     return Err(AppError::Upstream(
                         "sync aborted: resume token did not advance".to_string(),
@@ -657,14 +715,23 @@ mod tests {
 
     #[async_trait]
     impl LibrarySource for FakeSource {
-        async fn state(&self, sync: &str) -> AppResult<LibraryPage> {
+        async fn state(&self, sync: &str, _cancel: &CancellationToken) -> AppResult<LibraryPage> {
             self.state_calls.lock().expect("l").push(sync.to_string());
             Self::take(&self.states)
         }
-        async fn page_init(&self, _resume: &str) -> AppResult<LibraryPage> {
+        async fn page_init(
+            &self,
+            _resume: &str,
+            _cancel: &CancellationToken,
+        ) -> AppResult<LibraryPage> {
             Self::take(&self.inits)
         }
-        async fn page(&self, resume: &str, sync: &str) -> AppResult<LibraryPage> {
+        async fn page(
+            &self,
+            resume: &str,
+            sync: &str,
+            _cancel: &CancellationToken,
+        ) -> AppResult<LibraryPage> {
             self.page_calls
                 .lock()
                 .expect("l")
@@ -1324,16 +1391,29 @@ mod tests {
         }
         #[async_trait]
         impl LibrarySource for CancelAfterState {
-            async fn state(&self, _sync_token: &str) -> AppResult<LibraryPage> {
+            async fn state(
+                &self,
+                _sync_token: &str,
+                _cancel: &CancellationToken,
+            ) -> AppResult<LibraryPage> {
                 self.cancel.cancel();
                 Ok(page(vec![item("K1")], "R1", "S1"))
             }
-            async fn page_init(&self, _resume_token: &str) -> AppResult<LibraryPage> {
+            async fn page_init(
+                &self,
+                _resume_token: &str,
+                _cancel: &CancellationToken,
+            ) -> AppResult<LibraryPage> {
                 Err(AppError::Internal(
                     "page_init must not run after cancellation".to_string(),
                 ))
             }
-            async fn page(&self, _resume_token: &str, _sync_token: &str) -> AppResult<LibraryPage> {
+            async fn page(
+                &self,
+                _resume_token: &str,
+                _sync_token: &str,
+                _cancel: &CancellationToken,
+            ) -> AppResult<LibraryPage> {
                 Err(AppError::Internal(
                     "page must not run during init".to_string(),
                 ))
@@ -1457,7 +1537,11 @@ mod tests {
         }
         #[async_trait]
         impl LibrarySource for RacingSource {
-            async fn state(&self, _sync: &str) -> AppResult<LibraryPage> {
+            async fn state(
+                &self,
+                _sync: &str,
+                _cancel: &CancellationToken,
+            ) -> AppResult<LibraryPage> {
                 // Simulate another process (e.g. CLI vs serve) advancing S1 -> S2
                 // and deleting ALIVE while this sync's RPC was in flight.
                 let cur = self.db.load_sync_cursor(self.account_id).await?;
@@ -1478,10 +1562,19 @@ mod tests {
                 // Return our stale view that still carries GHOST and S_STALE.
                 Ok(page(vec![item("GHOST")], "", "S_STALE"))
             }
-            async fn page_init(&self, _resume: &str) -> AppResult<LibraryPage> {
+            async fn page_init(
+                &self,
+                _resume: &str,
+                _cancel: &CancellationToken,
+            ) -> AppResult<LibraryPage> {
                 Err(AppError::Internal("unexpected page_init".to_string()))
             }
-            async fn page(&self, _resume: &str, _sync: &str) -> AppResult<LibraryPage> {
+            async fn page(
+                &self,
+                _resume: &str,
+                _sync: &str,
+                _cancel: &CancellationToken,
+            ) -> AppResult<LibraryPage> {
                 Err(AppError::Internal("unexpected page".to_string()))
             }
         }
@@ -1571,15 +1664,28 @@ mod tests {
         }
         #[async_trait]
         impl LibrarySource for CancelAfterDeltaState {
-            async fn state(&self, sync_token: &str) -> AppResult<LibraryPage> {
+            async fn state(
+                &self,
+                sync_token: &str,
+                _cancel: &CancellationToken,
+            ) -> AppResult<LibraryPage> {
                 assert_eq!(sync_token, "S1");
                 self.cancel.cancel();
                 Ok(page(vec![item("K1")], "R1", "S2"))
             }
-            async fn page_init(&self, _resume_token: &str) -> AppResult<LibraryPage> {
+            async fn page_init(
+                &self,
+                _resume_token: &str,
+                _cancel: &CancellationToken,
+            ) -> AppResult<LibraryPage> {
                 Err(AppError::Internal("unexpected page_init".to_string()))
             }
-            async fn page(&self, _resume_token: &str, _sync_token: &str) -> AppResult<LibraryPage> {
+            async fn page(
+                &self,
+                _resume_token: &str,
+                _sync_token: &str,
+                _cancel: &CancellationToken,
+            ) -> AppResult<LibraryPage> {
                 Err(AppError::Internal(
                     "page must not run after cancellation".to_string(),
                 ))
@@ -1953,6 +2059,64 @@ mod tests {
                 sync_token: "S2".to_string(),
                 cycle: None,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_account_with_cancel_treats_in_flight_cancelled_rpc_as_clean_pause() {
+        let (db, id) = test_db().await;
+        let cancel = CancellationToken::new();
+
+        struct CancelDuringPageInit;
+        #[async_trait]
+        impl LibrarySource for CancelDuringPageInit {
+            async fn state(
+                &self,
+                _sync_token: &str,
+                _cancel: &CancellationToken,
+            ) -> AppResult<LibraryPage> {
+                Ok(page(vec![item("K1")], "R1", "S1"))
+            }
+            async fn page_init(
+                &self,
+                _resume_token: &str,
+                cancel: &CancellationToken,
+            ) -> AppResult<LibraryPage> {
+                cancel.cancel();
+                Err(AppError::Cancelled)
+            }
+            async fn page(
+                &self,
+                _resume_token: &str,
+                _sync_token: &str,
+                _cancel: &CancellationToken,
+            ) -> AppResult<LibraryPage> {
+                Err(AppError::Internal("unexpected page".to_string()))
+            }
+        }
+
+        let report = sync_account_with_cancel(&db, &CancelDuringPageInit, id, &cancel)
+            .await
+            .expect("in-flight Cancelled RPC must return clean pause Ok");
+        assert_eq!(report.pages, 1);
+        assert_eq!(report.items, 1);
+        assert_eq!(report.state, "paused (shutdown)");
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Initializing {
+                resume_token: "R1".to_string(),
+                pending_sync_token: Some("S1".to_string()),
+            }
+        );
+        let last_error: Option<String> =
+            sqlx::query_scalar("SELECT last_error FROM sync_state WHERE account_id = ?")
+                .bind(id)
+                .fetch_one(db.pool())
+                .await
+                .expect("last_error");
+        assert_eq!(
+            last_error, None,
+            "clean shutdown cancellation must not record a sync error"
         );
     }
 }

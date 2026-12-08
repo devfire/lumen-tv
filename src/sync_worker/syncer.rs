@@ -8,9 +8,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::crypto::MasterKey;
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
+use crate::providers::google::GoogleAuthCache;
 use crate::providers::google::api::GoogleApi;
-use crate::providers::google::auth::{AccountAuth, GoogleAuth};
+use crate::providers::google::auth::GoogleAuth;
 use crate::providers::google::sync::{
     GoogleLibrary, SyncReport, sync_account_lifecycle, sync_account_with_cancel,
 };
@@ -29,16 +30,30 @@ pub trait AccountSyncer: Send + Sync {
 pub struct GoogleAccountSyncer {
     db: Db,
     master_key: Arc<MasterKey>,
-    auth: GoogleAuth,
+    auth_cache: Arc<GoogleAuthCache>,
     api: GoogleApi,
 }
 
 impl GoogleAccountSyncer {
     pub fn new(db: Db, master_key: Arc<MasterKey>, auth: GoogleAuth, api: GoogleApi) -> Self {
+        let auth_cache = Arc::new(GoogleAuthCache::new(
+            db.clone(),
+            Arc::clone(&master_key),
+            auth,
+        ));
+        Self::with_auth_cache(db, master_key, auth_cache, api)
+    }
+
+    pub fn with_auth_cache(
+        db: Db,
+        master_key: Arc<MasterKey>,
+        auth_cache: Arc<GoogleAuthCache>,
+        api: GoogleApi,
+    ) -> Self {
         Self {
             db,
             master_key,
-            auth,
+            auth_cache,
             api,
         }
     }
@@ -51,16 +66,18 @@ impl AccountSyncer for GoogleAccountSyncer {
         account_id: i64,
         cancel: CancellationToken,
     ) -> AppResult<SyncReport> {
-        sync_account_lifecycle(&self.db, account_id, &self.master_key, |creds| {
-            let auth = self.auth.clone();
-            let api = self.api.clone();
-            let db = self.db.clone();
-            async move {
-                let account_auth =
-                    AccountAuth::new(auth, creds.email, creds.master_token, creds.android_id);
-                let source = GoogleLibrary::new(&api, &account_auth);
-                sync_account_with_cancel(&db, &source, account_id, &cancel).await
+        let auth_cache = Arc::clone(&self.auth_cache);
+        let api = self.api.clone();
+        let db = self.db.clone();
+        sync_account_lifecycle(&self.db, account_id, &self.master_key, |creds| async move {
+            let secret_generation = creds.secret_generation;
+            let account_auth = auth_cache.get_or_insert_with_credentials(account_id, creds)?;
+            let source = GoogleLibrary::new(&api, &account_auth);
+            let res = sync_account_with_cancel(&db, &source, account_id, &cancel).await;
+            if matches!(res, Err(AppError::NeedsRelink)) {
+                auth_cache.invalidate_account_if_generation(account_id, secret_generation);
             }
+            res
         })
         .await
     }

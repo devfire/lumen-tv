@@ -440,6 +440,7 @@ pub async fn poll_pairing(State(state): State<AppState>, body: Bytes) -> AppResu
                 | AppError::Unauthorized(_)
                 | AppError::NeedsRelink
                 | AppError::SyncConflict
+                | AppError::Cancelled
                 | AppError::CacheLocked
                 | AppError::PairingAlreadyApproved
                 | AppError::RateLimited { .. }

@@ -69,6 +69,11 @@ pub enum AppError {
     #[error("sync conflict: account state changed concurrently")]
     SyncConflict,
 
+    /// An in-flight operation was cleanly cancelled (e.g. during graceful
+    /// shutdown).
+    #[error("operation cancelled")]
+    Cancelled,
+
     /// The cache directory is locked by another process (e.g. `lumen serve`
     /// while `lumen cache gc` is invoked, or two concurrent `lumen cache gc`
     /// runs).
@@ -113,6 +118,7 @@ impl AppError {
             Self::NotFound => "not_found",
             Self::NeedsRelink => "needs_relink",
             Self::SyncConflict => "sync_conflict",
+            Self::Cancelled => "cancelled",
             Self::CacheLocked => "cache_locked",
             Self::PairingExpired => "pairing_expired",
             Self::PairingLocked => "pairing_locked",
@@ -135,6 +141,7 @@ impl AppError {
             Self::PairingExpired | Self::PairingLocked => StatusCode::GONE,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Upstream(_) => StatusCode::BAD_GATEWAY,
+            Self::Cancelled => StatusCode::SERVICE_UNAVAILABLE,
             Self::Config(_)
             | Self::Db(_)
             | Self::Migrate(_)
@@ -184,6 +191,7 @@ impl IntoResponse for AppError {
             | Self::NotFound
             | Self::NeedsRelink
             | Self::SyncConflict
+            | Self::Cancelled
             | Self::CacheLocked
             | Self::PairingExpired
             | Self::PairingLocked
@@ -202,6 +210,7 @@ impl IntoResponse for AppError {
             | Self::NotFound
             | Self::NeedsRelink
             | Self::SyncConflict
+            | Self::Cancelled
             | Self::CacheLocked
             | Self::PairingExpired
             | Self::PairingLocked

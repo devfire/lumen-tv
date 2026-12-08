@@ -246,6 +246,7 @@ impl crate::providers::ImageOrigin for NoopOrigin {
         _size: crate::providers::SizeBucket,
         _max_bytes: u64,
         _out: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+        _cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<crate::providers::FetchMeta, crate::providers::OriginError> {
         Err(crate::providers::OriginError::Upstream(
             "unused in test".to_string(),
