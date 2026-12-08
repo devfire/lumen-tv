@@ -31,13 +31,14 @@ use askama::Template;
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, REFERRER_POLICY,
     RETRY_AFTER, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
@@ -53,7 +54,7 @@ use crate::providers::google::auth::GoogleAuth;
 use crate::providers::google::{GoogleAuthCache, link_google_account};
 use crate::sync_worker::TriggerOutcome;
 
-use super::{AppState, PeerIp};
+use super::{AppState, PeerIp, has_content_type, is_cross_origin_browser_request};
 
 /// Session cookie name.
 pub const SESSION_COOKIE_NAME: &str = "lumen_session";
@@ -65,6 +66,8 @@ pub const MAX_WEB_FORM_BYTES: usize = 16 * 1024;
 const MAX_FORM_FIELDS: usize = 64;
 /// Maximum length accepted for a session cookie value before verification.
 const MAX_SESSION_COOKIE_LEN: usize = 256;
+/// Maximum number of `lumen_session` cookie values inspected per request.
+const MAX_SESSION_COOKIES_INSPECTED: usize = 16;
 /// Maximum tolerated forward clock skew for session `iat` (seconds).
 const MAX_CLOCK_SKEW_SECS: i64 = 60;
 /// Default login rate limiter: 5 failed attempts per 60 seconds per peer IP,
@@ -527,21 +530,67 @@ fn now_secs(state: &AppState) -> i64 {
     state.clock.now_ms() / 1000
 }
 
-fn extract_session_cookie(headers: &HeaderMap) -> Option<&str> {
-    for val in headers.get_all(COOKIE) {
-        let Ok(raw) = val.to_str() else {
-            continue;
-        };
-        for pair in raw.split(';') {
-            let pair = pair.trim();
-            if let Some((name, value)) = pair.split_once('=')
-                && name.trim() == SESSION_COOKIE_NAME
-            {
-                return Some(value.trim());
+fn extract_session_cookies(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|val| val.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
+        .filter_map(|pair| {
+            let (name, value) = pair.trim().split_once('=')?;
+            (name.trim() == SESSION_COOKIE_NAME).then_some(value.trim())
+        })
+        .take(MAX_SESSION_COOKIES_INSPECTED)
+}
+
+/// Inspect all `lumen_session` cookies in the request, preferring the first
+/// `Valid` session so a stale path-scoped cookie preceding a valid `Path=/`
+/// cookie cannot shadow it (RFC 6265 §5.4). Falls back to `Expired`/`Revoked`
+/// over `Invalid` so `post_logout` can still clear stale cookies cleanly.
+fn inspect_session_cookies(
+    admin_auth: &AdminAuth,
+    headers: &HeaderMap,
+    now_secs: i64,
+) -> Option<SessionStatus> {
+    let mut fallback: Option<SessionStatus> = None;
+    for raw_cookie in extract_session_cookies(headers) {
+        match admin_auth.inspect_session(raw_cookie, now_secs) {
+            SessionStatus::Valid(session) => return Some(SessionStatus::Valid(session)),
+            status @ (SessionStatus::Expired | SessionStatus::Revoked) => {
+                if !matches!(
+                    fallback,
+                    Some(SessionStatus::Expired | SessionStatus::Revoked)
+                ) {
+                    fallback = Some(status);
+                }
+            }
+            SessionStatus::Invalid => {
+                if fallback.is_none() {
+                    fallback = Some(SessionStatus::Invalid);
+                }
             }
         }
     }
-    None
+    fallback
+}
+
+/// Reject cross-origin browser POSTs (`Sec-Fetch-Site: cross-site` or
+/// mismatched `Origin`) and non-form `Content-Type` headers before any
+/// rate-limit or state-changing work runs.
+fn check_web_post_request(headers: &HeaderMap) -> Result<(), Response> {
+    if is_cross_origin_browser_request(headers) {
+        return Err(plain_error(
+            StatusCode::FORBIDDEN,
+            "Cross-origin request rejected.",
+        ));
+    }
+    if !has_content_type(headers, "application/x-www-form-urlencoded") {
+        return Err(plain_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/x-www-form-urlencoded.",
+        ));
+    }
+    Ok(())
 }
 
 /// Closed allowlist of post-login redirect targets (prevents open redirects).
@@ -623,8 +672,9 @@ impl FromRequestParts<AppState> for AdminSession {
         let Some(admin_auth) = &state.admin_auth else {
             return Err(render_disabled());
         };
-        if let Some(cookie) = extract_session_cookie(&parts.headers)
-            && let Some(session) = admin_auth.verify_session(cookie, now_secs(state))
+        let now = now_secs(state);
+        if let Some(session) = extract_session_cookies(&parts.headers)
+            .find_map(|cookie| admin_auth.verify_session(cookie, now))
         {
             return Ok(session);
         }
@@ -645,7 +695,8 @@ impl FromRequestParts<AppState> for AdminSession {
 }
 
 /// Build the sub-router containing all web admin pages and POST handlers,
-/// bounded by [`MAX_WEB_FORM_BYTES`].
+/// bounded by [`MAX_WEB_FORM_BYTES`] and wrapped with security headers so
+/// framework rejections (`400`, `405`, `413`) also carry full headers.
 pub fn web_router() -> Router<AppState> {
     Router::new()
         .route("/", get(get_status))
@@ -655,6 +706,13 @@ pub fn web_router() -> Router<AppState> {
         .route("/pair", get(get_pair).post(post_pair))
         .route("/sync", post(post_sync))
         .layer(DefaultBodyLimit::max(MAX_WEB_FORM_BYTES))
+        .layer(middleware::from_fn(web_security_headers_middleware))
+}
+
+async fn web_security_headers_middleware(request: Request, next: Next) -> Response {
+    let mut resp = next.run(request).await;
+    apply_security_headers(&mut resp);
+    resp
 }
 
 // --- Templates ---
@@ -757,10 +815,9 @@ async fn get_login(
         return render_disabled();
     };
     let next_path = sanitize_next_path(query.next.as_deref());
-    if let Some(cookie) = extract_session_cookie(&headers)
-        && admin_auth
-            .verify_session(cookie, now_secs(&state))
-            .is_some()
+    let now = now_secs(&state);
+    if extract_session_cookies(&headers)
+        .any(|cookie| admin_auth.verify_session(cookie, now).is_some())
     {
         return redirect_see_other(next_path.unwrap_or("/"));
     }
@@ -781,11 +838,13 @@ async fn get_login(
 async fn post_login(
     State(state): State<AppState>,
     PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
     let Some(admin_auth) = &state.admin_auth else {
         return Ok(render_disabled());
     };
+    check_web_post_request(&headers)?;
     let mut form = FormFields::parse(&body)?;
     let password = form.take_secret("password")?;
     let next_raw = form.take_unique("next")?;
@@ -872,14 +931,14 @@ async fn post_logout(
     let Some(admin_auth) = &state.admin_auth else {
         return Ok(render_disabled());
     };
-    let Some(raw_cookie) = extract_session_cookie(&headers) else {
+    check_web_post_request(&headers)?;
+    let now = now_secs(&state);
+    let Some(session_status) = inspect_session_cookies(admin_auth, &headers, now) else {
         return Ok(plain_error(
             StatusCode::UNAUTHORIZED,
             "Admin session required; please sign in.",
         ));
     };
-    let now = now_secs(&state);
-    let session_status = admin_auth.inspect_session(raw_cookie, now);
     if matches!(session_status, SessionStatus::Invalid) {
         return Ok(plain_error(
             StatusCode::UNAUTHORIZED,
@@ -1013,8 +1072,10 @@ async fn get_link(State(state): State<AppState>, session: AdminSession) -> Respo
 async fn post_link(
     State(state): State<AppState>,
     session: AdminSession,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
+    check_web_post_request(&headers)?;
     let mut form = FormFields::parse(&body)?;
     let csrf = form.take_secret("csrf_token")?;
     let oauth_token = form.take_secret("oauth_token")?;
@@ -1115,8 +1176,12 @@ async fn post_link(
                 | AppError::Migrate(_)
                 | AppError::Io(_)
                 | AppError::Crypto(_)
+                | AppError::Forbidden(_)
                 | AppError::Unauthorized(_)
                 | AppError::NotFound
+                | AppError::MethodNotAllowed
+                | AppError::PayloadTooLarge(_)
+                | AppError::UnsupportedMediaType(_)
                 | AppError::SyncConflict
                 | AppError::Cancelled
                 | AppError::CacheLocked
@@ -1170,8 +1235,10 @@ async fn get_pair(
 async fn post_pair(
     State(state): State<AppState>,
     session: AdminSession,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
+    check_web_post_request(&headers)?;
     let mut form = FormFields::parse(&body)?;
     let csrf = form.take_secret("csrf_token")?;
     let user_code = form.take_unique("user_code")?;
@@ -1278,7 +1345,11 @@ async fn post_pair(
                     | AppError::Migrate(_)
                     | AppError::Io(_)
                     | AppError::Crypto(_)
+                    | AppError::Forbidden(_)
                     | AppError::Unauthorized(_)
+                    | AppError::MethodNotAllowed
+                    | AppError::PayloadTooLarge(_)
+                    | AppError::UnsupportedMediaType(_)
                     | AppError::NeedsRelink
                     | AppError::SyncConflict
                     | AppError::Cancelled
@@ -1311,8 +1382,10 @@ async fn post_pair(
 async fn post_sync(
     State(state): State<AppState>,
     session: AdminSession,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
+    check_web_post_request(&headers)?;
     let mut form = FormFields::parse(&body)?;
     let csrf = form.take_secret("csrf_token")?;
     let account_id_raw = form.take_unique("account_id")?;

@@ -53,11 +53,23 @@ pub enum AppError {
     #[error("bad request: {0}")]
     BadRequest(String),
 
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     #[error("unauthorized")]
     Unauthorized(UnauthorizedReason),
 
     #[error("not found")]
     NotFound,
+
+    #[error("method not allowed")]
+    MethodNotAllowed,
+
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
+
+    #[error("unsupported media type: {0}")]
+    UnsupportedMediaType(String),
 
     /// The linked Google account must be re-linked (BadAuthentication /
     /// NeedsBrowser upstream). The TV surfaces this as an actionable state.
@@ -114,8 +126,12 @@ impl AppError {
             Self::Io(_) => "io_error",
             Self::Crypto(_) => "crypto_error",
             Self::BadRequest(_) => "bad_request",
+            Self::Forbidden(_) => "forbidden",
             Self::Unauthorized(_) => "unauthorized",
             Self::NotFound => "not_found",
+            Self::MethodNotAllowed => "method_not_allowed",
+            Self::PayloadTooLarge(_) => "payload_too_large",
+            Self::UnsupportedMediaType(_) => "unsupported_media_type",
             Self::NeedsRelink => "needs_relink",
             Self::SyncConflict => "sync_conflict",
             Self::Cancelled => "cancelled",
@@ -132,8 +148,12 @@ impl AppError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::NotFound => StatusCode::NOT_FOUND,
+            Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::NeedsRelink
             | Self::SyncConflict
             | Self::CacheLocked
@@ -187,8 +207,12 @@ impl IntoResponse for AppError {
             | Self::Io(_)
             | Self::Crypto(_)
             | Self::BadRequest(_)
+            | Self::Forbidden(_)
             | Self::Unauthorized(_)
             | Self::NotFound
+            | Self::MethodNotAllowed
+            | Self::PayloadTooLarge(_)
+            | Self::UnsupportedMediaType(_)
             | Self::NeedsRelink
             | Self::SyncConflict
             | Self::Cancelled
@@ -207,7 +231,11 @@ impl IntoResponse for AppError {
             | Self::Io(_)
             | Self::Crypto(_)
             | Self::BadRequest(_)
+            | Self::Forbidden(_)
             | Self::NotFound
+            | Self::MethodNotAllowed
+            | Self::PayloadTooLarge(_)
+            | Self::UnsupportedMediaType(_)
             | Self::NeedsRelink
             | Self::SyncConflict
             | Self::Cancelled

@@ -21,8 +21,8 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION, RETRY_AFTER,
-    SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN,
+    REFERRER_POLICY, RETRY_AFTER, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{Request, StatusCode};
 use lumen_tv::cache::{Clock, PassThroughCache};
@@ -1382,4 +1382,207 @@ async fn web_google_link_maps_sync_outcomes_to_accurate_flash() {
     let _ = worker
         .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
         .await;
+}
+
+fn assert_web_security_headers(resp: &axum::response::Response) {
+    assert_eq!(resp.headers()[CACHE_CONTROL], "no-store");
+    assert_eq!(resp.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(resp.headers()[X_FRAME_OPTIONS], "DENY");
+    assert_eq!(resp.headers()[REFERRER_POLICY], "no-referrer");
+    assert!(
+        resp.headers()
+            .get(CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("frame-ancestors 'none'")),
+        "missing strict CSP header"
+    );
+}
+
+#[tokio::test]
+async fn multi_cookie_stale_prefix_does_not_shadow_valid_session_or_logout() {
+    let (state, clock, _key, _dir) = make_state("multi-cookie", Some("pw-multi")).await;
+    let (valid_cookie, csrf) = login_and_get_cookie_and_csrf(&state, "pw-multi").await;
+    let shadowed = format!("{SESSION_COOKIE_NAME}=stale-subpath-token; {valid_cookie}");
+
+    // 1. GET / succeeds instead of redirecting into a /login loop.
+    let status_resp = router(state.clone())
+        .oneshot(
+            Request::get("/")
+                .header(COOKIE, &shadowed)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("status");
+    assert_eq!(status_resp.status(), StatusCode::OK);
+
+    // 2. GET /login recognizes the valid session and redirects to `/`.
+    let login_resp = router(state.clone())
+        .oneshot(
+            Request::get("/login")
+                .header(COOKIE, &shadowed)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("login");
+    assert_eq!(login_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(login_resp.headers()[LOCATION], "/");
+
+    // 3. POST /logout finds the valid session, revokes it, and clears the cookie.
+    let logout_resp = router(state.clone())
+        .oneshot(form_post(
+            "/logout",
+            Some(&shadowed),
+            &format!("csrf_token={csrf}"),
+        ))
+        .await
+        .expect("logout");
+    assert_eq!(logout_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(logout_resp.headers()[LOCATION], "/login?msg=logged_out");
+    assert!(
+        logout_resp.headers()[SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+
+    // After logout, the valid cookie is revoked; even when preceded by garbage,
+    // POST /logout falls back to Revoked and clears the cookie cleanly.
+    let after_resp = router(state.clone())
+        .oneshot(
+            Request::get("/")
+                .header(COOKIE, &valid_cookie)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("after logout");
+    assert_eq!(after_resp.status(), StatusCode::SEE_OTHER);
+
+    let fallback_logout = router(state.clone())
+        .oneshot(form_post(
+            "/logout",
+            Some(&format!("{SESSION_COOKIE_NAME}=garbage; {valid_cookie}")),
+            "",
+        ))
+        .await
+        .expect("fallback logout");
+    assert_eq!(fallback_logout.status(), StatusCode::SEE_OTHER);
+    assert_eq!(fallback_logout.headers()[LOCATION], "/login?msg=logged_out");
+
+    // Also check expired fallback when preceded by garbage.
+    let (exp_cookie, _) = login_and_get_cookie_and_csrf(&state, "pw-multi").await;
+    clock.advance_secs(3601);
+    let exp_logout = router(state)
+        .oneshot(form_post(
+            "/logout",
+            Some(&format!("{SESSION_COOKIE_NAME}=garbage; {exp_cookie}")),
+            "",
+        ))
+        .await
+        .expect("expired logout");
+    assert_eq!(exp_logout.status(), StatusCode::SEE_OTHER);
+    assert_eq!(exp_logout.headers()[LOCATION], "/login?msg=logged_out");
+}
+
+#[tokio::test]
+async fn cross_origin_and_non_form_login_posts_cannot_lock_out_admin() {
+    let (state, _clock, _key, _dir) = make_state("login-cors-dos", Some("pw-safe")).await;
+    let admin_ip = SocketAddr::from(([192, 168, 1, 77], 54321));
+
+    // Spam more than DEFAULT_MAX_LOGIN_FAILURES cross-site / no-cors POSTs
+    // from the admin's own PeerIp.
+    for i in 0..(DEFAULT_MAX_LOGIN_FAILURES + 2) {
+        let mut req = Request::post("/login")
+            .header(HOST, "192.168.1.42:8080")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::from(format!("password=wrong-{i}")))
+            .expect("req");
+        req.extensions_mut().insert(ConnectInfo(admin_ip));
+        let resp = router(state.clone())
+            .oneshot(req)
+            .await
+            .expect("cross-site");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_web_security_headers(&resp);
+    }
+
+    // Mismatched Origin header without Sec-Fetch-Site is also rejected with 403.
+    let mut bad_origin = Request::post("/login")
+        .header(HOST, "192.168.1.42:8080")
+        .header(ORIGIN, "https://evil.example")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("password=wrong"))
+        .expect("req");
+    bad_origin.extensions_mut().insert(ConnectInfo(admin_ip));
+    let resp = router(state.clone())
+        .oneshot(bad_origin)
+        .await
+        .expect("bad origin");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Non-form Content-Type (e.g. text/plain from fetch no-cors) is rejected with 415.
+    let mut text_plain = Request::post("/login")
+        .header(HOST, "192.168.1.42:8080")
+        .header(CONTENT_TYPE, "text/plain")
+        .body(Body::from("password=wrong"))
+        .expect("req");
+    text_plain.extensions_mut().insert(ConnectInfo(admin_ip));
+    let resp = router(state.clone())
+        .oneshot(text_plain)
+        .await
+        .expect("text/plain");
+    assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // Legitimate same-origin admin login from the exact same PeerIp still succeeds!
+    let mut legit = Request::post("/login")
+        .header(HOST, "192.168.1.42:8080")
+        .header(ORIGIN, "http://192.168.1.42:8080")
+        .header("sec-fetch-site", "same-origin")
+        .header(
+            CONTENT_TYPE,
+            "application/x-www-form-urlencoded; charset=utf-8",
+        )
+        .body(Body::from("password=pw-safe"))
+        .expect("req");
+    legit.extensions_mut().insert(ConnectInfo(admin_ip));
+    let resp = router(state).oneshot(legit).await.expect("legit login");
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()[LOCATION], "/");
+}
+
+#[tokio::test]
+async fn web_framework_rejections_include_security_headers() {
+    let (state, _clock, _key, _dir) = make_state("web-headers-reject", Some("pw-hdr")).await;
+
+    // 1. 413 Payload Too Large from DefaultBodyLimit.
+    let oversize = "a=".to_string() + &"x".repeat(MAX_WEB_FORM_BYTES + 128);
+    let r_413 = router(state.clone())
+        .oneshot(form_post("/login", None, &oversize))
+        .await
+        .expect("413");
+    assert_eq!(r_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_web_security_headers(&r_413);
+
+    // 2. 405 Method Not Allowed (GET on POST-only /logout).
+    let r_405 = router(state.clone())
+        .oneshot(Request::get("/logout").body(Body::empty()).expect("req"))
+        .await
+        .expect("405");
+    assert_eq!(r_405.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_web_security_headers(&r_405);
+
+    // 3. 400 Bad Request from Query<LoginQuery> rejection (duplicate `next` param).
+    let r_400 = router(state)
+        .oneshot(
+            Request::get("/login?next=/&next=/pair")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("400");
+    assert_eq!(r_400.status(), StatusCode::BAD_REQUEST);
+    assert_web_security_headers(&r_400);
 }

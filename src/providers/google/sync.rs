@@ -139,8 +139,12 @@ fn status_after_sync_error(
         | AppError::Io(_)
         | AppError::Crypto(_)
         | AppError::BadRequest(_)
+        | AppError::Forbidden(_)
         | AppError::Unauthorized(_)
         | AppError::NotFound
+        | AppError::MethodNotAllowed
+        | AppError::PayloadTooLarge(_)
+        | AppError::UnsupportedMediaType(_)
         | AppError::CacheLocked
         | AppError::PairingExpired
         | AppError::PairingLocked

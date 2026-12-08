@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, RETRY_AFTER, WWW_AUTHENTICATE,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use axum::http::{Request, StatusCode};
 use lumen_tv::cache::{Clock, PassThroughCache};
@@ -225,6 +225,10 @@ async fn pairing_end_to_end_rate_limit_single_use_and_device_token_auth() {
     assert_eq!(device_code.len(), 43);
     assert_eq!(user_code.len(), 9);
     assert_eq!(started["verify_url"], "http://192.168.1.42:8080/pair");
+    assert_eq!(
+        started["verify_url_complete"],
+        format!("http://192.168.1.42:8080/pair?code={user_code}")
+    );
     assert_eq!(started["expires_in"], PAIRING_TTL_SECS);
     assert_eq!(started["interval"], 5);
 
@@ -1227,5 +1231,134 @@ async fn albums_list_and_album_scoped_slideshow() {
         let uri = format!("/v1/slideshow/next?album_id={bad}");
         let res = get(state.clone(), uri, &auth).await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "album_id={bad}");
+    }
+}
+
+#[tokio::test]
+async fn v1_framework_rejections_use_json_error_envelope_and_pair_blocks_cross_origin_dos() {
+    let db = Db::open_in_memory().await.expect("db");
+    db.migrate().await.expect("migrate");
+    let dir = TestDir::new("v1-hardening");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(EchoOrigin::new());
+    let state = make_state(db, &dir, clock, origin);
+    let tv_ip = SocketAddr::from(([192, 168, 1, 99], 45678));
+
+    // 1. Cross-origin no-cors POSTs to /v1/pair are rejected with 403 JSON
+    //    envelope and do NOT consume rate-limiter slots.
+    for _ in 0..(MAX_START_PER_IP_PER_WINDOW + 2) {
+        let mut req = Request::post("/v1/pair")
+            .header(HOST, "192.168.1.42:8080")
+            .header("sec-fetch-site", "cross-site")
+            .header(ORIGIN, "https://evil.example")
+            .body(Body::empty())
+            .expect("req");
+        req.extensions_mut().insert(ConnectInfo(tv_ip));
+        let res = router(state.clone())
+            .oneshot(req)
+            .await
+            .expect("cross-site");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let err = body_json(res).await;
+        assert_eq!(err["error"]["code"], "forbidden");
+    }
+
+    // Non-empty /v1/pair body without application/json -> 415 JSON envelope.
+    let mut bad_ct = Request::post("/v1/pair")
+        .header(CONTENT_TYPE, "text/plain")
+        .body(Body::from("{}"))
+        .expect("req");
+    bad_ct.extensions_mut().insert(ConnectInfo(tv_ip));
+    let res = router(state.clone()).oneshot(bad_ct).await.expect("bad ct");
+    assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        body_json(res).await["error"]["code"],
+        "unsupported_media_type"
+    );
+
+    // Legitimate TV start from the same IP still succeeds, and malformed Host
+    // falls back cleanly to relative `/pair` + `/pair?code=...`.
+    let mut legit = Request::post("/v1/pair")
+        .header(HOST, ":::][[")
+        .body(Body::empty())
+        .expect("req");
+    legit.extensions_mut().insert(ConnectInfo(tv_ip));
+    let res = router(state.clone()).oneshot(legit).await.expect("legit");
+    assert_eq!(res.status(), StatusCode::OK);
+    let started = body_json(res).await;
+    let user_code = started["user_code"].as_str().expect("user_code");
+    assert_eq!(started["verify_url"], "/pair");
+    assert_eq!(
+        started["verify_url_complete"],
+        format!("/pair?code={user_code}")
+    );
+
+    // 2. /v1/pair/poll requires application/json and rejects cross-site.
+    let res = router(state.clone())
+        .oneshot(
+            Request::post("/v1/pair/poll")
+                .header(CONTENT_TYPE, "text/plain")
+                .body(Body::from(r#"{"device_code":"abc"}"#))
+                .expect("req"),
+        )
+        .await
+        .expect("poll bad ct");
+    assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        body_json(res).await["error"]["code"],
+        "unsupported_media_type"
+    );
+
+    // 3. Oversized bodies (> 4096 bytes) on /v1/pair and /v1/pair/poll return
+    //    413 Payload Too Large with JSON ErrorEnvelope (not plain text).
+    let oversized = format!(r#"{{"device_code":"{}"}}"#, "x".repeat(5000));
+    for path in ["/v1/pair", "/v1/pair/poll"] {
+        let res = router(state.clone())
+            .oneshot(
+                Request::post(path)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(oversized.clone()))
+                    .expect("req"),
+            )
+            .await
+            .expect("oversize");
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE, "path={path}");
+        assert!(
+            res.headers()[CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("application/json"),
+            "path={path}"
+        );
+        assert_eq!(
+            body_json(res).await["error"]["code"],
+            "payload_too_large",
+            "path={path}"
+        );
+    }
+
+    // 4. Unmatched /v1/* path -> 404 JSON ErrorEnvelope.
+    let r_404 = router(state.clone())
+        .oneshot(
+            Request::get("/v1/does-not-exist")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("404");
+    assert_eq!(r_404.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(r_404).await["error"]["code"], "not_found");
+
+    // 5. Wrong HTTP method on /v1/* -> 405 JSON ErrorEnvelope.
+    for req in [
+        Request::get("/v1/pair").body(Body::empty()).expect("req"),
+        Request::post("/v1/me").body(Body::empty()).expect("req"),
+    ] {
+        let r_405 = router(state.clone()).oneshot(req).await.expect("405");
+        assert_eq!(r_405.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            body_json(r_405).await["error"]["code"],
+            "method_not_allowed"
+        );
     }
 }

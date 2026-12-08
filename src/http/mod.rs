@@ -11,15 +11,16 @@ pub mod web;
 
 use std::convert::Infallible;
 use std::future::{Future, IntoFuture};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
-use axum::http::StatusCode;
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::request::Parts;
+use axum::http::uri::Authority;
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -201,22 +202,153 @@ fn parse_bearer_header(header: &str) -> BearerHeader<'_> {
     BearerHeader::Token(token)
 }
 
-pub fn router(state: AppState) -> Router {
+/// Strictly validate a `Host` header value as an RFC 3986 `Authority`
+/// (host + optional port, no userinfo, no path/query/whitespace).
+pub(super) fn parse_validated_host(raw: &str) -> Option<Authority> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 || trimmed.contains('@') || trimmed.ends_with(':')
+    {
+        return None;
+    }
+    let authority: Authority = trimmed.parse().ok()?;
+    if authority.as_str() != trimmed {
+        return None;
+    }
+    let host = authority.host();
+    if host.is_empty() {
+        return None;
+    }
+    let rest = trimmed.strip_prefix(host)?;
+    if !rest.is_empty() {
+        let port_str = rest.strip_prefix(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        inner.parse::<Ipv6Addr>().ok()?;
+    } else if !host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return None;
+    }
+    Some(authority)
+}
+
+/// Return `true` when browser fetch-metadata or `Origin` headers indicate a
+/// cross-origin request (blocking `no-cors` browser POST self-DoS / login CSRF).
+///
+/// Non-browser clients (`curl`, TV apps) that send neither `Sec-Fetch-Site`
+/// nor `Origin` are unaffected (`false`).
+pub(super) fn is_cross_origin_browser_request(headers: &HeaderMap) -> bool {
+    for val in headers.get_all("sec-fetch-site") {
+        let Ok(raw) = val.to_str() else {
+            return true;
+        };
+        if raw.trim().eq_ignore_ascii_case("cross-site") {
+            return true;
+        }
+    }
+
+    let mut origins = headers.get_all(ORIGIN).iter();
+    if let Some(first) = origins.next() {
+        if origins.next().is_some() {
+            return true;
+        }
+        let Ok(raw_origin) = first.to_str() else {
+            return true;
+        };
+        let Ok(origin_uri) = raw_origin.trim().parse::<Uri>() else {
+            return true;
+        };
+        let default_port = match origin_uri.scheme_str() {
+            Some("http") => 80u16,
+            Some("https") => 443u16,
+            _ => return true,
+        };
+        let Some(origin_auth) = origin_uri.authority() else {
+            return true;
+        };
+        if origin_auth.as_str().contains('@') {
+            return true;
+        }
+        if let Some(pq) = origin_uri.path_and_query()
+            && pq.as_str() != "/"
+        {
+            return true;
+        }
+        let Some(host_auth) = headers
+            .get(HOST)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_validated_host)
+        else {
+            return true;
+        };
+        let origin_port = origin_auth.port_u16().unwrap_or(default_port);
+        let host_port = host_auth.port_u16().unwrap_or(default_port);
+        if !origin_auth.host().eq_ignore_ascii_case(host_auth.host()) || origin_port != host_port {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Return `true` iff the request carries a single `Content-Type` header whose
+/// media type (ignoring optional parameters like `; charset=utf-8`) matches
+/// `expected_media_type` ASCII-case-insensitively.
+pub(super) fn has_content_type(headers: &HeaderMap, expected_media_type: &str) -> bool {
+    let mut vals = headers.get_all(CONTENT_TYPE).iter();
+    let Some(first) = vals.next() else {
+        return false;
+    };
+    if vals.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    let media_type = raw.split(';').next().map(str::trim).unwrap_or("");
+    media_type.eq_ignore_ascii_case(expected_media_type)
+}
+
+fn v1_router() -> Router<AppState> {
     let pair_routes = Router::new()
-        .route("/v1/pair", post(pair::start_pairing))
-        .route("/v1/pair/poll", post(pair::poll_pairing))
+        .route("/pair", post(pair::start_pairing))
+        .route("/pair/poll", post(pair::poll_pairing))
         .layer(DefaultBodyLimit::max(MAX_PAIR_REQUEST_BYTES));
 
     Router::new()
+        .route("/me", get(tv::get_me))
+        .route("/albums", get(tv::get_albums))
+        .route("/slideshow/next", get(tv::get_slideshow_next))
+        .route("/slideshow/prev", get(tv::get_slideshow_prev))
+        .route("/slideshow/peek", get(tv::get_slideshow_peek))
+        .route("/media/{id}/image", get(tv::get_media_image))
+        .merge(pair_routes)
+        .fallback(v1_not_found)
+        .method_not_allowed_fallback(v1_method_not_allowed)
+}
+
+async fn v1_not_found() -> AppError {
+    AppError::NotFound
+}
+
+async fn v1_method_not_allowed() -> AppError {
+    AppError::MethodNotAllowed
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/v1/me", get(tv::get_me))
-        .route("/v1/albums", get(tv::get_albums))
-        .route("/v1/slideshow/next", get(tv::get_slideshow_next))
-        .route("/v1/slideshow/prev", get(tv::get_slideshow_prev))
-        .route("/v1/slideshow/peek", get(tv::get_slideshow_peek))
-        .route("/v1/media/{id}/image", get(tv::get_media_image))
-        .merge(pair_routes)
+        .nest("/v1", v1_router())
         .merge(web::web_router())
         .with_state(state)
 }
@@ -408,5 +540,110 @@ mod tests {
         );
         let oversize = format!("Bearer {}", "x".repeat(MAX_BEARER_TOKEN_LEN + 1));
         assert_eq!(parse_bearer_header(&oversize), BearerHeader::InvalidToken);
+    }
+
+    #[test]
+    fn parse_validated_host_enforces_strict_authority_syntax() {
+        for valid in [
+            "192.168.1.50:8080",
+            "192.168.1.50",
+            "lumen.local:8080",
+            "localhost",
+            "[::1]:8080",
+            "[fe80::1]",
+        ] {
+            assert!(
+                parse_validated_host(valid).is_some(),
+                "expected valid host: {valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            ":::][[",
+            "evil.example/foo@bar",
+            "user@192.168.1.50:8080",
+            "192.168.1.50:99999",
+            "192.168.1.50:",
+            "[not-ipv6]:8080",
+            "..example",
+            "-bad.example",
+            "bad-.example",
+            "bad.example.",
+            &"a".repeat(256),
+        ] {
+            assert!(
+                parse_validated_host(invalid).is_none(),
+                "expected invalid host: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_origin_browser_request_classifies_fetch_metadata_and_origin() {
+        use axum::http::HeaderValue;
+
+        // Non-browser request (no Sec-Fetch-Site, no Origin) is allowed.
+        let empty = HeaderMap::new();
+        assert!(!is_cross_origin_browser_request(&empty));
+
+        // Same-origin fetch metadata + matching Origin/Host is allowed.
+        let mut same = HeaderMap::new();
+        same.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        same.insert(HOST, HeaderValue::from_static("192.168.1.42:8080"));
+        same.insert(ORIGIN, HeaderValue::from_static("http://192.168.1.42:8080"));
+        assert!(!is_cross_origin_browser_request(&same));
+
+        // Default port normalization (http://lumen.local vs lumen.local:80).
+        let mut default_port = HeaderMap::new();
+        default_port.insert(HOST, HeaderValue::from_static("lumen.local:80"));
+        default_port.insert(ORIGIN, HeaderValue::from_static("http://lumen.local"));
+        assert!(!is_cross_origin_browser_request(&default_port));
+
+        // Sec-Fetch-Site: cross-site is rejected even without Origin.
+        let mut cross_sfs = HeaderMap::new();
+        cross_sfs.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(is_cross_origin_browser_request(&cross_sfs));
+
+        // Mismatched Origin host is rejected.
+        let mut bad_host = HeaderMap::new();
+        bad_host.insert(HOST, HeaderValue::from_static("192.168.1.42:8080"));
+        bad_host.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(is_cross_origin_browser_request(&bad_host));
+
+        // Mismatched Origin port on same host is rejected.
+        let mut bad_port = HeaderMap::new();
+        bad_port.insert(HOST, HeaderValue::from_static("192.168.1.42:8080"));
+        bad_port.insert(ORIGIN, HeaderValue::from_static("http://192.168.1.42:3000"));
+        assert!(is_cross_origin_browser_request(&bad_port));
+
+        // Origin: null is rejected.
+        let mut null_origin = HeaderMap::new();
+        null_origin.insert(HOST, HeaderValue::from_static("192.168.1.42:8080"));
+        null_origin.insert(ORIGIN, HeaderValue::from_static("null"));
+        assert!(is_cross_origin_browser_request(&null_origin));
+
+        // Origin without Host is rejected.
+        let mut no_host = HeaderMap::new();
+        no_host.insert(ORIGIN, HeaderValue::from_static("http://192.168.1.42:8080"));
+        assert!(is_cross_origin_browser_request(&no_host));
+    }
+
+    #[test]
+    fn has_content_type_matches_media_type_and_rejects_duplicates() {
+        use axum::http::HeaderValue;
+
+        let mut h = HeaderMap::new();
+        assert!(!has_content_type(&h, "application/json"));
+
+        h.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("Application/JSON; charset=utf-8"),
+        );
+        assert!(has_content_type(&h, "application/json"));
+        assert!(!has_content_type(&h, "application/x-www-form-urlencoded"));
+
+        h.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        assert!(!has_content_type(&h, "application/json"));
     }
 }

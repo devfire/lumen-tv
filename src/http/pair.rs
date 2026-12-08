@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::extract::rejection::BytesRejection;
 use axum::http::header::{CACHE_CONTROL, HOST};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -20,9 +21,10 @@ use crate::db::devices::{
 };
 use crate::error::{AppError, AppResult};
 
-use super::{AppState, PeerIp};
+use super::{
+    AppState, PeerIp, has_content_type, is_cross_origin_browser_request, parse_validated_host,
+};
 
-const MAX_PAIR_BODY_BYTES: usize = 4096;
 const MAX_DEVICE_CODE_LEN: usize = 128;
 /// Maximum `POST /v1/pair` starts per peer IP per sliding window.
 /// Set to 5/min so even continuous flooding from one LAN host creates at most
@@ -276,6 +278,7 @@ struct PairStartResponse {
     device_code: SecretText,
     user_code: String,
     verify_url: String,
+    verify_url_complete: String,
     expires_in: u64,
     interval: u64,
 }
@@ -286,6 +289,7 @@ impl fmt::Debug for PairStartResponse {
             device_code,
             user_code,
             verify_url,
+            verify_url_complete,
             expires_in,
             interval,
         } = self;
@@ -293,6 +297,7 @@ impl fmt::Debug for PairStartResponse {
             .field("device_code", device_code)
             .field("user_code", user_code)
             .field("verify_url", verify_url)
+            .field("verify_url_complete", verify_url_complete)
             .field("expires_in", expires_in)
             .field("interval", interval)
             .finish()
@@ -350,17 +355,35 @@ impl fmt::Debug for PairPollResponse {
     }
 }
 
+fn extract_pair_body(body: Result<Bytes, BytesRejection>) -> AppResult<Bytes> {
+    body.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            AppError::PayloadTooLarge("request body too large".to_string())
+        } else {
+            AppError::BadRequest(rejection.body_text())
+        }
+    })
+}
+
 /// `POST /v1/pair` — begin a TV device-code pairing flow.
 pub async fn start_pairing(
     State(state): State<AppState>,
     PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> AppResult<Response> {
-    if body.len() > MAX_PAIR_BODY_BYTES {
-        return Err(AppError::BadRequest("request body too large".to_string()));
+    if is_cross_origin_browser_request(&headers) {
+        return Err(AppError::Forbidden(
+            "cross-origin request rejected".to_string(),
+        ));
     }
+    let body = extract_pair_body(body)?;
     if !body.is_empty() {
+        if !has_content_type(&headers, "application/json") {
+            return Err(AppError::UnsupportedMediaType(
+                "Content-Type must be application/json".to_string(),
+            ));
+        }
         let _req: PairStartRequest = serde_json::from_slice(&body)
             .map_err(|e| AppError::BadRequest(format!("invalid JSON body: {e}")))?;
     }
@@ -370,11 +393,13 @@ pub async fn start_pairing(
 
     let started = state.db.start_pairing(now_ms, PAIRING_TTL_MS).await?;
     let verify_url = build_verify_url(&headers);
+    let verify_url_complete = format!("{verify_url}?code={}", started.user_code);
 
     let payload = PairStartResponse {
         device_code: started.device_code,
         user_code: started.user_code,
         verify_url,
+        verify_url_complete,
         expires_in: PAIRING_TTL_SECS,
         interval: state.pair_limiter.poll_interval_secs(),
     };
@@ -382,10 +407,22 @@ pub async fn start_pairing(
 }
 
 /// `POST /v1/pair/poll` — poll a pairing using the secret `device_code`.
-pub async fn poll_pairing(State(state): State<AppState>, body: Bytes) -> AppResult<Response> {
-    if body.len() > MAX_PAIR_BODY_BYTES {
-        return Err(AppError::BadRequest("request body too large".to_string()));
+pub async fn poll_pairing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> AppResult<Response> {
+    if is_cross_origin_browser_request(&headers) {
+        return Err(AppError::Forbidden(
+            "cross-origin request rejected".to_string(),
+        ));
     }
+    if !has_content_type(&headers, "application/json") {
+        return Err(AppError::UnsupportedMediaType(
+            "Content-Type must be application/json".to_string(),
+        ));
+    }
+    let body = extract_pair_body(body)?;
     let req: PairPollRequest = serde_json::from_slice(&body)
         .map_err(|e| AppError::BadRequest(format!("invalid JSON body: {e}")))?;
     let code = req.device_code.expose().trim();
@@ -437,7 +474,11 @@ pub async fn poll_pairing(State(state): State<AppState>, body: Bytes) -> AppResu
                 | AppError::Io(_)
                 | AppError::Crypto(_)
                 | AppError::BadRequest(_)
+                | AppError::Forbidden(_)
                 | AppError::Unauthorized(_)
+                | AppError::MethodNotAllowed
+                | AppError::PayloadTooLarge(_)
+                | AppError::UnsupportedMediaType(_)
                 | AppError::NeedsRelink
                 | AppError::SyncConflict
                 | AppError::Cancelled
@@ -459,26 +500,18 @@ fn no_store_json<T: Serialize>(status: StatusCode, body: T) -> Response {
     resp
 }
 
-/// Build the approval URL from a validated `Host` header, or fall back to
-/// `"/pair"` when absent or syntactically unsafe.
+/// Build the approval URL from a strictly validated `Host` header
+/// (`axum::http::uri::Authority`), or fall back to `"/pair"` when absent or
+/// syntactically invalid.
 fn build_verify_url(headers: &HeaderMap) -> String {
-    let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
+    let Some(host) = headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_validated_host)
+    else {
         return "/pair".to_string();
     };
-    let host = host.trim();
-    if is_safe_host_header(host) {
-        format!("http://{host}/pair")
-    } else {
-        "/pair".to_string()
-    }
-}
-
-fn is_safe_host_header(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 255
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    format!("http://{host}/pair")
 }
 
 #[cfg(test)]
@@ -493,8 +526,18 @@ mod tests {
         headers.insert(HOST, HeaderValue::from_static("192.168.1.50:8080"));
         assert_eq!(build_verify_url(&headers), "http://192.168.1.50:8080/pair");
 
-        headers.insert(HOST, HeaderValue::from_static("evil.example/foo@bar"));
-        assert_eq!(build_verify_url(&headers), "/pair");
+        headers.insert(HOST, HeaderValue::from_static("[::1]:8080"));
+        assert_eq!(build_verify_url(&headers), "http://[::1]:8080/pair");
+
+        for bad in [
+            "evil.example/foo@bar",
+            ":::][[",
+            "user@192.168.1.50:8080",
+            "192.168.1.50:99999",
+        ] {
+            headers.insert(HOST, HeaderValue::from_static(bad));
+            assert_eq!(build_verify_url(&headers), "/pair", "host={bad}");
+        }
     }
 
     #[test]
@@ -628,6 +671,7 @@ mod tests {
             device_code: SecretText::new(secret_code),
             user_code: "ABCD-EFGH".to_string(),
             verify_url: "http://localhost:8080/pair".to_string(),
+            verify_url_complete: "http://localhost:8080/pair?code=ABCD-EFGH".to_string(),
             expires_in: 600,
             interval: 5,
         };
