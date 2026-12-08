@@ -4,6 +4,7 @@
 //! `pair approve`, and `serve` (TV API, pairing, image proxy, admin web UI,
 //! periodic background sync worker, and cache janitor).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use lumen_tv::cache::{CacheLock, Clock, PassThroughCache, SystemClock, gc_offlin
 use lumen_tv::config::Config;
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::Db;
+use lumen_tv::db::accounts::AccountStatus;
 use lumen_tv::error::AppError;
 use lumen_tv::http::web::{AdminAuth, GoogleAccountLinker};
 use lumen_tv::http::{AppState, serve};
@@ -156,8 +158,9 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             }
 
             let db = Db::open(&cfg.db_path()).await?;
-            db.migrate().await?;
+            let migrate_res = db.migrate().await;
             db.close().await;
+            migrate_res?;
             println!("database ready: {}", cfg.db_path().display());
             println!(
                 "init OK (bind {}, data dir {})",
@@ -172,10 +175,17 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             // Doctor is strictly read-only and fails closed if the key or DB is absent.
             let key = MasterKey::load(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
             let db = Db::open_read_only(&cfg.db_path()).await?;
-            db.ping().await?;
-            let counts = db.counts().await?;
-            let verified_credentials = db.verify_account_credentials(&key).await?;
+            let inspect_res = async {
+                db.ping().await?;
+                let migrations = db.verify_migrations().await?;
+                let counts = db.counts().await?;
+                let verified_credentials = db.verify_account_credentials(&key).await?;
+                let account_rows = db.list_account_dashboard().await?;
+                Ok::<_, AppError>((migrations, counts, verified_credentials, account_rows))
+            }
+            .await;
             db.close().await;
+            let (migrations, counts, verified_credentials, account_rows) = inspect_res?;
             println!("config OK: {}", config_path.display());
             println!("bind: {}", cfg.server.bind);
             println!(
@@ -186,13 +196,37 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 cfg.cache.max_object_bytes
             );
             println!(
-                "db OK: accounts={} media_items={} devices={} cache_entries={} verified_credentials={}",
+                "db OK: migrations={} accounts={} media_items={} albums={} devices={} cache_entries={} verified_credentials={}",
+                migrations,
                 counts.accounts,
                 counts.media_items,
+                counts.albums,
                 counts.devices,
                 counts.cache_entries,
                 verified_credentials
             );
+            for acct in &account_rows {
+                if acct.status == AccountStatus::NeedsRelink || acct.last_error.is_some() {
+                    let email = acct.email.as_deref().unwrap_or("?");
+                    match &acct.last_error {
+                        Some(err) => println!(
+                            "account warning: id={} email={} status={} sync_status={} last_error={:?}",
+                            acct.id,
+                            email,
+                            acct.status.as_str(),
+                            acct.sync_status,
+                            err
+                        ),
+                        None => println!(
+                            "account warning: id={} email={} status={} sync_status={}",
+                            acct.id,
+                            email,
+                            acct.status.as_str(),
+                            acct.sync_status
+                        ),
+                    }
+                }
+            }
             Ok(())
         }
         Command::Serve => {
@@ -202,76 +236,80 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 cfg.secret_key.as_ref(),
                 &cfg.secret_key_path(),
             )?);
-            let db = Db::open(&cfg.db_path()).await?;
-            db.migrate().await?;
-            let reset_syncing = db.reset_stale_syncing_accounts().await?;
-            if reset_syncing > 0 {
-                tracing::warn!(
-                    reset_accounts = reset_syncing,
-                    "reset stale syncing account status(es) to ok on startup"
+            let db = Db::open_existing(&cfg.db_path()).await?;
+            let serve_res: Result<(), AppError> = async {
+                db.migrate().await?;
+                let reset_syncing = db.reset_stale_syncing_accounts().await?;
+                if reset_syncing > 0 {
+                    tracing::warn!(
+                        reset_accounts = reset_syncing,
+                        "reset stale syncing account status(es) to ok on startup"
+                    );
+                }
+                let auth = GoogleAuth::new()?;
+                let api = GoogleApi::new()?;
+                let origin = Arc::new(GoogleImageOrigin::new(
+                    db.clone(),
+                    Arc::clone(&key),
+                    auth.clone(),
+                    api.clone(),
+                ));
+                let cache_dir = cfg.cache_dir();
+                let _cache_lock = CacheLock::try_shared(&cache_dir)?;
+                let cache =
+                    PassThroughCache::new(db.clone(), origin.clone(), cache_dir, cfg.cache.clone());
+                let syncer = Arc::new(GoogleAccountSyncer::new(
+                    db.clone(),
+                    Arc::clone(&key),
+                    auth.clone(),
+                    api,
+                ));
+                let sync_worker = SyncWorker::new(
+                    db.clone(),
+                    syncer,
+                    Duration::from_secs(cfg.sync.interval_secs),
                 );
-            }
-            let auth = GoogleAuth::new()?;
-            let api = GoogleApi::new()?;
-            let origin = Arc::new(GoogleImageOrigin::new(
-                db.clone(),
-                Arc::clone(&key),
-                auth.clone(),
-                api.clone(),
-            ));
-            let cache_dir = cfg.cache_dir();
-            let _cache_lock = CacheLock::try_shared(&cache_dir)?;
-            let cache =
-                PassThroughCache::new(db.clone(), origin.clone(), cache_dir, cfg.cache.clone());
-            let syncer = Arc::new(GoogleAccountSyncer::new(
-                db.clone(),
-                Arc::clone(&key),
-                auth.clone(),
-                api,
-            ));
-            let sync_worker = SyncWorker::new(
-                db.clone(),
-                syncer,
-                Duration::from_secs(cfg.sync.interval_secs),
-            );
-            sync_worker.start_periodic();
-            sync_worker.start_cache_janitor(cache.clone(), DEFAULT_CACHE_GC_INTERVAL);
+                sync_worker.start_periodic();
+                sync_worker.start_cache_janitor(cache.clone(), DEFAULT_CACHE_GC_INTERVAL);
 
-            let linker = Arc::new(GoogleAccountLinker::new(
-                db.clone(),
-                Arc::clone(&key),
-                auth,
-                Some(origin),
-            ));
-            let mut state = AppState::new(db.clone(), cache)
-                .with_sync_worker(sync_worker)
-                .with_account_linker(linker);
-            if let Some(admin_pw) = cfg.admin_password.clone() {
-                state = state.with_admin_auth(AdminAuth::from_master_key(&key, admin_pw));
-            } else {
-                tracing::warn!(
-                    "LUMEN_ADMIN_PASSWORD is not set; admin web UI is disabled (fail-closed)"
+                let linker = Arc::new(GoogleAccountLinker::new(
+                    db.clone(),
+                    Arc::clone(&key),
+                    auth,
+                    Some(origin),
+                ));
+                let mut state = AppState::new(db.clone(), cache)
+                    .with_sync_worker(sync_worker)
+                    .with_account_linker(linker);
+                if let Some(admin_pw) = cfg.admin_password.clone() {
+                    state = state.with_admin_auth(AdminAuth::from_master_key(&key, admin_pw));
+                } else {
+                    tracing::warn!(
+                        "LUMEN_ADMIN_PASSWORD is not set; admin web UI is disabled (fail-closed)"
+                    );
+                }
+
+                let listener = tokio::net::TcpListener::bind(cfg.server.bind).await?;
+                let local_addr = listener.local_addr()?;
+                tracing::info!(
+                    bind = %local_addr,
+                    sync_interval_secs = cfg.sync.interval_secs,
+                    admin_enabled = cfg.admin_password.is_some(),
+                    "lumen HTTP server listening"
                 );
+
+                let _report = serve(
+                    listener,
+                    state,
+                    shutdown_signal(),
+                    cfg.server.shutdown_drain_timeout(),
+                )
+                .await?;
+                Ok(())
             }
-
-            let listener = tokio::net::TcpListener::bind(cfg.server.bind).await?;
-            let local_addr = listener.local_addr()?;
-            tracing::info!(
-                bind = %local_addr,
-                sync_interval_secs = cfg.sync.interval_secs,
-                admin_enabled = cfg.admin_password.is_some(),
-                "lumen HTTP server listening"
-            );
-
-            let _report = serve(
-                listener,
-                state,
-                shutdown_signal(),
-                cfg.server.shutdown_drain_timeout(),
-            )
-            .await?;
+            .await;
             db.close().await;
-            Ok(())
+            serve_res
         }
         Command::Pair { action } => match action {
             PairCommand::Approve {
@@ -281,26 +319,40 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             } => {
                 let cfg = Config::load(&config_path)?;
                 cfg.validate()?;
-                let db = Db::open(&cfg.db_path()).await?;
-                db.migrate().await?;
-                let target_accounts = if account_ids.is_empty() {
-                    db.list_accounts()
-                        .await?
-                        .into_iter()
-                        .map(|a| a.id)
-                        .collect()
-                } else {
-                    account_ids
-                };
-                let device = db
-                    .approve_pairing(&user_code, &name, &target_accounts, SystemClock.now_ms())
-                    .await?;
-                let linked_accounts = db.device_accounts(device.id).await?.len();
-                println!(
-                    "approved device {:?} (id {}, linked_accounts={})",
-                    device.name, device.id, linked_accounts
-                );
-                Ok(())
+                let db = Db::open_existing(&cfg.db_path()).await?;
+                let res: Result<(), AppError> = async {
+                    db.migrate().await?;
+                    let accounts = db.list_accounts().await?;
+                    let target_accounts = if account_ids.is_empty() {
+                        accounts.into_iter().map(|a| a.id).collect()
+                    } else {
+                        let valid_ids: HashSet<i64> = accounts.iter().map(|a| a.id).collect();
+                        let unknown: Vec<String> = account_ids
+                            .iter()
+                            .filter(|id| !valid_ids.contains(id))
+                            .map(ToString::to_string)
+                            .collect();
+                        if !unknown.is_empty() {
+                            return Err(AppError::BadRequest(format!(
+                                "unknown --account-id value(s): {}",
+                                unknown.join(", ")
+                            )));
+                        }
+                        account_ids
+                    };
+                    let device = db
+                        .approve_pairing(&user_code, &name, &target_accounts, SystemClock.now_ms())
+                        .await?;
+                    let linked_accounts = db.device_accounts(device.id).await?.len();
+                    println!(
+                        "approved device {:?} (id {}, linked_accounts={})",
+                        device.name, device.id, linked_accounts
+                    );
+                    Ok(())
+                }
+                .await;
+                db.close().await;
+                res
             }
         },
         Command::Google { action } => match action {
@@ -313,98 +365,113 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 let cfg = Config::load(&config_path)?;
                 cfg.validate()?;
                 let key = MasterKey::load(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
-                let db = Db::open(&cfg.db_path()).await?;
-                db.migrate().await?;
+                let db = Db::open_existing(&cfg.db_path()).await?;
+                let res: Result<(), AppError> = async {
+                    db.migrate().await?;
 
-                let auth = GoogleAuth::new()?;
-                let account = link_google_account(&db, &key, &auth, &oauth_token).await?;
-                let email = account.email.as_deref().unwrap_or("?");
-                println!("linked Google account: {email} (account id {})", account.id);
-                Ok(())
+                    let auth = GoogleAuth::new()?;
+                    let account = link_google_account(&db, &key, &auth, &oauth_token).await?;
+                    let email = account.email.as_deref().unwrap_or("?");
+                    println!("linked Google account: {email} (account id {})", account.id);
+                    Ok(())
+                }
+                .await;
+                db.close().await;
+                res
             }
             GoogleCommand::Sync { account_id } => {
                 let cfg = Config::load(&config_path)?;
                 cfg.validate()?;
                 let key = MasterKey::load(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
-                let db = Db::open(&cfg.db_path()).await?;
-                db.migrate().await?;
+                let db = Db::open_existing(&cfg.db_path()).await?;
+                let res: Result<(), AppError> = async {
+                    db.migrate().await?;
 
-                let accounts = db.list_accounts().await?;
-                let accounts: Vec<_> = accounts
-                    .into_iter()
-                    .filter(|a| account_id.is_none_or(|want| a.id == want))
-                    .collect();
-                if accounts.is_empty() {
-                    return Err(AppError::BadRequest(
-                        "no linked Google account to sync (run `lumen google link` first)"
-                            .to_string(),
-                    ));
-                }
+                    let accounts = db.list_accounts().await?;
+                    let accounts: Vec<_> = accounts
+                        .into_iter()
+                        .filter(|a| account_id.is_none_or(|want| a.id == want))
+                        .collect();
+                    if accounts.is_empty() {
+                        return Err(AppError::BadRequest(
+                            "no linked Google account to sync (run `lumen google link` first)"
+                                .to_string(),
+                        ));
+                    }
 
-                let auth = GoogleAuth::new()?;
-                let api = GoogleApi::new()?;
-                let mut failures = 0usize;
-                for account in &accounts {
-                    let email = account.email.as_deref().unwrap_or("?");
-                    let result = sync_account_lifecycle(&db, account.id, &key, |creds| {
-                        let auth = auth.clone();
-                        let api = &api;
-                        let db = &db;
-                        let account_id = account.id;
-                        async move {
-                            let account_auth = AccountAuth::new(
-                                auth,
-                                creds.email,
-                                creds.master_token,
-                                creds.android_id,
-                            );
-                            let source = GoogleLibrary::new(api, &account_auth);
-                            sync_account(db, &source, account_id).await
-                        }
-                    })
-                    .await;
-                    match result {
-                        Ok(report) => {
-                            println!(
-                                "synced {email}: pages={} items={} items_skipped={} deletions={} state={}",
-                                report.pages,
-                                report.items,
-                                report.items_skipped,
-                                report.deletions,
-                                report.state
-                            );
-                        }
-                        Err(e) => {
-                            failures += 1;
-                            eprintln!("sync failed for {email}: {e}");
+                    let auth = GoogleAuth::new()?;
+                    let api = GoogleApi::new()?;
+                    let mut failures = 0usize;
+                    for account in &accounts {
+                        let email = account.email.as_deref().unwrap_or("?");
+                        let result = sync_account_lifecycle(&db, account.id, &key, |creds| {
+                            let auth = auth.clone();
+                            let api = &api;
+                            let db = &db;
+                            let account_id = account.id;
+                            async move {
+                                let account_auth = AccountAuth::new(
+                                    auth,
+                                    creds.email,
+                                    creds.master_token,
+                                    creds.android_id,
+                                );
+                                let source = GoogleLibrary::new(api, &account_auth);
+                                sync_account(db, &source, account_id).await
+                            }
+                        })
+                        .await;
+                        match result {
+                            Ok(report) => {
+                                println!(
+                                    "synced {email}: pages={} items={} items_skipped={} deletions={} state={}",
+                                    report.pages,
+                                    report.items,
+                                    report.items_skipped,
+                                    report.deletions,
+                                    report.state
+                                );
+                            }
+                            Err(e) => {
+                                failures += 1;
+                                eprintln!("sync failed for {email}: {e}");
+                            }
                         }
                     }
+                    if failures > 0 {
+                        return Err(AppError::Upstream(format!(
+                            "{failures} account(s) failed to sync"
+                        )));
+                    }
+                    Ok(())
                 }
-                if failures > 0 {
-                    return Err(AppError::Upstream(format!(
-                        "{failures} account(s) failed to sync"
-                    )));
-                }
-                Ok(())
+                .await;
+                db.close().await;
+                res
             }
         },
         Command::Cache { action } => match action {
             CacheCommand::Gc => {
                 let cfg = Config::load(&config_path)?;
                 cfg.validate()?;
-                let db = Db::open(&cfg.db_path()).await?;
-                db.migrate().await?;
-                let report = gc_offline(&db, &cfg.cache_dir(), &cfg.cache, &SystemClock).await?;
-                println!(
-                    "cache gc OK: expired={} missing_file={} lru_evicted={} orphans={} freed_bytes={} remaining_bytes={}",
-                    report.expired_removed,
-                    report.missing_file_removed,
-                    report.lru_evicted,
-                    report.orphans_removed,
-                    report.bytes_freed,
-                    report.bytes_remaining
-                );
-                Ok(())
+                let db = Db::open_existing(&cfg.db_path()).await?;
+                let res: Result<(), AppError> = async {
+                    db.migrate().await?;
+                    let report = gc_offline(&db, &cfg.cache_dir(), &cfg.cache, &SystemClock).await?;
+                    println!(
+                        "cache gc OK: expired={} missing_file={} lru_evicted={} orphans={} freed_bytes={} remaining_bytes={}",
+                        report.expired_removed,
+                        report.missing_file_removed,
+                        report.lru_evicted,
+                        report.orphans_removed,
+                        report.bytes_freed,
+                        report.bytes_remaining
+                    );
+                    Ok(())
+                }
+                .await;
+                db.close().await;
+                res
             }
         },
     }

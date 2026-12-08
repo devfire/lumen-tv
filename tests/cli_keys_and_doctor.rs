@@ -313,3 +313,264 @@ fn doctor_and_init_fail_on_unreadable_config_instead_of_using_defaults() {
     std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))
         .expect("restore permissions");
 }
+
+#[test]
+fn pair_approve_and_cache_gc_fail_closed_without_creating_files_when_uninitialized() {
+    for (label, args) in [
+        ("pair-approve", vec!["pair", "approve", "ABCD-EFGH"]),
+        ("cache-gc", vec!["cache", "gc"]),
+    ] {
+        let dir = TestDir::new(label);
+        let config_path = dir.path().join("config.toml");
+        let data_dir = dir.path().join("data");
+
+        let out = lumen_cmd(&config_path, &data_dir)
+            .args(&args)
+            .output()
+            .expect("run subcommand");
+        assert!(
+            !out.status.success(),
+            "`lumen {}` must fail closed when uninitialized; stdout={} stderr={}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !data_dir.exists(),
+            "`lumen {}` must not create data_dir",
+            args.join(" ")
+        );
+        assert!(
+            !data_dir.join("lumen.db").exists(),
+            "`lumen {}` must not create lumen.db",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn operational_commands_fail_closed_when_env_key_set_but_db_missing() {
+    let key = MasterKey::generate().expect("key");
+    let key_b64 = key.to_base64();
+    for (label, args) in [
+        ("serve-no-db", vec!["serve"]),
+        ("sync-no-db", vec!["google", "sync"]),
+        (
+            "link-no-db",
+            vec!["google", "link", "--oauth-token", "dummy-cookie"],
+        ),
+    ] {
+        let dir = TestDir::new(label);
+        let config_path = dir.path().join("config.toml");
+        let data_dir = dir.path().join("data");
+
+        let out = lumen_cmd(&config_path, &data_dir)
+            .env("LUMEN_SECRET_KEY", key_b64.expose())
+            .args(&args)
+            .output()
+            .expect("run subcommand");
+        assert!(
+            !out.status.success(),
+            "`lumen {}` must fail closed when lumen.db is missing",
+            args.join(" ")
+        );
+        assert!(
+            !data_dir.exists(),
+            "`lumen {}` must not create data_dir when db is missing",
+            args.join(" ")
+        );
+    }
+}
+
+#[tokio::test]
+async fn pair_approve_rejects_unknown_account_id_with_bad_request() {
+    use lumen_tv::db::devices::PAIRING_TTL_MS;
+
+    let dir = TestDir::new("pair-unknown-acct");
+    let config_path = dir.path().join("config.toml");
+    let data_dir = dir.path().join("data");
+
+    let init = lumen_cmd(&config_path, &data_dir)
+        .arg("init")
+        .output()
+        .expect("run init");
+    assert!(init.status.success());
+
+    let db = Db::open_existing(&data_dir.join("lumen.db"))
+        .await
+        .expect("open db");
+    let now_ms = lumen_tv::db::now_ms();
+    let started = db
+        .start_pairing(now_ms, PAIRING_TTL_MS)
+        .await
+        .expect("start pairing");
+    db.close().await;
+
+    let out = lumen_cmd(&config_path, &data_dir)
+        .args([
+            "pair",
+            "approve",
+            &started.user_code,
+            "--name",
+            "Kitchen TV",
+            "--account-id",
+            "999",
+        ])
+        .output()
+        .expect("run pair approve");
+    assert!(
+        !out.status.success(),
+        "pair approve with unknown account id must fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("bad request") && stderr.contains("999"),
+        "expected clear bad request error mentioning 999, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("FOREIGN KEY"),
+        "must not leak raw SQLite FK error: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_fails_on_pending_migrations_without_mutating_db() {
+    let dir = TestDir::new("doctor-pending-mig");
+    let config_path = dir.path().join("config.toml");
+    let data_dir = dir.path().join("data");
+
+    let init = lumen_cmd(&config_path, &data_dir)
+        .arg("init")
+        .output()
+        .expect("run init");
+    assert!(init.status.success());
+
+    // Remove the latest migration row from _sqlx_migrations to simulate an older schema.
+    let db_path = data_dir.join("lumen.db");
+    let db = Db::open_existing(&db_path).await.expect("open db");
+    sqlx::query(
+        "DELETE FROM _sqlx_migrations WHERE version = (SELECT MAX(version) FROM _sqlx_migrations)",
+    )
+    .execute(db.pool())
+    .await
+    .expect("remove latest migration row");
+    db.close().await;
+
+    let bytes_before = std::fs::read(&db_path).expect("read db before");
+    let out = lumen_cmd(&config_path, &data_dir)
+        .arg("doctor")
+        .output()
+        .expect("run doctor");
+    assert!(
+        !out.status.success(),
+        "doctor must fail when migrations are pending"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stdout.contains("db OK"), "stdout must not claim db OK");
+    assert!(
+        stderr.contains("pending migration"),
+        "stderr must report pending migration(s), got: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&db_path).expect("read db after"),
+        bytes_before,
+        "doctor must not mutate lumen.db"
+    );
+}
+
+#[tokio::test]
+async fn doctor_reports_albums_excludes_pending_devices_and_warns_unhealthy_accounts() {
+    use lumen_tv::db::devices::PAIRING_TTL_MS;
+
+    let dir = TestDir::new("doctor-health");
+    let config_path = dir.path().join("config.toml");
+    let data_dir = dir.path().join("data");
+
+    let init = lumen_cmd(&config_path, &data_dir)
+        .arg("init")
+        .output()
+        .expect("run init");
+    assert!(init.status.success());
+
+    let key = MasterKey::load(None, &data_dir.join("secret.key")).expect("load key");
+    let db = Db::open_existing(&data_dir.join("lumen.db"))
+        .await
+        .expect("open db");
+    let acct = db
+        .upsert_google_account(
+            &key,
+            "broken@example.com",
+            &SecretText::new("master-token-value"),
+            "0123456789abcdef",
+        )
+        .await
+        .expect("upsert account");
+
+    sqlx::query("UPDATE accounts SET status = 'needs_relink' WHERE id = ?")
+        .bind(acct.id)
+        .execute(db.pool())
+        .await
+        .expect("mark needs_relink");
+    sqlx::query(
+        "UPDATE sync_state SET status = 'ready', last_error = 'upstream 401 token revoked' \
+         WHERE account_id = ?",
+    )
+    .bind(acct.id)
+    .execute(db.pool())
+    .await
+    .expect("seed sync_state error");
+    sqlx::query(
+        "INSERT INTO albums (account_id, provider_key, title, item_count, collection_type, \
+                             sync_generation, created_at, updated_at) \
+         VALUES (?, 'ALB1', 'Vacation', 5, 1, 1, 1, 1)",
+    )
+    .bind(acct.id)
+    .execute(db.pool())
+    .await
+    .expect("seed album");
+
+    // 1 claimed device + 1 unclaimed pending placeholder -> doctor should report devices=1.
+    db.create_device_direct("Living Room TV", &[acct.id], 1_000)
+        .await
+        .expect("create claimed device");
+    let started = db
+        .start_pairing(1_000, PAIRING_TTL_MS)
+        .await
+        .expect("start pairing");
+    db.approve_pairing(&started.user_code, "Pending TV", &[acct.id], 1_500)
+        .await
+        .expect("approve pending");
+    db.close().await;
+
+    let out = lumen_cmd(&config_path, &data_dir)
+        .arg("doctor")
+        .output()
+        .expect("run doctor");
+    assert!(
+        out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("albums=1"),
+        "expected albums=1 in: {stdout}"
+    );
+    assert!(
+        stdout.contains("devices=1"),
+        "expected devices=1 (excluding pending:%) in: {stdout}"
+    );
+    assert!(
+        stdout.contains("account warning:"),
+        "expected account warning in: {stdout}"
+    );
+    assert!(
+        stdout.contains("status=needs_relink"),
+        "expected needs_relink status in: {stdout}"
+    );
+    assert!(
+        stdout.contains("upstream 401 token revoked"),
+        "expected last_error in: {stdout}"
+    );
+}

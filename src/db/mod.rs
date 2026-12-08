@@ -6,13 +6,17 @@
 //! can interleave at await points but never race a second writer. WAL mode
 //! still lets the OS page cache serve reads efficiently from that connection.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
 use crate::error::{AppError, AppResult};
+
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 pub mod accounts;
 pub mod albums;
@@ -44,6 +48,32 @@ impl Db {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        Ok(Self { pool })
+    }
+
+    /// Open an existing SQLite database in read-write mode without creating
+    /// parent directories or a missing database file.
+    pub async fn open_existing(path: &Path) -> AppResult<Self> {
+        match tokio::fs::metadata(path).await {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AppError::config(format!(
+                    "database not found at {} (run `lumen init` first)",
+                    path.display()
+                )));
+            }
+            Err(err) => return Err(AppError::Io(err)),
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
@@ -94,8 +124,61 @@ impl Db {
     }
 
     pub async fn migrate(&self) -> AppResult<()> {
-        sqlx::migrate!("./migrations").run(&self.pool).await?;
+        MIGRATOR.run(&self.pool).await?;
         Ok(())
+    }
+
+    /// Read-only verification that `_sqlx_migrations` exists, has no failed
+    /// migrations, and includes every migration compiled into this binary.
+    /// Returns the number of applied migrations.
+    pub async fn verify_migrations(&self) -> AppResult<usize> {
+        let has_table: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        if has_table.is_none() {
+            return Err(AppError::config(
+                "database schema is uninitialized (missing _sqlx_migrations; run `lumen init` first)",
+            ));
+        }
+
+        let rows =
+            sqlx::query("SELECT version, success FROM _sqlx_migrations ORDER BY version ASC")
+                .fetch_all(&self.pool)
+                .await?;
+
+        let mut applied = HashSet::with_capacity(rows.len());
+        for row in rows {
+            let version: i64 = row.try_get("version")?;
+            let success: bool = row.try_get("success")?;
+            if !success {
+                return Err(AppError::config(format!(
+                    "database has incomplete/failed migration version {version}"
+                )));
+            }
+            applied.insert(version);
+        }
+
+        let mut pending = Vec::new();
+        for migration in MIGRATOR.iter() {
+            if migration.migration_type.is_down_migration() {
+                continue;
+            }
+            if !applied.contains(&migration.version) {
+                pending.push(format!("{} ({})", migration.version, migration.description));
+            }
+        }
+
+        if !pending.is_empty() {
+            return Err(AppError::config(format!(
+                "database has {} pending migration(s): {} (run `lumen init` or `lumen serve` to migrate)",
+                pending.len(),
+                pending.join(", ")
+            )));
+        }
+
+        Ok(applied.len())
     }
 
     pub async fn close(&self) {
@@ -135,7 +218,8 @@ impl Db {
             "SELECT \
                (SELECT COUNT(*) FROM accounts) AS accounts, \
                (SELECT COUNT(*) FROM media_items) AS media_items, \
-               (SELECT COUNT(*) FROM devices) AS devices, \
+               (SELECT COUNT(*) FROM albums) AS albums, \
+               (SELECT COUNT(*) FROM devices WHERE token_hash NOT LIKE 'pending:%') AS devices, \
                (SELECT COUNT(*) FROM cache_entries) AS cache_entries",
         )
         .fetch_one(&self.pool)
@@ -143,6 +227,7 @@ impl Db {
         Ok(DbCounts {
             accounts: row.try_get("accounts")?,
             media_items: row.try_get("media_items")?,
+            albums: row.try_get("albums")?,
             devices: row.try_get("devices")?,
             cache_entries: row.try_get("cache_entries")?,
         })
@@ -181,6 +266,7 @@ impl ReadTx<'_> {
 pub struct DbCounts {
     pub accounts: i64,
     pub media_items: i64,
+    pub albums: i64,
     pub devices: i64,
     pub cache_entries: i64,
 }
@@ -261,6 +347,148 @@ mod tests {
         fn drop(&mut self) {
             drop(std::fs::remove_dir_all(&self.0));
         }
+    }
+
+    #[tokio::test]
+    async fn open_existing_fails_when_missing_and_creates_nothing() {
+        let dir = TestDir::new("existing-missing");
+        let nested = dir.path().join("missing");
+        let db_path = nested.join("lumen.db");
+
+        let err = Db::open_existing(&db_path)
+            .await
+            .err()
+            .expect("missing db must fail");
+        assert!(
+            matches!(err, AppError::Config(_)),
+            "expected config error, got {err:?}"
+        );
+        assert!(!db_path.exists());
+        assert!(!nested.exists());
+    }
+
+    #[tokio::test]
+    async fn open_existing_opens_migrated_db_read_write() {
+        let dir = TestDir::new("existing-rw");
+        let db_path = dir.path().join("lumen.db");
+
+        let init_db = Db::open(&db_path).await.expect("open init");
+        init_db.migrate().await.expect("migrate");
+        init_db.close().await;
+
+        let rw = Db::open_existing(&db_path).await.expect("open existing");
+        sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'rw@example.com', 1)",
+        )
+        .execute(rw.pool())
+        .await
+        .expect("write must succeed");
+        assert_eq!(rw.counts().await.expect("counts").accounts, 1);
+        rw.close().await;
+    }
+
+    #[tokio::test]
+    async fn verify_migrations_checks_table_pending_and_failed_rows() {
+        let db = Db::open_in_memory().await.expect("open");
+
+        // Uninitialized DB has no _sqlx_migrations table.
+        let err = db
+            .verify_migrations()
+            .await
+            .expect_err("uninitialized db must fail");
+        assert!(matches!(err, AppError::Config(_)));
+        assert!(err.to_string().contains("_sqlx_migrations"));
+
+        // Apply all migrations -> passes.
+        db.migrate().await.expect("migrate");
+        let applied = db.verify_migrations().await.expect("fully migrated");
+        let expected = MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .count();
+        assert_eq!(applied, expected);
+
+        // Simulate an outdated DB by deleting the latest migration row.
+        let latest_version = MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .map(|m| m.version)
+            .max()
+            .expect("at least one migration");
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = ?")
+            .bind(latest_version)
+            .execute(db.pool())
+            .await
+            .expect("delete latest migration row");
+        let err = db
+            .verify_migrations()
+            .await
+            .expect_err("pending migration must fail");
+        assert!(matches!(err, AppError::Config(_)));
+        assert!(err.to_string().contains("pending migration"));
+
+        // Simulate a failed/incomplete migration row.
+        sqlx::query("UPDATE _sqlx_migrations SET success = 0 WHERE version = (SELECT MIN(version) FROM _sqlx_migrations)")
+            .execute(db.pool())
+            .await
+            .expect("mark failed");
+        let err = db
+            .verify_migrations()
+            .await
+            .expect_err("failed migration must fail");
+        assert!(matches!(err, AppError::Config(_)));
+        assert!(err.to_string().contains("incomplete/failed"));
+
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn counts_excludes_pending_devices_and_includes_albums() {
+        use crate::db::devices::PAIRING_TTL_MS;
+
+        let db = Db::open_in_memory().await.expect("open");
+        db.migrate().await.expect("migrate");
+
+        let acct_id = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'c@example.com', 1)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("account")
+        .last_insert_rowid();
+
+        sqlx::query(
+            "INSERT INTO albums (account_id, provider_key, title, item_count, collection_type, \
+                                 sync_generation, created_at, updated_at) \
+             VALUES (?, 'ALB1', 'Summer', 3, 1, 1, 1, 1)",
+        )
+        .bind(acct_id)
+        .execute(db.pool())
+        .await
+        .expect("album");
+
+        // One claimed TV device.
+        db.create_device_direct("Living Room TV", &[acct_id], 1_000)
+            .await
+            .expect("claimed device");
+
+        // One approved-but-unclaimed pending pairing placeholder (token_hash LIKE 'pending:%').
+        let started = db
+            .start_pairing(1_000, PAIRING_TTL_MS)
+            .await
+            .expect("start pairing");
+        db.approve_pairing(&started.user_code, "Bedroom TV", &[acct_id], 1_500)
+            .await
+            .expect("approve pairing");
+
+        let counts = db.counts().await.expect("counts");
+        assert_eq!(counts.accounts, 1);
+        assert_eq!(counts.albums, 1);
+        assert_eq!(
+            counts.devices, 1,
+            "unclaimed pending:% device placeholder must not be counted"
+        );
+        db.close().await;
     }
 
     #[tokio::test]
