@@ -98,20 +98,29 @@ impl From<CacheError> for AppError {
 pub(super) enum SharedFetchError {
     NotFound,
     NeedsRelink,
+    /// Permanent origin rejection (oversized object or disallowed Content-Type);
+    /// negatively cached for `neg_ttl_secs` and does not fall back to stale.
+    OriginRejected(String),
     OriginTransient(String),
     Internal(String),
 }
 
 impl SharedFetchError {
     pub(super) fn allows_stale_fallback(&self) -> bool {
-        matches!(self, Self::OriginTransient(_))
+        match self {
+            Self::OriginTransient(_) => true,
+            Self::NotFound
+            | Self::NeedsRelink
+            | Self::OriginRejected(_)
+            | Self::Internal(_) => false,
+        }
     }
 
     pub(super) fn into_cache_error(self) -> CacheError {
         match self {
             Self::NotFound => CacheError::NotFound,
             Self::NeedsRelink => CacheError::NeedsRelink,
-            Self::OriginTransient(msg) => CacheError::Upstream(msg),
+            Self::OriginRejected(msg) | Self::OriginTransient(msg) => CacheError::Upstream(msg),
             Self::Internal(msg) => CacheError::Internal(msg),
         }
     }

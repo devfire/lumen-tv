@@ -2,8 +2,10 @@
 //!
 //! Design (PLAN.md):
 //! - Key = `sha256(account_id|provider|provider_key|content_version|bucket)`.
-//! - Committed files live at `<cache_dir>/ab/cd/<key>.jpg`; metadata lives in
-//!   SQLite `cache_entries` (`path IS NULL` marks a negative 404 entry).
+//! - Committed files live at `<cache_dir>/ab/cd/<key>-<etag>.jpg`
+//!   (content-addressed by representation ETag so concurrent refreshes never
+//!   overwrite an active reader's bytes); metadata lives in SQLite
+//!   `cache_entries` (`path IS NULL` marks a negative entry).
 //! - Single-flight per key: the first caller spawns a **cache-owned** task
 //!   (not tied to any request future, so client disconnects never cancel the
 //!   download) that streams origin bytes through [`CappedWriter`] into a temp
@@ -19,13 +21,15 @@
 mod fetch;
 mod gc;
 mod inner;
+mod lock;
 mod paths;
 mod types;
 
 #[cfg(test)]
 mod tests;
 
-pub use gc::{GcReport, gc_offline};
+pub use gc::{GcReport, OFFLINE_ORPHAN_GRACE, gc_offline};
+pub use lock::CacheLock;
 pub use paths::cache_key;
 pub use types::{CacheDrainReport, CacheError, CacheHit, CacheStatus, Clock, SystemClock};
 
@@ -41,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::CacheConfig;
 use crate::db::Db;
-use crate::db::cache::CacheEntry;
+use crate::db::cache::{CacheEntry, NegativeKind};
 use crate::error::AppResult;
 use crate::providers::{ImageOrigin, MediaRef, SizeBucket};
 
@@ -81,6 +85,21 @@ impl PassThroughCache {
         config: CacheConfig,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let dir_lock = if cache_dir.is_dir() {
+            match CacheLock::try_shared(&cache_dir) {
+                Ok(lock) => Some(lock),
+                Err(err) => {
+                    tracing::warn!(
+                        cache_dir = %cache_dir.display(),
+                        error = %err,
+                        "could not acquire shared cache directory lock"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Self {
             inner: Arc::new(Inner {
                 db,
@@ -93,6 +112,7 @@ impl PassThroughCache {
                 shutdown_token: CancellationToken::new(),
                 tasks: Mutex::new(JoinSet::new()),
                 panicked_tasks: AtomicUsize::new(0),
+                _dir_lock: dir_lock,
             }),
         }
     }
@@ -125,9 +145,17 @@ impl PassThroughCache {
             let age_ms = now.saturating_sub(entry.fetched_at);
             match entry.path.as_deref() {
                 None => {
-                    // Negative (404) entry.
+                    // Negative entry (404 or permanent origin rejection).
                     if neg_ttl_ms > 0 && age_ms < neg_ttl_ms {
-                        return Err(CacheError::NotFound);
+                        return Err(match entry.negative_kind.unwrap_or(NegativeKind::NotFound) {
+                            NegativeKind::NotFound => CacheError::NotFound,
+                            NegativeKind::TooLarge => CacheError::Upstream(
+                                "origin image exceeded max size (cached)".to_string(),
+                            ),
+                            NegativeKind::InvalidContentType => CacheError::Upstream(
+                                "origin returned disallowed content-type (cached)".to_string(),
+                            ),
+                        });
                     }
                 }
                 Some(rel_path) => {
@@ -135,14 +163,33 @@ impl PassThroughCache {
                         Ok(p) => p,
                         Err(err) => {
                             tracing::warn!(key = %key, error = %err, "deleting corrupt cache entry path");
-                            self.inner.db.delete_cache_entry(&key).await?;
+                            let _ = self
+                                .inner
+                                .db
+                                .delete_cache_entry_if_unchanged(
+                                    &key,
+                                    entry.fetched_at,
+                                    entry.last_access,
+                                    Some(rel_path),
+                                )
+                                .await?;
                             return self.fetch_and_finish(item, bucket, &key, None).await;
                         }
                     };
                     let exists = tokio::fs::try_exists(&full_path).await.unwrap_or(false);
                     if !exists {
-                        // DB row with missing file => treat as MISS, clean row.
-                        self.inner.db.delete_cache_entry(&key).await?;
+                        // DB row with missing file => treat as MISS, clean row
+                        // conditionally so a concurrent refresh is never clobbered.
+                        let _ = self
+                            .inner
+                            .db
+                            .delete_cache_entry_if_unchanged(
+                                &key,
+                                entry.fetched_at,
+                                entry.last_access,
+                                Some(rel_path),
+                            )
+                            .await?;
                     } else if age_ms < ttl_ms {
                         self.maybe_touch(&entry, now).await;
                         return Ok(CacheHit {
@@ -432,6 +479,7 @@ impl PassThroughCache {
             self.inner.clock.as_ref(),
             &active_keys,
             Some(&self.inner.in_flight),
+            None,
         )
         .await
     }

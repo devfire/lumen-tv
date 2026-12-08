@@ -14,6 +14,7 @@ use crate::config::CacheConfig;
 use crate::db::Db;
 use crate::providers::ImageOrigin;
 
+use super::lock::CacheLock;
 use super::types::{CacheDrainReport, Clock, CommittedObject, SharedFetchError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,10 @@ pub(super) struct Inner {
     pub(super) tasks: Mutex<JoinSet<TaskKind>>,
     /// Total panics observed across background cache tasks.
     pub(super) panicked_tasks: AtomicUsize,
+    /// Shared advisory lock on `<cache_dir>/.lumen-cache.lock`, held for the
+    /// lifetime of this cache so offline `lumen cache gc` refuses to race a
+    /// running server.
+    pub(super) _dir_lock: Option<CacheLock>,
 }
 
 impl Inner {

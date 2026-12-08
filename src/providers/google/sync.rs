@@ -117,6 +117,7 @@ fn status_after_sync_error(
         | AppError::BadRequest(_)
         | AppError::Unauthorized
         | AppError::NotFound
+        | AppError::CacheLocked
         | AppError::PairingExpired
         | AppError::PairingLocked
         | AppError::PairingAlreadyApproved

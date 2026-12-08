@@ -278,8 +278,12 @@ pub async fn get_media_image(
         return build_not_modified(&hit);
     }
 
-    // Open the committed file for streaming. If GC unlinked the path in the
-    // narrow window between get_or_fetch and open, refetch once cleanly.
+    // Open the committed content-addressed file (`<key>-<etag>.jpg`) for
+    // streaming. Because the path commits to both `content_type` and raw bytes,
+    // a concurrent refresh with a different representation writes to a distinct
+    // path and can never mismatch this hit's ETag/Content-Type. If refresh or
+    // GC unlinked the old path between `get_or_fetch` and `open`, refetch once
+    // cleanly so headers and body both describe the new representation.
     let file = match File::open(&hit.path).await {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {

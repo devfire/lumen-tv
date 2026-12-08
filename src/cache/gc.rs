@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::config::CacheConfig;
 use crate::crypto::is_sha256_hex;
@@ -12,8 +13,14 @@ use crate::error::{AppError, AppResult};
 
 use super::TMP_DIR_NAME;
 use super::inner::InFlightMap;
+use super::lock::CacheLock;
 use super::paths::{resolve_entry_path, secs_to_ms};
 use super::types::Clock;
+
+/// Minimum filesystem modification age before offline `lumen cache gc` will
+/// reap an orphan or `.tmp` file (defense-in-depth alongside [`CacheLock`] in
+/// case advisory locks are unsupported on the filesystem).
+pub const OFFLINE_ORPHAN_GRACE: Duration = Duration::from_secs(3600);
 
 /// Summary returned by [`crate::cache::PassThroughCache::gc`] and [`gc_offline`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -28,14 +35,39 @@ pub struct GcReport {
 
 /// Run cache garbage collection without constructing an origin (used by
 /// `lumen cache gc` CLI).
+///
+/// Acquires an exclusive advisory lock on `<cache_dir>/.lumen-cache.lock`
+/// (refusing to race a running `lumen serve`) and only reaps orphan/temp files
+/// whose modification time is older than [`OFFLINE_ORPHAN_GRACE`].
 pub async fn gc_offline(
     db: &Db,
     cache_dir: &Path,
     config: &CacheConfig,
     clock: &dyn Clock,
 ) -> AppResult<GcReport> {
+    let lock = if cache_dir.is_dir() {
+        let lock_dir = cache_dir.to_path_buf();
+        let acquired = tokio::task::spawn_blocking(move || CacheLock::try_exclusive(&lock_dir))
+            .await
+            .map_err(|e| AppError::Internal(format!("cache lock task failed: {e}")))??;
+        Some(acquired)
+    } else {
+        None
+    };
+
     let empty = HashSet::new();
-    gc_impl(db, cache_dir, config, clock, &empty, None).await
+    let report = gc_impl(
+        db,
+        cache_dir,
+        config,
+        clock,
+        &empty,
+        None,
+        Some(OFFLINE_ORPHAN_GRACE),
+    )
+    .await?;
+    drop(lock);
+    Ok(report)
 }
 
 pub(super) async fn gc_impl(
@@ -45,43 +77,140 @@ pub(super) async fn gc_impl(
     clock: &dyn Clock,
     active_keys: &HashSet<String>,
     in_flight: Option<&InFlightMap>,
+    orphan_min_age: Option<Duration>,
+) -> AppResult<GcReport> {
+    let entries = db.list_cache_entries_lru().await?;
+    gc_with_snapshot(
+        db,
+        cache_dir,
+        config,
+        clock,
+        entries,
+        active_keys,
+        in_flight,
+        orphan_min_age,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn gc_with_snapshot(
+    db: &Db,
+    cache_dir: &Path,
+    config: &CacheConfig,
+    clock: &dyn Clock,
+    entries: Vec<CacheEntry>,
+    active_keys: &HashSet<String>,
+    in_flight: Option<&InFlightMap>,
+    orphan_min_age: Option<Duration>,
 ) -> AppResult<GcReport> {
     let now = clock.now_ms();
     let max_age_ms = secs_to_ms(config.ttl_secs).saturating_add(secs_to_ms(config.grace_secs));
     let neg_ttl_ms = secs_to_ms(config.neg_ttl_secs);
 
-    let entries = db.list_cache_entries_lru().await?;
     let mut report = GcReport::default();
     let mut surviving: Vec<(CacheEntry, PathBuf, u64)> = Vec::new();
+    let mut live_paths: HashSet<PathBuf> = HashSet::new();
     let mut total_bytes: u64 = 0;
 
-    // Pass 1: remove expired entries and rows whose file vanished.
+    // Pass 1: remove expired entries and rows whose file vanished. Every delete
+    // re-checks `in_flight` and uses a conditional DELETE so a concurrent
+    // refresh can never have its new row or file deleted by a stale snapshot.
     for entry in entries {
         let age_ms = now.saturating_sub(entry.fetched_at);
+        let key_busy =
+            active_keys.contains(&entry.key) || is_key_in_flight(in_flight, &entry.key);
         match entry.path.as_deref() {
             None => {
-                if age_ms >= neg_ttl_ms {
-                    db.delete_cache_entry(&entry.key).await?;
+                if age_ms >= neg_ttl_ms
+                    && !key_busy
+                    && db
+                        .delete_cache_entry_if_unchanged(
+                            &entry.key,
+                            entry.fetched_at,
+                            entry.last_access,
+                            None,
+                        )
+                        .await?
+                {
                     report.expired_removed += 1;
                 }
             }
             Some(rel_path) => {
                 let Ok(full_path) = resolve_entry_path(cache_dir, rel_path) else {
-                    db.delete_cache_entry(&entry.key).await?;
-                    report.missing_file_removed += 1;
+                    if !key_busy {
+                        if db
+                            .delete_cache_entry_if_unchanged(
+                                &entry.key,
+                                entry.fetched_at,
+                                entry.last_access,
+                                Some(rel_path),
+                            )
+                            .await?
+                        {
+                            report.missing_file_removed += 1;
+                        } else {
+                            account_for_current_entry(
+                                db,
+                                cache_dir,
+                                &entry.key,
+                                &mut total_bytes,
+                                &mut live_paths,
+                            )
+                            .await?;
+                        }
+                    }
                     continue;
                 };
                 if !tokio::fs::try_exists(&full_path).await.unwrap_or(false) {
-                    db.delete_cache_entry(&entry.key).await?;
-                    report.missing_file_removed += 1;
+                    if !key_busy {
+                        if db
+                            .delete_cache_entry_if_unchanged(
+                                &entry.key,
+                                entry.fetched_at,
+                                entry.last_access,
+                                Some(rel_path),
+                            )
+                            .await?
+                        {
+                            report.missing_file_removed += 1;
+                        } else {
+                            account_for_current_entry(
+                                db,
+                                cache_dir,
+                                &entry.key,
+                                &mut total_bytes,
+                                &mut live_paths,
+                            )
+                            .await?;
+                        }
+                    }
                     continue;
                 }
                 let bytes = u64::try_from(entry.bytes).unwrap_or(0);
-                if age_ms >= max_age_ms && !active_keys.contains(&entry.key) {
-                    db.delete_cache_entry(&entry.key).await?;
-                    remove_file_if_exists(&full_path).await;
-                    report.expired_removed += 1;
-                    report.bytes_freed = report.bytes_freed.saturating_add(bytes);
+                if age_ms >= max_age_ms && !key_busy {
+                    if db
+                        .delete_cache_entry_if_unchanged(
+                            &entry.key,
+                            entry.fetched_at,
+                            entry.last_access,
+                            Some(rel_path),
+                        )
+                        .await?
+                    {
+                        remove_file_if_exists(&full_path).await;
+                        report.expired_removed += 1;
+                        report.bytes_freed = report.bytes_freed.saturating_add(bytes);
+                    } else {
+                        account_for_current_entry(
+                            db,
+                            cache_dir,
+                            &entry.key,
+                            &mut total_bytes,
+                            &mut live_paths,
+                        )
+                        .await?;
+                    }
                 } else {
                     total_bytes = total_bytes.saturating_add(bytes);
                     surviving.push((entry, full_path, bytes));
@@ -91,21 +220,43 @@ pub(super) async fn gc_impl(
     }
 
     // Pass 2: LRU-evict surviving entries while over max_bytes.
-    let mut live_paths: HashSet<PathBuf> = HashSet::with_capacity(surviving.len());
+    live_paths.reserve(surviving.len());
     for (entry, full_path, bytes) in surviving {
-        if total_bytes > config.max_bytes && !active_keys.contains(&entry.key) {
-            db.delete_cache_entry(&entry.key).await?;
-            remove_file_if_exists(&full_path).await;
-            total_bytes = total_bytes.saturating_sub(bytes);
-            report.lru_evicted += 1;
-            report.bytes_freed = report.bytes_freed.saturating_add(bytes);
+        let key_busy =
+            active_keys.contains(&entry.key) || is_key_in_flight(in_flight, &entry.key);
+        if total_bytes > config.max_bytes && !key_busy {
+            if db
+                .delete_cache_entry_if_unchanged(
+                    &entry.key,
+                    entry.fetched_at,
+                    entry.last_access,
+                    entry.path.as_deref(),
+                )
+                .await?
+            {
+                remove_file_if_exists(&full_path).await;
+                total_bytes = total_bytes.saturating_sub(bytes);
+                report.lru_evicted += 1;
+                report.bytes_freed = report.bytes_freed.saturating_add(bytes);
+            } else {
+                total_bytes = total_bytes.saturating_sub(bytes);
+                account_for_current_entry(
+                    db,
+                    cache_dir,
+                    &entry.key,
+                    &mut total_bytes,
+                    &mut live_paths,
+                )
+                .await?;
+            }
         } else {
             live_paths.insert(full_path);
         }
     }
 
-    // Pass 3: reap orphan committed files (crash between rename & DB insert)
-    // and leftover temp files under `<cache_dir>/.tmp`.
+    // Pass 3: reap orphan committed files (crash between rename & DB insert,
+    // or superseded content-addressed files) and leftover temp files under
+    // `<cache_dir>/.tmp`.
     let scan_dir = cache_dir.to_path_buf();
     let disk_files = tokio::task::spawn_blocking(move || scan_cache_files(&scan_dir))
         .await
@@ -123,15 +274,36 @@ pub(super) async fn gc_impl(
                 continue;
             }
             // Re-check DB before unlinking committed-looking files so a
-            // download that finished concurrently during GC is never reaped.
-            if !candidate.is_temp && db.get_cache_entry(k).await?.is_some() {
+            // download that finished concurrently during GC is never reaped,
+            // while superseded content-addressed files for the same key are
+            // still recognized as orphans.
+            if !candidate.is_temp
+                && let Some(entry) = db.get_cache_entry(k).await?
+                && let Some(rel) = entry.path.as_deref()
+                && resolve_entry_path(cache_dir, rel).ok().as_deref()
+                    == Some(candidate.path.as_path())
+            {
                 continue;
             }
         }
-        let size = tokio::fs::metadata(&candidate.path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let meta = match tokio::fs::metadata(&candidate.path).await {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                tracing::warn!(
+                    path = %candidate.path.display(),
+                    error = %err,
+                    "skipping cache orphan candidate after metadata error"
+                );
+                continue;
+            }
+        };
+        if let Some(min_age) = orphan_min_age
+            && !is_older_than_grace(&meta, now, min_age)
+        {
+            continue;
+        }
+        let size = meta.len();
         if remove_file_if_exists(&candidate.path).await {
             report.orphans_removed += 1;
             report.bytes_freed = report.bytes_freed.saturating_add(size);
@@ -140,6 +312,43 @@ pub(super) async fn gc_impl(
 
     report.bytes_remaining = total_bytes;
     Ok(report)
+}
+
+/// When a conditional delete observes that an entry changed concurrently (e.g.
+/// a refresh replaced the row with a new content-addressed path), preserve the
+/// refreshed row's byte accounting and protect its file from Pass 3.
+async fn account_for_current_entry(
+    db: &Db,
+    cache_dir: &Path,
+    key: &str,
+    total_bytes: &mut u64,
+    live_paths: &mut HashSet<PathBuf>,
+) -> AppResult<()> {
+    if let Some(current) = db.get_cache_entry(key).await?
+        && let Some(cur_rel) = current.path.as_deref()
+        && let Ok(cur_path) = resolve_entry_path(cache_dir, cur_rel)
+    {
+        *total_bytes = total_bytes.saturating_add(u64::try_from(current.bytes).unwrap_or(0));
+        live_paths.insert(cur_path);
+    }
+    Ok(())
+}
+
+fn is_older_than_grace(meta: &std::fs::Metadata, now_ms: i64, min_age: Duration) -> bool {
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH) else {
+        return true;
+    };
+    let Ok(mtime_ms) = i64::try_from(since_epoch.as_millis()) else {
+        return false;
+    };
+    if mtime_ms > now_ms {
+        return false;
+    }
+    let min_age_ms = i64::try_from(min_age.as_millis()).unwrap_or(i64::MAX);
+    now_ms.saturating_sub(mtime_ms) >= min_age_ms
 }
 
 fn is_key_in_flight(in_flight: Option<&InFlightMap>, key: &str) -> bool {
@@ -195,11 +404,7 @@ pub(super) fn scan_cache_files(cache_dir: &Path) -> Vec<DiskCandidate> {
             for file in files.flatten() {
                 let fpath = file.path();
                 if fpath.is_file() {
-                    let associated_key = fpath
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .filter(|s| is_sha256_hex(s))
-                        .map(str::to_string);
+                    let associated_key = extract_committed_key(&fpath);
                     out.push(DiskCandidate {
                         path: fpath,
                         associated_key,
@@ -210,6 +415,16 @@ pub(super) fn scan_cache_files(cache_dir: &Path) -> Vec<DiskCandidate> {
         }
     }
     out
+}
+
+/// Extract `<key>` from content-addressed `<key>-<etag>.jpg` or legacy `<key>.jpg`.
+fn extract_committed_key(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    if is_sha256_hex(stem) {
+        return Some(stem.to_string());
+    }
+    let (key, etag) = stem.split_once('-')?;
+    (is_sha256_hex(key) && is_sha256_hex(etag)).then(|| key.to_string())
 }
 
 /// Extract `<key>` from `tmp-<key>-<nonce>.part`.

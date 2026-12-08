@@ -912,6 +912,7 @@ async fn post_link(
                 | AppError::Unauthorized
                 | AppError::NotFound
                 | AppError::SyncConflict
+                | AppError::CacheLocked
                 | AppError::PairingExpired
                 | AppError::PairingLocked
                 | AppError::PairingAlreadyApproved
@@ -1092,6 +1093,7 @@ async fn post_pair(
                 | AppError::Unauthorized
                 | AppError::NeedsRelink
                 | AppError::SyncConflict
+                | AppError::CacheLocked
                 | AppError::RateLimited { .. }
                 | AppError::Upstream(_)
                 | AppError::Internal(_) => {

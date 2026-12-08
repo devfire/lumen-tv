@@ -1340,3 +1340,98 @@ async fn serve_shutdown_deadline_truncates_stuck_fetch_without_hanging() {
     // Abort the test client task (the server already dropped the connection).
     img_req.abort();
 }
+
+#[tokio::test]
+async fn oversized_and_invalid_content_type_responses_are_negatively_cached_as_502() {
+    let (db, _acct, media_id, auth) = seed_db_with_photo(false).await;
+    let dir = TestDir::new("http-neg-permanent");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(FakeOrigin::new(vec![
+        FakeReply::Error(OriginError::TooLarge { max_bytes: 65536 }),
+        FakeReply::Error(OriginError::InvalidContentType("text/html".into())),
+        FakeReply::Bytes {
+            bytes: b"ok-after-neg-ttl".to_vec(),
+            content_type: "image/jpeg".to_string(),
+        },
+    ]));
+    let cache = PassThroughCache::with_clock(
+        db.clone(),
+        origin.clone(),
+        dir.path().to_path_buf(),
+        test_cache_config(),
+        clock.clone(),
+    );
+    let state = AppState::new(db, cache);
+
+    // 1. Oversized item at 1080p -> 502 upstream_error, negatively cached.
+    let uri_1080 = format!("/v1/media/{media_id}/image?size=1080p");
+    let res1 = router(state.clone())
+        .oneshot(
+            Request::get(&uri_1080)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(res1.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(body_json(res1).await["error"]["code"], "upstream_error");
+    assert_eq!(origin.calls(), 1);
+
+    // Repeat within neg_ttl (30s): still 502 without hitting origin again.
+    clock.advance_secs(10);
+    let res2 = router(state.clone())
+        .oneshot(
+            Request::get(&uri_1080)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(res2.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(body_json(res2).await["error"]["code"], "upstream_error");
+    assert_eq!(origin.calls(), 1);
+
+    // 2. Invalid content-type at 720p -> 502 upstream_error, negatively cached.
+    let uri_720 = format!("/v1/media/{media_id}/image?size=720p");
+    let res3 = router(state.clone())
+        .oneshot(
+            Request::get(&uri_720)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(res3.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(body_json(res3).await["error"]["code"], "upstream_error");
+    assert_eq!(origin.calls(), 2);
+
+    let res4 = router(state.clone())
+        .oneshot(
+            Request::get(&uri_720)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(res4.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(origin.calls(), 2);
+
+    // 3. Past neg_ttl -> retries origin and serves 200 OK.
+    clock.advance_secs(31);
+    let res5 = router(state)
+        .oneshot(
+            Request::get(&uri_1080)
+                .header(AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(res5.status(), StatusCode::OK);
+    assert_eq!(body_bytes(res5).await, b"ok-after-neg-ttl");
+    assert_eq!(origin.calls(), 3);
+}

@@ -330,7 +330,9 @@ async fn rename_error_cleans_up_temp_file_asynchronously() {
         PassThroughCache::with_clock(db, origin, dir.path().to_path_buf(), test_config(), clock);
     let item = media(acct, "RENAME_FAIL");
     let key = cache_key(&item, SizeBucket::P1080);
-    let rel = rel_path_for_key(&key).expect("rel");
+    let content_sha = crate::crypto::sha256_hex(b"valid-image-bytes");
+    let etag = representation_etag("image/jpeg", &content_sha);
+    let rel = rel_path_for_object(&key, &etag).expect("rel");
     let final_path = dir.path().join(rel);
     // Place a non-empty directory at `final_path` so `tokio::fs::rename` fails.
     std::fs::create_dir_all(final_path.join("blocker")).expect("mkdir blocker");

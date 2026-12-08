@@ -25,17 +25,28 @@ pub fn cache_key(item: &MediaRef, bucket: SizeBucket) -> String {
     sha256_hex(raw.as_bytes())
 }
 
-/// Relative storage path `<ab>/<cd>/<key>.jpg` for a validated 64-hex key.
-pub(super) fn rel_path_for_key(key: &str) -> Result<String, CacheError> {
+/// Relative content-addressed storage path `<ab>/<cd>/<key>-<etag>.jpg` for a
+/// validated 64-hex cache key and representation ETag.
+///
+/// Including `etag` (which hashes both `content_type` and raw image bytes)
+/// makes committed files immutable: a concurrent TTL refresh with different
+/// bytes or Content-Type writes to a distinct path and can never overwrite the
+/// file an active reader is about to open with headers from the previous row.
+pub(super) fn rel_path_for_object(key: &str, etag: &str) -> Result<String, CacheError> {
     if !is_sha256_hex(key) {
         return Err(CacheError::Internal(
             "cache key is not a 64-char lowercase hex sha256".to_string(),
         ));
     }
+    if !is_sha256_hex(etag) {
+        return Err(CacheError::Internal(
+            "cache etag is not a 64-char lowercase hex sha256".to_string(),
+        ));
+    }
     let (Some(p1), Some(p2)) = (key.get(0..2), key.get(2..4)) else {
         return Err(CacheError::Internal("cache key too short".to_string()));
     };
-    Ok(format!("{p1}/{p2}/{key}.jpg"))
+    Ok(format!("{p1}/{p2}/{key}-{etag}.jpg"))
 }
 
 /// Join a relative path stored in SQLite onto `cache_dir`, rejecting any

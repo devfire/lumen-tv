@@ -13,9 +13,12 @@ use crate::config::CacheConfig;
 use crate::db::Db;
 use crate::providers::{FetchMeta, ImageOrigin, ProviderKind};
 
-use super::gc::scan_cache_files;
-use super::paths::{rel_path_for_key, resolve_entry_path};
-use super::{CacheError, CacheStatus, Clock, PassThroughCache, TMP_DIR_NAME, cache_key};
+use super::gc::{gc_impl, gc_with_snapshot, scan_cache_files};
+use super::paths::{rel_path_for_object, representation_etag, resolve_entry_path};
+use super::{
+    CacheError, CacheLock, CacheStatus, Clock, OFFLINE_ORPHAN_GRACE, PassThroughCache,
+    TMP_DIR_NAME, cache_key, gc_offline,
+};
 use crate::providers::{MediaRef, OriginError, SizeBucket};
 
 mod concurrency;

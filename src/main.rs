@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use lumen_tv::cache::{Clock, PassThroughCache, SystemClock, gc_offline};
+use lumen_tv::cache::{CacheLock, Clock, PassThroughCache, SystemClock, gc_offline};
 use lumen_tv::config::Config;
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::Db;
@@ -197,10 +197,12 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 auth.clone(),
                 api.clone(),
             ));
+            let cache_dir = cfg.cache_dir();
+            let _cache_lock = CacheLock::try_shared(&cache_dir)?;
             let cache = PassThroughCache::new(
                 db.clone(),
                 origin.clone(),
-                cfg.cache_dir(),
+                cache_dir,
                 cfg.cache.clone(),
             );
             let syncer = Arc::new(GoogleAccountSyncer::new(

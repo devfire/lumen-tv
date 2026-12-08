@@ -8,14 +8,14 @@ use std::task::{Context, Poll};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use crate::db::cache::CacheEntry;
+use crate::db::cache::{CacheEntry, NegativeKind};
 use crate::providers::{MediaRef, OriginError, SizeBucket, validate_image_content_type};
 
 use super::TMP_DIR_NAME;
 use super::gc::remove_file_if_exists;
 use super::inner::InFlightResult;
 use super::inner::Inner;
-use super::paths::{rel_path_for_key, representation_etag, resolve_entry_path};
+use super::paths::{rel_path_for_object, representation_etag, resolve_entry_path};
 use super::types::{CommittedObject, SharedFetchError};
 
 pub(super) async fn download_and_commit(
@@ -24,10 +24,6 @@ pub(super) async fn download_and_commit(
     bucket: SizeBucket,
     key: &str,
 ) -> InFlightResult {
-    let rel_path = rel_path_for_key(key).map_err(|e| SharedFetchError::Internal(e.to_string()))?;
-    let final_path = resolve_entry_path(&inner.cache_dir, &rel_path)
-        .map_err(|e| SharedFetchError::Internal(e.to_string()))?;
-
     let tmp_dir = inner.cache_dir.join(TMP_DIR_NAME);
     tokio::fs::create_dir_all(&tmp_dir)
         .await
@@ -36,51 +32,85 @@ pub(super) async fn download_and_commit(
     let tmp_path = tmp_dir.join(unique_tmp_name(key)?);
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
-    let (bytes_written, content_type, etag) =
-        match stream_and_commit_tmp(inner, item, bucket, key, &tmp_path, &final_path).await {
-            Ok(committed) => {
-                // File is now at `final_path`; disarm the temp cleanup guard.
-                tmp_guard.disarm();
-                committed
-            }
-            Err(err) => {
-                // Clean up the uncommitted temp file asynchronously on all error
-                // paths so `TempFileGuard::drop` only fires on panics/aborts.
-                remove_file_if_exists(&tmp_path).await;
-                tmp_guard.disarm();
-                return Err(err);
-            }
-        };
+    let committed = match stream_and_commit_tmp(inner, item, bucket, key, &tmp_path).await {
+        Ok(committed) => {
+            // File is now at `committed.final_path`; disarm the temp cleanup guard.
+            tmp_guard.disarm();
+            committed
+        }
+        Err(err) => {
+            // Clean up the uncommitted temp file asynchronously on all error
+            // paths so `TempFileGuard::drop` only fires on panics/aborts.
+            remove_file_if_exists(&tmp_path).await;
+            tmp_guard.disarm();
+            return Err(err);
+        }
+    };
+
+    // Remember any previous committed path for this key before replacing the
+    // DB row so we can clean up the superseded content-addressed file after
+    // commit (and avoid deleting a still-referenced file if upsert fails).
+    let previous_rel_path = inner
+        .db
+        .get_cache_entry(key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|e| e.path);
 
     let now = inner.clock.now_ms();
     let entry = CacheEntry {
         key: key.to_string(),
         account_id: Some(item.account_id),
-        path: Some(rel_path),
-        bytes: i64::try_from(bytes_written).unwrap_or(i64::MAX),
-        content_type: Some(content_type.clone()),
-        etag: Some(etag.clone()),
+        path: Some(committed.rel_path.clone()),
+        bytes: i64::try_from(committed.bytes_written).unwrap_or(i64::MAX),
+        content_type: Some(committed.content_type.clone()),
+        etag: Some(committed.etag.clone()),
+        negative_kind: None,
         fetched_at: now,
         last_access: now,
     };
     if let Err(db_err) = inner.db.upsert_cache_entry(&entry).await {
-        // If DB write fails, leave cleanup best-effort (or janitor reaps orphan).
-        remove_file_if_exists(&final_path).await;
+        // Only remove the new file if no existing DB row points to the same
+        // content-addressed path (identical bytes + content-type).
+        if previous_rel_path.as_deref() != Some(committed.rel_path.as_str()) {
+            remove_file_if_exists(&committed.final_path).await;
+        }
         return Err(SharedFetchError::Internal(format!(
             "record cache entry in db: {db_err}"
         )));
     }
 
+    // Best-effort cleanup of a superseded content-addressed file. Any reader
+    // that already opened the old fd continues reading it undisturbed; any
+    // reader that opens after unlink gets ENOENT and retries cleanly on the
+    // new entry.
+    if let Some(old_rel) = previous_rel_path
+        && old_rel != committed.rel_path
+        && let Ok(old_path) = resolve_entry_path(&inner.cache_dir, &old_rel)
+    {
+        remove_file_if_exists(&old_path).await;
+    }
+
     Ok(CommittedObject {
-        path: final_path,
-        content_type,
-        bytes: bytes_written,
-        etag,
+        path: committed.final_path,
+        content_type: committed.content_type,
+        bytes: committed.bytes_written,
+        etag: committed.etag,
     })
 }
 
+struct StagedCommit {
+    rel_path: String,
+    final_path: PathBuf,
+    bytes_written: u64,
+    content_type: String,
+    etag: String,
+}
+
 /// Streams origin bytes into `tmp_path`, validates size and content-type,
-/// flushes, and atomically renames `tmp_path` onto `final_path`.
+/// flushes and fsyncs the temp file, atomically renames it onto its
+/// content-addressed path, and fsyncs the shard directory.
 ///
 /// The caller owns async removal of `tmp_path` whenever this returns `Err`.
 async fn stream_and_commit_tmp(
@@ -89,8 +119,7 @@ async fn stream_and_commit_tmp(
     bucket: SizeBucket,
     key: &str,
     tmp_path: &Path,
-    final_path: &Path,
-) -> Result<(u64, String, String), SharedFetchError> {
+) -> Result<StagedCommit, SharedFetchError> {
     let file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -110,36 +139,45 @@ async fn stream_and_commit_tmp(
         Ok(meta) => meta,
         Err(OriginError::NotFound) => {
             drop(writer);
-            // Record negative cache entry and remove any stale copy on disk.
-            if inner.config.neg_ttl_secs > 0 {
-                let now = inner.clock.now_ms();
-                if let Err(db_err) = inner
-                    .db
-                    .upsert_negative_cache_entry(key, item.account_id, now)
-                    .await
-                {
-                    tracing::warn!(key = %key, error = %db_err, "failed recording negative cache entry");
-                }
-            }
-            remove_file_if_exists(final_path).await;
+            record_negative_and_remove_stale(inner, key, item.account_id, NegativeKind::NotFound)
+                .await;
             return Err(SharedFetchError::NotFound);
         }
         Err(OriginError::NeedsRelink) => {
             return Err(SharedFetchError::NeedsRelink);
         }
         Err(OriginError::TooLarge { max_bytes }) => {
-            return Err(SharedFetchError::OriginTransient(format!(
+            drop(writer);
+            record_negative_and_remove_stale(inner, key, item.account_id, NegativeKind::TooLarge)
+                .await;
+            return Err(SharedFetchError::OriginRejected(format!(
                 "origin image exceeded max size ({max_bytes} bytes)"
             )));
         }
         Err(OriginError::InvalidContentType(ct)) => {
-            return Err(SharedFetchError::OriginTransient(format!(
+            drop(writer);
+            record_negative_and_remove_stale(
+                inner,
+                key,
+                item.account_id,
+                NegativeKind::InvalidContentType,
+            )
+            .await;
+            return Err(SharedFetchError::OriginRejected(format!(
                 "origin returned disallowed content-type: {ct}"
             )));
         }
         Err(OriginError::Upstream(msg)) => {
             if writer.exceeded {
-                return Err(SharedFetchError::OriginTransient(format!(
+                drop(writer);
+                record_negative_and_remove_stale(
+                    inner,
+                    key,
+                    item.account_id,
+                    NegativeKind::TooLarge,
+                )
+                .await;
+                return Err(SharedFetchError::OriginRejected(format!(
                     "origin image exceeded max size ({max_bytes} bytes)"
                 )));
             }
@@ -149,7 +187,9 @@ async fn stream_and_commit_tmp(
 
     // Defense-in-depth validation on the cache side regardless of origin impl.
     if writer.exceeded || writer.written > max_bytes {
-        return Err(SharedFetchError::OriginTransient(format!(
+        drop(writer);
+        record_negative_and_remove_stale(inner, key, item.account_id, NegativeKind::TooLarge).await;
+        return Err(SharedFetchError::OriginRejected(format!(
             "origin image exceeded max size ({max_bytes} bytes)"
         )));
     }
@@ -158,15 +198,36 @@ async fn stream_and_commit_tmp(
             "origin returned empty image body".to_string(),
         ));
     }
-    let content_type = validate_image_content_type(Some(&meta.content_type))
-        .map_err(|err| SharedFetchError::OriginTransient(err.to_string()))?;
+    let content_type = match validate_image_content_type(Some(&meta.content_type)) {
+        Ok(ct) => ct,
+        Err(err) => {
+            drop(writer);
+            record_negative_and_remove_stale(
+                inner,
+                key,
+                item.account_id,
+                NegativeKind::InvalidContentType,
+            )
+            .await;
+            return Err(SharedFetchError::OriginRejected(err.to_string()));
+        }
+    };
 
     writer
         .flush()
         .await
         .map_err(|e| SharedFetchError::Internal(format!("flush temp file: {e}")))?;
-    let (bytes_written, content_sha256) = writer.finish();
+    let (file, bytes_written, content_sha256) = writer.into_parts();
+    file.sync_all()
+        .await
+        .map_err(|e| SharedFetchError::Internal(format!("fsync temp file: {e}")))?;
+    drop(file);
+
     let etag = representation_etag(&content_type, &content_sha256);
+    let rel_path = rel_path_for_object(key, &etag)
+        .map_err(|e| SharedFetchError::Internal(e.to_string()))?;
+    let final_path = resolve_entry_path(&inner.cache_dir, &rel_path)
+        .map_err(|e| SharedFetchError::Internal(e.to_string()))?;
 
     if let Some(parent) = final_path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -174,11 +235,95 @@ async fn stream_and_commit_tmp(
             .map_err(|e| SharedFetchError::Internal(format!("create cache shard dir: {e}")))?;
     }
 
-    tokio::fs::rename(tmp_path, final_path)
+    tokio::fs::rename(tmp_path, &final_path)
         .await
         .map_err(|e| SharedFetchError::Internal(format!("commit cache file rename: {e}")))?;
 
-    Ok((bytes_written, content_type, etag))
+    if let Some(parent) = final_path.parent() {
+        sync_dir_best_effort(parent).await;
+    }
+
+    Ok(StagedCommit {
+        rel_path,
+        final_path,
+        bytes_written,
+        content_type,
+        etag,
+    })
+}
+
+async fn record_negative_and_remove_stale(
+    inner: &Inner,
+    key: &str,
+    account_id: i64,
+    kind: NegativeKind,
+) {
+    let previous_rel_path = inner
+        .db
+        .get_cache_entry(key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|e| e.path);
+
+    if inner.config.neg_ttl_secs > 0 {
+        let now = inner.clock.now_ms();
+        if let Err(db_err) = inner
+            .db
+            .upsert_negative_cache_entry(key, account_id, kind, now)
+            .await
+        {
+            tracing::warn!(
+                key = %key,
+                kind = kind.as_str(),
+                error = %db_err,
+                "failed recording negative cache entry"
+            );
+        }
+    }
+
+    if let Some(old_rel) = previous_rel_path
+        && let Ok(old_path) = resolve_entry_path(&inner.cache_dir, &old_rel)
+    {
+        remove_file_if_exists(&old_path).await;
+    }
+}
+
+/// Persist the shard directory entry after `rename` on Unix filesystems.
+/// Silently tolerates filesystems that reject directory fsync (e.g. FAT/exFAT).
+async fn sync_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
+    {
+        match tokio::fs::File::open(dir).await {
+            Ok(dir_file) => {
+                if let Err(err) = dir_file.sync_all().await
+                    && !matches!(
+                        err.kind(),
+                        io::ErrorKind::InvalidInput
+                            | io::ErrorKind::Unsupported
+                            | io::ErrorKind::PermissionDenied
+                    )
+                {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        error = %err,
+                        "failed fsyncing cache shard directory after rename"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    dir = %dir.display(),
+                    error = %err,
+                    "could not open cache shard directory for fsync"
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
 }
 
 fn unique_tmp_name(key: &str) -> Result<String, SharedFetchError> {
@@ -211,11 +356,12 @@ impl<W> CappedWriter<W> {
         }
     }
 
-    /// Consume the writer (closing `inner`) and return `(bytes_written, sha256_hex)`.
-    fn finish(self) -> (u64, String) {
+    /// Consume the writer and return `(inner, bytes_written, sha256_hex)` so
+    /// the caller can `sync_all()` the file handle before closing and renaming.
+    fn into_parts(self) -> (W, u64, String) {
         let digest = self.hasher.finalize();
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        (self.written, hex)
+        (self.inner, self.written, hex)
     }
 }
 

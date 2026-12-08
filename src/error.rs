@@ -47,6 +47,14 @@ pub enum AppError {
     #[error("sync conflict: account state changed concurrently")]
     SyncConflict,
 
+    /// The cache directory is locked by another process (e.g. `lumen serve`
+    /// while `lumen cache gc` is invoked, or two concurrent `lumen cache gc`
+    /// runs).
+    #[error(
+        "cache directory is locked by another lumen process (stop `lumen serve` or let the built-in janitor run)"
+    )]
+    CacheLocked,
+
     #[error("pairing code has expired")]
     PairingExpired,
 
@@ -83,6 +91,7 @@ impl AppError {
             Self::NotFound => "not_found",
             Self::NeedsRelink => "needs_relink",
             Self::SyncConflict => "sync_conflict",
+            Self::CacheLocked => "cache_locked",
             Self::PairingExpired => "pairing_expired",
             Self::PairingLocked => "pairing_locked",
             Self::PairingAlreadyApproved => "pairing_already_approved",
@@ -97,9 +106,10 @@ impl AppError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::NotFound => StatusCode::NOT_FOUND,
-            Self::NeedsRelink | Self::SyncConflict | Self::PairingAlreadyApproved => {
-                StatusCode::CONFLICT
-            }
+            Self::NeedsRelink
+            | Self::SyncConflict
+            | Self::CacheLocked
+            | Self::PairingAlreadyApproved => StatusCode::CONFLICT,
             Self::PairingExpired | Self::PairingLocked => StatusCode::GONE,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Upstream(_) => StatusCode::BAD_GATEWAY,
@@ -152,6 +162,7 @@ impl IntoResponse for AppError {
             | Self::NotFound
             | Self::NeedsRelink
             | Self::SyncConflict
+            | Self::CacheLocked
             | Self::PairingExpired
             | Self::PairingLocked
             | Self::PairingAlreadyApproved

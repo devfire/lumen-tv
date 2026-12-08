@@ -360,6 +360,7 @@ pub async fn poll_pairing(
                 | AppError::Unauthorized
                 | AppError::NeedsRelink
                 | AppError::SyncConflict
+                | AppError::CacheLocked
                 | AppError::PairingAlreadyApproved
                 | AppError::RateLimited { .. }
                 | AppError::Upstream(_)
