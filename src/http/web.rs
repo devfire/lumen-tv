@@ -859,14 +859,34 @@ async fn post_link(
     match linker.link_google(&token).await {
         Ok(account) => {
             tracing::info!(account_id = account.id, "linked Google account via admin web UI");
-            if let Some(worker) = &state.sync_worker
-                && let Err(err) = worker.trigger_account(account.id).await
-            {
-                tracing::warn!(
-                    account_id = account.id,
-                    error = %err,
-                    "failed to trigger initial sync after web link"
-                );
+            if let Some(worker) = &state.sync_worker {
+                match worker.trigger_account_after_relink(account.id).await {
+                    Ok(TriggerOutcome::Started) => {}
+                    Ok(TriggerOutcome::Queued) => {
+                        tracing::info!(
+                            account_id = account.id,
+                            "queued post-relink sync behind in-flight account sync"
+                        );
+                    }
+                    Ok(
+                        outcome @ (TriggerOutcome::AlreadyRunning
+                        | TriggerOutcome::Busy
+                        | TriggerOutcome::ShuttingDown),
+                    ) => {
+                        tracing::info!(
+                            account_id = account.id,
+                            ?outcome,
+                            "post-link sync was not started immediately"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            account_id = account.id,
+                            error = %err,
+                            "failed to trigger initial sync after web link"
+                        );
+                    }
+                }
             }
             redirect_see_other("/?msg=account_linked")
         }
@@ -891,6 +911,7 @@ async fn post_link(
                 | AppError::Crypto(_)
                 | AppError::Unauthorized
                 | AppError::NotFound
+                | AppError::SyncConflict
                 | AppError::PairingExpired
                 | AppError::PairingLocked
                 | AppError::PairingAlreadyApproved
@@ -1070,6 +1091,7 @@ async fn post_pair(
                 | AppError::Crypto(_)
                 | AppError::Unauthorized
                 | AppError::NeedsRelink
+                | AppError::SyncConflict
                 | AppError::RateLimited { .. }
                 | AppError::Upstream(_)
                 | AppError::Internal(_) => {
@@ -1136,7 +1158,9 @@ async fn post_sync(
                 return plain_error(StatusCode::BAD_REQUEST, "invalid account_id");
             };
             match worker.trigger_account(account_id).await {
-                Ok(TriggerOutcome::Started) => redirect_see_other("/?msg=sync_started"),
+                Ok(TriggerOutcome::Started | TriggerOutcome::Queued) => {
+                    redirect_see_other("/?msg=sync_started")
+                }
                 Ok(TriggerOutcome::AlreadyRunning) => {
                     redirect_see_other("/?msg=sync_already_running")
                 }

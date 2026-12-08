@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::crypto::{MasterKey, SecretText};
 use crate::db::Db;
 use crate::db::accounts::AccountStatus;
-use crate::db::sync::SyncState;
+use crate::db::sync::{SyncCursor, SyncState};
 use crate::error::{AppError, AppResult};
 
 use super::api::GoogleApi;
@@ -93,6 +93,8 @@ enum SyncPhase {
 ///
 /// - [`AppError::NeedsRelink`] always transitions the account to
 ///   [`AccountStatus::NeedsRelink`].
+/// - [`AppError::SyncConflict`] leaves the status untouched so a losing
+///   concurrent sync does not clobber the active/relinked account status.
 /// - Any other error leaves the status untouched when [`AccountStatus::Syncing`]
 ///   was never entered (e.g. local secret decryption failed, or the account was
 ///   already in [`AccountStatus::NeedsRelink`]).
@@ -106,6 +108,7 @@ fn status_after_sync_error(
 ) -> Option<AccountStatus> {
     match err {
         AppError::NeedsRelink => Some(AccountStatus::NeedsRelink),
+        AppError::SyncConflict => None,
         AppError::Config(_)
         | AppError::Db(_)
         | AppError::Migrate(_)
@@ -130,7 +133,9 @@ fn status_after_sync_error(
 }
 
 /// Run one account's sync lifecycle: load and validate credentials, manage
-/// `accounts.status` transitions, and invoke `run_sync` to execute paging.
+/// `accounts.status` transitions (guarded by `secret_generation` so a stale
+/// in-flight sync cannot clobber a freshly relinked account), and invoke
+/// `run_sync` to execute paging.
 ///
 /// - Local credential checks (master token decryption, `email`, `android_id`)
 ///   run before entering [`AccountStatus::Syncing`], so local failures leave
@@ -158,6 +163,7 @@ where
         .await?
         .ok_or(AppError::NotFound)?;
     let prior_status = account.status;
+    let secret_generation = account.secret_generation;
     let mut phase = SyncPhase::BeforeSyncing;
 
     let result: AppResult<SyncReport> = async {
@@ -174,8 +180,16 @@ where
             .ok_or_else(|| AppError::Internal("stored account has no android_id".to_string()))?;
 
         if prior_status != AccountStatus::NeedsRelink {
-            db.set_account_status(account.id, AccountStatus::Syncing)
+            let updated = db
+                .set_account_status_if_generation(
+                    account.id,
+                    secret_generation,
+                    AccountStatus::Syncing,
+                )
                 .await?;
+            if !updated {
+                return Err(AppError::SyncConflict);
+            }
             phase = SyncPhase::Syncing;
         }
 
@@ -190,20 +204,44 @@ where
 
     match result {
         Ok(report) => {
-            db.set_account_status(account.id, AccountStatus::Ok).await?;
+            let updated = db
+                .set_account_status_if_generation(account.id, secret_generation, AccountStatus::Ok)
+                .await?;
+            if !updated {
+                tracing::debug!(
+                    account_id = account.id,
+                    secret_generation,
+                    "skipping post-sync ok status update after concurrent relink"
+                );
+            }
             Ok(report)
         }
         Err(err) => {
-            if let Some(next_status) = status_after_sync_error(prior_status, phase, &err)
-                && let Err(db_err) = db.set_account_status(account.id, next_status).await
-            {
-                tracing::error!(
-                    account_id = account.id,
-                    sync_error = %err,
-                    db_error = %db_err,
-                    "failed to update account status after sync error"
-                );
-                return Err(db_err);
+            if let Some(next_status) = status_after_sync_error(prior_status, phase, &err) {
+                match db
+                    .set_account_status_if_generation(account.id, secret_generation, next_status)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::info!(
+                            account_id = account.id,
+                            secret_generation,
+                            next_status = next_status.as_str(),
+                            sync_error = %err,
+                            "ignoring stale account status transition after concurrent relink"
+                        );
+                    }
+                    Err(db_err) => {
+                        tracing::error!(
+                            account_id = account.id,
+                            sync_error = %err,
+                            db_error = %db_err,
+                            "failed to update account status after sync error"
+                        );
+                        return Err(db_err);
+                    }
+                }
             }
             Err(err)
         }
@@ -235,6 +273,7 @@ pub async fn sync_account_with_cancel(
         source,
         account_id,
         cancel,
+        cursor: None,
         report: SyncReport::default(),
     };
     let result = ctx.run().await;
@@ -253,14 +292,25 @@ pub async fn sync_account_with_cancel(
             Ok(ctx.report)
         }
         Err(e) => {
-            // Recording the error is best-effort; the original error wins.
-            if let Err(db_err) = db.set_sync_error(account_id, &e.to_string()).await {
-                tracing::warn!(
-                    account_id,
-                    sync_error = %e,
-                    db_error = %db_err,
-                    "failed to persist sync error"
-                );
+            // Never clobber last_error when aborting due to a concurrent sync
+            // conflict; otherwise guard the write with our last seen cursor
+            // version so a stale sync cannot overwrite a newer sync's state.
+            if !matches!(e, AppError::SyncConflict) {
+                let write_res = match &ctx.cursor {
+                    Some(cursor) => db
+                        .set_sync_error_if_version(account_id, cursor.version, &e.to_string())
+                        .await
+                        .map(|_| ()),
+                    None => db.set_sync_error(account_id, &e.to_string()).await,
+                };
+                if let Err(db_err) = write_res {
+                    tracing::warn!(
+                        account_id,
+                        sync_error = %e,
+                        db_error = %db_err,
+                        "failed to persist sync error"
+                    );
+                }
             }
             Err(e)
         }
@@ -272,12 +322,16 @@ struct Ctx<'a> {
     source: &'a dyn LibrarySource,
     account_id: i64,
     cancel: &'a CancellationToken,
+    cursor: Option<SyncCursor>,
     report: SyncReport,
 }
 
 impl Ctx<'_> {
     async fn run(&mut self) -> AppResult<()> {
-        match self.db.load_sync_state(self.account_id).await? {
+        let cursor = self.db.load_sync_cursor(self.account_id).await?;
+        let initial_state = cursor.state.clone();
+        self.cursor = Some(cursor);
+        match initial_state {
             SyncState::Uninitialized | SyncState::NeedsResync => {
                 self.init(true, String::new(), None).await
             }
@@ -299,9 +353,21 @@ impl Ctx<'_> {
     }
 
     async fn apply(&mut self, page: &LibraryPage, next: &SyncState) -> AppResult<()> {
-        self.db
-            .apply_sync_page(self.account_id, &page.items, &page.deletions, next)
+        let expected = self
+            .cursor
+            .as_ref()
+            .ok_or_else(|| AppError::Internal("sync cursor missing before apply".to_string()))?;
+        let updated = self
+            .db
+            .apply_sync_page(
+                self.account_id,
+                expected,
+                &page.items,
+                &page.deletions,
+                next,
+            )
             .await?;
+        self.cursor = Some(updated);
         self.report.pages += 1;
         self.report.items += page.items.len();
         self.report.items_skipped += page.items_skipped;
@@ -565,6 +631,21 @@ mod tests {
         (db, id)
     }
 
+    async fn seed_ready(db: &Db, id: i64, items: &[MediaItem], sync_token: &str) -> SyncCursor {
+        let initial = db.load_sync_cursor(id).await.expect("cursor");
+        db.apply_sync_page(
+            id,
+            &initial,
+            items,
+            &[],
+            &SyncState::Ready {
+                sync_token: sync_token.to_string(),
+            },
+        )
+        .await
+        .expect("seed ready")
+    }
+
     async fn item_count(db: &Db, id: i64) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM media_items WHERE account_id = ?")
             .bind(id)
@@ -660,16 +741,7 @@ mod tests {
     #[tokio::test]
     async fn delta_unchanged_sync_token_with_trigger_aborts() {
         let (db, id) = test_db().await;
-        db.apply_sync_page(
-            id,
-            &[],
-            &[],
-            &SyncState::Ready {
-                sync_token: "S1".to_string(),
-            },
-        )
-        .await
-        .expect("seed ready");
+        seed_ready(&db, id, &[], "S1").await;
         let fake = FakeSource::default();
         let mut p = page(vec![item("K9")], "", "S1");
         p.trigger_next = true;
@@ -681,16 +753,7 @@ mod tests {
     #[tokio::test]
     async fn delta_applies_items_and_deletions() {
         let (db, id) = test_db().await;
-        db.apply_sync_page(
-            id,
-            &[item("OLD")],
-            &[],
-            &SyncState::Ready {
-                sync_token: "S1".to_string(),
-            },
-        )
-        .await
-        .expect("seed");
+        seed_ready(&db, id, &[item("OLD")], "S1").await;
         let fake = FakeSource::default();
         let mut p = page(vec![item("NEW")], "", "S2");
         p.deletions = vec!["OLD".to_string()];
@@ -709,16 +772,7 @@ mod tests {
     #[tokio::test]
     async fn crash_mid_delta_resumes_without_losing_pages() {
         let (db, id) = test_db().await;
-        db.apply_sync_page(
-            id,
-            &[item("OLD")],
-            &[],
-            &SyncState::Ready {
-                sync_token: "S1".to_string(),
-            },
-        )
-        .await
-        .expect("seed ready");
+        seed_ready(&db, id, &[item("OLD")], "S1").await;
 
         // Run 1: page 1 and page 2 succeed, page 3 fails with an upstream error.
         let fake1 = FakeSource::default();
@@ -878,16 +932,7 @@ mod tests {
     #[tokio::test]
     async fn delta_multi_step_resume_cycle_aborts_and_preserves_sync_token() {
         let (db, id) = test_db().await;
-        db.apply_sync_page(
-            id,
-            &[],
-            &[],
-            &SyncState::Ready {
-                sync_token: "S1".to_string(),
-            },
-        )
-        .await
-        .expect("seed ready");
+        seed_ready(&db, id, &[], "S1").await;
         let fake = FakeSource::default();
         fake.states
             .lock()
@@ -1241,16 +1286,7 @@ mod tests {
         use crate::providers::google::wire::{Wire, encode_fields};
 
         let (db, id) = test_db().await;
-        db.apply_sync_page(
-            id,
-            &[item("TO_DELETE")],
-            &[],
-            &SyncState::Ready {
-                sync_token: "S1".to_string(),
-            },
-        )
-        .await
-        .expect("seed ready");
+        seed_ready(&db, id, &[item("TO_DELETE")], "S1").await;
 
         // Build a raw library page carrying sync token S2 and a malformed deletion entry.
         let bad_deletion = encode_fields(&vec![(
@@ -1296,5 +1332,115 @@ mod tests {
                 .is_some_and(|m| m.contains("malformed deletion")),
             "expected last_error to record deletion parse failure, got {last_error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_sync_conflict_aborts_without_clobbering_winner_or_inserting_ghosts() {
+        let (db, key, id) = test_encrypted_account().await;
+        seed_ready(&db, id, &[item("ALIVE")], "S1").await;
+
+        struct RacingSource {
+            db: Db,
+            account_id: i64,
+        }
+        #[async_trait]
+        impl LibrarySource for RacingSource {
+            async fn state(&self, _sync: &str) -> AppResult<LibraryPage> {
+                // Simulate another process (e.g. CLI vs serve) advancing S1 -> S2
+                // and deleting ALIVE while this sync's RPC was in flight.
+                let cur = self.db.load_sync_cursor(self.account_id).await?;
+                self.db
+                    .apply_sync_page(
+                        self.account_id,
+                        &cur,
+                        &[item("FRESH")],
+                        &["ALIVE".to_string()],
+                        &SyncState::Ready {
+                            sync_token: "S2".to_string(),
+                        },
+                    )
+                    .await?;
+                // Return our stale view that still carries GHOST and S_STALE.
+                Ok(page(vec![item("GHOST")], "", "S_STALE"))
+            }
+            async fn page_init(&self, _resume: &str) -> AppResult<LibraryPage> {
+                Err(AppError::Internal("unexpected page_init".to_string()))
+            }
+            async fn page(&self, _resume: &str, _sync: &str) -> AppResult<LibraryPage> {
+                Err(AppError::Internal("unexpected page".to_string()))
+            }
+        }
+
+        let source = RacingSource {
+            db: db.clone(),
+            account_id: id,
+        };
+        let err = sync_account_lifecycle(&db, id, &key, |_creds| {
+            let db = &db;
+            let source = &source;
+            async move { sync_account(db, source, id).await }
+        })
+        .await
+        .expect_err("stale concurrent writer must fail with SyncConflict");
+        assert!(matches!(err, AppError::SyncConflict), "unexpected: {err:?}");
+
+        // Winner's token S2, items (FRESH only, no GHOST), and NULL last_error
+        // must remain completely intact.
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S2".to_string(),
+            }
+        );
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT provider_key FROM media_items WHERE account_id = ? ORDER BY provider_key",
+        )
+        .bind(id)
+        .fetch_all(db.pool())
+        .await
+        .expect("keys");
+        assert_eq!(keys, vec!["FRESH".to_string()]);
+        let last_error: Option<String> =
+            sqlx::query_scalar("SELECT last_error FROM sync_state WHERE account_id = ?")
+                .bind(id)
+                .fetch_one(db.pool())
+                .await
+                .expect("last_error");
+        assert_eq!(last_error, None);
+    }
+
+    #[tokio::test]
+    async fn stale_sync_needs_relink_does_not_overwrite_fresh_relink() {
+        let (db, key, id) = test_encrypted_account().await;
+
+        let err = sync_account_lifecycle(&db, id, &key, |_creds| {
+            let db = &db;
+            let key = &key;
+            async move {
+                // While this generation-1 sync is in flight, user relinks the
+                // account (generation 2, status reset to ok).
+                let relinked = db
+                    .upsert_google_account(
+                        key,
+                        "a@b.c",
+                        &SecretText::new("master-fresh"),
+                        "android-fresh",
+                    )
+                    .await
+                    .expect("relink");
+                assert_eq!(relinked.id, id);
+                assert_eq!(relinked.secret_generation, 2);
+                assert_eq!(relinked.status, AccountStatus::Ok);
+
+                // The old generation-1 credential then fails with NeedsRelink.
+                Err(AppError::NeedsRelink)
+            }
+        })
+        .await
+        .expect_err("stale sync propagates NeedsRelink");
+        assert!(matches!(err, AppError::NeedsRelink), "unexpected: {err:?}");
+
+        // Freshly relinked generation-2 account must stay Ok, NOT NeedsRelink.
+        assert_eq!(account_status(&db, id).await, AccountStatus::Ok);
     }
 }

@@ -3,8 +3,9 @@
 //! The master token is encrypted with the account's own AAD
 //! (`"<account_id>|google"`), which forces a two-phase write inside one
 //! transaction: insert the row to learn its id, then store the ciphertext.
-//! The `android_id` is generated once at first link and preserved across
-//! relinks — Google must keep seeing the same device.
+//! Every link/relink persists the exact `android_id` under which the master
+//! token was issued and increments `secret_generation` so stale in-flight
+//! errors cannot clobber a fresher relink.
 
 use std::str::FromStr;
 
@@ -56,6 +57,7 @@ pub struct Account {
     pub secret_enc: Option<Vec<u8>>,
     pub android_id: Option<String>,
     pub status: AccountStatus,
+    pub secret_generation: i64,
     pub created_at: i64,
 }
 
@@ -94,6 +96,7 @@ fn account_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<Account> {
         secret_enc: row.try_get("secret_enc")?,
         android_id: row.try_get("android_id")?,
         status,
+        secret_generation: row.try_get("secret_generation")?,
         created_at: row.try_get("created_at")?,
     })
 }
@@ -115,35 +118,31 @@ impl Account {
 
 impl Db {
     /// Insert or refresh the Google account for `email`, encrypting the
-    /// master token under its row AAD. An existing account keeps its
-    /// original `android_id`; a fresh candidate is stored only for new
-    /// accounts. Returns the stored row.
+    /// master token under its row AAD and incrementing `secret_generation`.
+    /// Always persists `android_id` (the device ID under which `master_token`
+    /// was issued) so subsequent bearer mints match the exchange device ID.
+    /// Returns the stored row.
     pub async fn upsert_google_account(
         &self,
         key: &MasterKey,
         email: &str,
         master_token: &SecretText,
-        candidate_android_id: &str,
+        android_id: &str,
     ) -> AppResult<Account> {
         let provider = ProviderKind::Google;
         let normalized_email = normalize_email(email);
         let mut tx = self.pool.begin().await?;
 
         let existing = sqlx::query(
-            "SELECT id, android_id FROM accounts WHERE provider = ? AND email = ? COLLATE NOCASE",
+            "SELECT id FROM accounts WHERE provider = ? AND email = ? COLLATE NOCASE",
         )
         .bind(provider.as_str())
         .bind(&normalized_email)
         .fetch_optional(&mut *tx)
         .await?;
 
-        let (account_id, android_id) = match existing {
-            Some(row) => {
-                let id: i64 = row.try_get("id")?;
-                let stored: Option<String> = row.try_get("android_id")?;
-                let android_id = stored.unwrap_or_else(|| candidate_android_id.to_string());
-                (id, android_id)
-            }
+        let account_id = match existing {
+            Some(row) => row.try_get("id")?,
             None => {
                 let id = sqlx::query(
                     "INSERT INTO accounts (provider, email, secret_enc, android_id, status, created_at) \
@@ -151,7 +150,7 @@ impl Db {
                 )
                 .bind(provider.as_str())
                 .bind(&normalized_email)
-                .bind(candidate_android_id)
+                .bind(android_id)
                 .bind(now_ms())
                 .execute(&mut *tx)
                 .await?
@@ -162,7 +161,7 @@ impl Db {
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
-                (id, candidate_android_id.to_string())
+                id
             }
         };
 
@@ -171,11 +170,14 @@ impl Db {
             &account_aad(account_id, provider),
         )?;
         sqlx::query(
-            "UPDATE accounts SET email = ?, secret_enc = ?, android_id = ?, status = 'ok' WHERE id = ?",
+            "UPDATE accounts \
+             SET email = ?, secret_enc = ?, android_id = ?, status = 'ok', \
+                 secret_generation = secret_generation + 1 \
+             WHERE id = ?",
         )
         .bind(&normalized_email)
         .bind(&blob)
-        .bind(&android_id)
+        .bind(android_id)
         .bind(account_id)
         .execute(&mut *tx)
         .await?;
@@ -190,7 +192,7 @@ impl Db {
 
     pub async fn get_account(&self, account_id: i64) -> AppResult<Option<Account>> {
         let row = sqlx::query(
-            "SELECT id, provider, email, secret_enc, android_id, status, created_at \
+            "SELECT id, provider, email, secret_enc, android_id, status, secret_generation, created_at \
              FROM accounts WHERE id = ?",
         )
         .bind(account_id)
@@ -201,7 +203,7 @@ impl Db {
 
     pub async fn list_accounts(&self) -> AppResult<Vec<Account>> {
         let rows = sqlx::query(
-            "SELECT id, provider, email, secret_enc, android_id, status, created_at \
+            "SELECT id, provider, email, secret_enc, android_id, status, secret_generation, created_at \
              FROM accounts ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -234,6 +236,26 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Update `accounts.status` only if the account is still on
+    /// `expected_generation`. Returns `true` if updated, or `false` if the
+    /// account was relinked (or deleted) in the meantime.
+    pub async fn set_account_status_if_generation(
+        &self,
+        account_id: i64,
+        expected_generation: i64,
+        status: AccountStatus,
+    ) -> AppResult<bool> {
+        let res = sqlx::query(
+            "UPDATE accounts SET status = ? WHERE id = ? AND secret_generation = ?",
+        )
+        .bind(status.as_str())
+        .bind(account_id)
+        .bind(expected_generation)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Reset any accounts left in [`AccountStatus::Syncing`] (for example after
@@ -309,7 +331,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upsert_roundtrip_decrypts_and_preserves_android_id() {
+    async fn upsert_roundtrip_decrypts_updates_android_id_and_bumps_generation() {
         let (db, key) = test_db().await;
         let first = db
             .upsert_google_account(&key, "a@b.c", &SecretText::new("master-1"), "android-first")
@@ -320,15 +342,21 @@ mod tests {
             "master-1"
         );
         assert_eq!(first.android_id.as_deref(), Some("android-first"));
+        assert_eq!(first.secret_generation, 1);
 
-        // Relink: new master token, candidate android_id must NOT replace
-        // the persisted one.
+        // Relink: persists the new master token together with the android_id
+        // under which it was issued, resets status to ok, and bumps generation.
+        db.set_account_status(first.id, AccountStatus::NeedsRelink)
+            .await
+            .expect("mark relink");
         let second = db
-            .upsert_google_account(&key, "a@b.c", &SecretText::new("master-2"), "android-other")
+            .upsert_google_account(&key, "a@b.c", &SecretText::new("master-2"), "android-second")
             .await
             .expect("relink");
         assert_eq!(second.id, first.id);
-        assert_eq!(second.android_id.as_deref(), Some("android-first"));
+        assert_eq!(second.android_id.as_deref(), Some("android-second"));
+        assert_eq!(second.status, AccountStatus::Ok);
+        assert_eq!(second.secret_generation, 2);
         assert_eq!(
             second.master_token(&key).expect("decrypt").expose(),
             "master-2"
@@ -423,7 +451,8 @@ mod tests {
             .expect("upsert existing");
         assert_eq!(second.id, first.id);
         assert_eq!(second.email.as_deref(), Some("alice@example.com"));
-        assert_eq!(second.android_id.as_deref(), Some("android-1"));
+        assert_eq!(second.android_id.as_deref(), Some("android-2"));
+        assert_eq!(second.secret_generation, 2);
 
         // Direct SQL insert of duplicate (provider, email) with different case
         // must be rejected by the UNIQUE index.
@@ -568,6 +597,59 @@ mod tests {
         );
         assert_eq!(
             db.get_account(relink_acct.id)
+                .await
+                .expect("get")
+                .expect("some")
+                .status,
+            AccountStatus::NeedsRelink
+        );
+    }
+
+    #[tokio::test]
+    async fn set_account_status_if_generation_ignores_stale_generation() {
+        let (db, key) = test_db().await;
+        let v1 = db
+            .upsert_google_account(&key, "a@b.c", &SecretText::new("m1"), "android-1")
+            .await
+            .expect("v1");
+        let v2 = db
+            .upsert_google_account(&key, "a@b.c", &SecretText::new("m2"), "android-2")
+            .await
+            .expect("v2");
+        assert_eq!(v1.secret_generation, 1);
+        assert_eq!(v2.secret_generation, 2);
+
+        // Stale generation-1 NeedsRelink must be ignored.
+        assert!(
+            !db.set_account_status_if_generation(
+                v1.id,
+                v1.secret_generation,
+                AccountStatus::NeedsRelink,
+            )
+            .await
+            .expect("stale update")
+        );
+        assert_eq!(
+            db.get_account(v1.id)
+                .await
+                .expect("get")
+                .expect("some")
+                .status,
+            AccountStatus::Ok
+        );
+
+        // Matching generation-2 transition succeeds.
+        assert!(
+            db.set_account_status_if_generation(
+                v2.id,
+                v2.secret_generation,
+                AccountStatus::NeedsRelink,
+            )
+            .await
+            .expect("fresh update")
+        );
+        assert_eq!(
+            db.get_account(v2.id)
                 .await
                 .expect("get")
                 .expect("some")

@@ -160,9 +160,9 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Generate the per-account Android ID (16 lowercase hex chars). Generated
-/// once at link time and persisted with the account; never regenerated on
-/// relink, so Google keeps seeing the same "device".
+/// Generate a fresh Android ID (16 lowercase hex chars) for an EmbeddedSetup
+/// token exchange. Persisted alongside the master token issued for it so every
+/// subsequent bearer mint presents the exact device ID used at exchange time.
 pub fn generate_android_id() -> Result<String, AppError> {
     let mut raw = [0u8; 8];
     getrandom::fill(&mut raw).map_err(|_| AppError::Crypto("rng failure"))?;

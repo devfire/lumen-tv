@@ -29,6 +29,9 @@ pub(super) struct Inner {
     /// Per-account locks; outer std::sync::Mutex is only held to look up or
     /// insert the `Arc<tokio::sync::Mutex<()>>` and is never held across `.await`.
     pub(super) account_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// Accounts that need one follow-up sync immediately after their current
+    /// in-flight sync exits (e.g. relinked while an older sync was running).
+    pub(super) pending_reruns: Arc<Mutex<HashSet<i64>>>,
     pub(super) concurrency_sem: Arc<Semaphore>,
     /// Tracked background tasks; std::sync::Mutex is never held across `.await`.
     pub(super) tasks: Mutex<JoinSet<WorkerTaskKind>>,
@@ -59,6 +62,9 @@ impl Inner {
     /// Entries with another live `Arc` handle (or currently locked) are retained
     /// until their active task finishes so lock identity is never split.
     fn prune_account_locks(&self, existing_ids: &HashSet<i64>) {
+        if let Ok(mut pending) = self.pending_reruns.lock() {
+            pending.retain(|id| existing_ids.contains(id));
+        }
         let Ok(mut map) = self.account_locks.lock() else {
             return;
         };
@@ -68,6 +74,9 @@ impl Inner {
     }
 
     pub(super) fn remove_idle_account_lock(&self, account_id: i64) {
+        if let Ok(mut pending) = self.pending_reruns.lock() {
+            pending.remove(&account_id);
+        }
         let Ok(mut map) = self.account_locks.lock() else {
             return;
         };
@@ -165,7 +174,7 @@ impl Inner {
             return Ok(TriggerOutcome::ShuttingDown);
         }
         let acct_lock = self.lock_for_account(account_id)?;
-        let Ok(acct_guard) = acct_lock.try_lock_owned() else {
+        let Ok(acct_guard) = Arc::clone(&acct_lock).try_lock_owned() else {
             return Ok(TriggerOutcome::AlreadyRunning);
         };
         let initial_permit = match Arc::clone(&self.concurrency_sem).try_acquire_owned() {
@@ -181,14 +190,17 @@ impl Inner {
 
         let syncer = Arc::clone(&self.syncer);
         let concurrency_sem = Arc::clone(&self.concurrency_sem);
+        let pending_reruns = Arc::clone(&self.pending_reruns);
         let cancel = self.shutdown.child_token();
         let spawned = self.spawn_tracked(async move {
             run_account_sync_task(
                 syncer,
                 concurrency_sem,
                 account_id,
+                acct_lock,
                 acct_guard,
                 initial_permit,
+                pending_reruns,
                 cancel,
             )
             .await
@@ -197,6 +209,36 @@ impl Inner {
             Ok(TriggerOutcome::Started)
         } else {
             Ok(TriggerOutcome::ShuttingDown)
+        }
+    }
+
+    /// Start a sync for `account_id` immediately, or queue one follow-up run
+    /// if a sync is already in flight (used after relinking so fresh
+    /// credentials do not wait for the next periodic tick).
+    pub(super) fn trigger_account_or_queue(&self, account_id: i64) -> AppResult<TriggerOutcome> {
+        if self.shutdown.is_cancelled() {
+            return Ok(TriggerOutcome::ShuttingDown);
+        }
+        // Record the rerun request BEFORE attempting the per-account lock.
+        // If `try_lock_owned` fails, the active task is guaranteed to still
+        // hold the guard and will observe this flag after dropping it.
+        {
+            let mut pending = self
+                .pending_reruns
+                .lock()
+                .map_err(|_| AppError::Internal("sync worker rerun map poisoned".to_string()))?;
+            pending.insert(account_id);
+        }
+        match self.spawn_account_sync(account_id, PermitAcquisition::Wait)? {
+            TriggerOutcome::Started => Ok(TriggerOutcome::Started),
+            TriggerOutcome::AlreadyRunning => Ok(TriggerOutcome::Queued),
+            TriggerOutcome::ShuttingDown => {
+                if let Ok(mut pending) = self.pending_reruns.lock() {
+                    pending.remove(&account_id);
+                }
+                Ok(TriggerOutcome::ShuttingDown)
+            }
+            TriggerOutcome::Busy | TriggerOutcome::Queued => Ok(TriggerOutcome::Queued),
         }
     }
 
@@ -219,7 +261,9 @@ impl Inner {
             }
             match self.spawn_account_sync(account.id, PermitAcquisition::Wait)? {
                 TriggerOutcome::Started => summary.started += 1,
-                TriggerOutcome::AlreadyRunning => summary.already_running += 1,
+                TriggerOutcome::AlreadyRunning | TriggerOutcome::Queued => {
+                    summary.already_running += 1;
+                }
                 TriggerOutcome::Busy => summary.busy += 1,
                 TriggerOutcome::ShuttingDown => {
                     summary.shutting_down = true;
@@ -231,12 +275,15 @@ impl Inner {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_account_sync_task(
     syncer: Arc<dyn AccountSyncer>,
     concurrency_sem: Arc<Semaphore>,
     account_id: i64,
-    _acct_guard: OwnedMutexGuard<()>,
+    acct_lock: Arc<tokio::sync::Mutex<()>>,
+    mut acct_guard: OwnedMutexGuard<()>,
     initial_permit: Option<OwnedSemaphorePermit>,
+    pending_reruns: Arc<Mutex<HashSet<i64>>>,
     cancel: CancellationToken,
 ) -> WorkerTaskKind {
     let _permit = match initial_permit {
@@ -262,26 +309,55 @@ async fn run_account_sync_task(
             }
         }
     };
-    tracing::info!(account_id, "starting background library sync");
-    match syncer.sync_account(account_id, cancel).await {
-        Ok(report) => {
-            tracing::info!(
-                account_id,
-                pages = report.pages,
-                items = report.items,
-                items_skipped = report.items_skipped,
-                deletions = report.deletions,
-                state = %report.state,
-                "background library sync finished"
-            );
+    loop {
+        if let Ok(mut pending) = pending_reruns.lock() {
+            pending.remove(&account_id);
         }
-        Err(err) => {
-            tracing::warn!(
-                account_id,
-                error_code = err.code(),
-                error = %err,
-                "background library sync failed"
-            );
+        tracing::info!(account_id, "starting background library sync");
+        match syncer.sync_account(account_id, cancel.clone()).await {
+            Ok(report) => {
+                tracing::info!(
+                    account_id,
+                    pages = report.pages,
+                    items = report.items,
+                    items_skipped = report.items_skipped,
+                    deletions = report.deletions,
+                    state = %report.state,
+                    "background library sync finished"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    account_id,
+                    error_code = err.code(),
+                    error = %err,
+                    "background library sync failed"
+                );
+            }
+        }
+        // Release the per-account guard BEFORE checking `pending_reruns` so
+        // `trigger_account_or_queue` (insert -> try_lock_owned) cannot lose a
+        // wakeup between check and release.
+        drop(acct_guard);
+        let rerun = pending_reruns
+            .lock()
+            .map(|mut pending| pending.remove(&account_id))
+            .unwrap_or(false);
+        if !rerun || cancel.is_cancelled() {
+            break;
+        }
+        match Arc::clone(&acct_lock).try_lock_owned() {
+            Ok(next_guard) => {
+                acct_guard = next_guard;
+                tracing::info!(
+                    account_id,
+                    "re-running background library sync after concurrent relink"
+                );
+            }
+            Err(_) => {
+                // Another task already acquired the account lock for the rerun.
+                break;
+            }
         }
     }
     WorkerTaskKind::AccountSync { account_id }

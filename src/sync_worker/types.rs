@@ -9,6 +9,10 @@ pub const DEFAULT_CACHE_GC_INTERVAL: Duration = Duration::from_secs(600);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerOutcome {
     Started,
+    /// A sync is already running for this account and a follow-up rerun has
+    /// been queued behind it (used after relink so fresh credentials sync
+    /// immediately once the stale in-flight run exits).
+    Queued,
     AlreadyRunning,
     Busy,
     ShuttingDown,

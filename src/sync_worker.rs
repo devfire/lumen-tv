@@ -31,7 +31,7 @@ mod tests;
 pub use syncer::{AccountSyncer, FixedJitter, GoogleAccountSyncer, JitterSource, RandomJitter};
 pub use types::{DEFAULT_CACHE_GC_INTERVAL, SyncDrainReport, TriggerAllSummary, TriggerOutcome};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -79,6 +79,7 @@ impl SyncWorker {
                 jitter,
                 shutdown: CancellationToken::new(),
                 account_locks: Mutex::new(HashMap::new()),
+                pending_reruns: Arc::new(Mutex::new(HashSet::new())),
                 concurrency_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SYNCS)),
                 tasks: Mutex::new(JoinSet::new()),
                 scheduler_started: AtomicBool::new(false),
@@ -228,6 +229,21 @@ impl SyncWorker {
         }
         self.inner
             .spawn_account_sync(account_id, PermitAcquisition::Immediate)
+    }
+
+    /// Trigger a background sync after linking or relinking `account_id`. If
+    /// an older sync is already in flight for this account, queues one
+    /// follow-up run (`TriggerOutcome::Queued`) so the fresh credentials sync
+    /// immediately once the stale run finishes.
+    pub async fn trigger_account_after_relink(&self, account_id: i64) -> AppResult<TriggerOutcome> {
+        if self.inner.shutdown.is_cancelled() {
+            return Ok(TriggerOutcome::ShuttingDown);
+        }
+        if self.inner.db.get_account(account_id).await?.is_none() {
+            self.inner.remove_idle_account_lock(account_id);
+            return Err(AppError::NotFound);
+        }
+        self.inner.trigger_account_or_queue(account_id)
     }
 
     /// Trigger a background sync for every linked account whose status is not

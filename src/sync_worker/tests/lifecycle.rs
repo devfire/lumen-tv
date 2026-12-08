@@ -150,3 +150,51 @@ async fn panicking_sync_task_is_observed_via_join_error_and_counted() {
     assert_eq!(report.panicked, 1);
     assert_eq!(worker.panicked_task_count(), 1);
 }
+
+#[tokio::test]
+async fn trigger_account_after_relink_queues_followup_run_behind_inflight_sync() {
+    let (db, ids) = seed_db(1).await;
+    let acct = ids[0];
+    let syncer = Arc::new(GatedSyncer::new());
+    let worker = SyncWorker::with_jitter(
+        db,
+        syncer.clone(),
+        Duration::from_secs(60),
+        Arc::new(FixedJitter(Duration::ZERO)),
+    );
+
+    // Start an initial sync and wait until it is actively running.
+    let started1 = syncer.started.notified();
+    assert_eq!(
+        worker.trigger_account(acct).await.expect("first trigger"),
+        TriggerOutcome::Started
+    );
+    started1.await;
+    assert!(worker.is_account_syncing(acct));
+
+    // While the old sync is running, a relink triggers `trigger_account_after_relink`.
+    // Instead of dropping the trigger as AlreadyRunning, it queues a follow-up run.
+    assert_eq!(
+        worker
+            .trigger_account_after_relink(acct)
+            .await
+            .expect("relink trigger"),
+        TriggerOutcome::Queued
+    );
+
+    // Release the first sync: the queued follow-up run must start immediately.
+    let started2 = syncer.started.notified();
+    syncer.release.notify_one();
+    started2.await;
+    assert_eq!(syncer.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(syncer.max_concurrent.load(Ordering::SeqCst), 1);
+
+    // Release the follow-up sync and drain cleanly.
+    syncer.release.notify_one();
+    let report = worker
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
+        .await;
+    assert!(!report.timed_out);
+    assert_eq!(report.panicked, 0);
+    assert_eq!(syncer.calls.load(Ordering::SeqCst), 2);
+}

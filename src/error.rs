@@ -42,6 +42,11 @@ pub enum AppError {
     #[error("account needs relink")]
     NeedsRelink,
 
+    /// Another sync process concurrently modified this account's sync state
+    /// or credentials while this sync was in flight.
+    #[error("sync conflict: account state changed concurrently")]
+    SyncConflict,
+
     #[error("pairing code has expired")]
     PairingExpired,
 
@@ -77,6 +82,7 @@ impl AppError {
             Self::Unauthorized => "unauthorized",
             Self::NotFound => "not_found",
             Self::NeedsRelink => "needs_relink",
+            Self::SyncConflict => "sync_conflict",
             Self::PairingExpired => "pairing_expired",
             Self::PairingLocked => "pairing_locked",
             Self::PairingAlreadyApproved => "pairing_already_approved",
@@ -91,7 +97,9 @@ impl AppError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::NotFound => StatusCode::NOT_FOUND,
-            Self::NeedsRelink | Self::PairingAlreadyApproved => StatusCode::CONFLICT,
+            Self::NeedsRelink | Self::SyncConflict | Self::PairingAlreadyApproved => {
+                StatusCode::CONFLICT
+            }
             Self::PairingExpired | Self::PairingLocked => StatusCode::GONE,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Upstream(_) => StatusCode::BAD_GATEWAY,
@@ -143,6 +151,7 @@ impl IntoResponse for AppError {
             | Self::Unauthorized
             | Self::NotFound
             | Self::NeedsRelink
+            | Self::SyncConflict
             | Self::PairingExpired
             | Self::PairingLocked
             | Self::PairingAlreadyApproved
