@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use lumen_tv::cache::{Clock, PassThroughCache, SystemClock, gc_offline};
+use lumen_tv::cache::{Clock, PassThroughCache, SystemClock, gc_offline, purge_cache_files};
 use lumen_tv::config::Config;
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::Db;
@@ -76,6 +76,24 @@ enum PairCommand {
         #[arg(long = "account-id")]
         account_ids: Vec<i64>,
     },
+    /// List all paired TV devices and their linked accounts.
+    List,
+    /// Permanently revoke a paired TV device and invalidate its bearer token.
+    Revoke {
+        /// Device id to revoke (see `lumen pair list`).
+        device_id: i64,
+    },
+    /// Replace the set of linked accounts for an existing paired TV device.
+    SetAccounts {
+        /// Device id to update (see `lumen pair list`).
+        device_id: i64,
+        /// Account id(s) to grant this TV access to (repeat for multiple).
+        #[arg(long = "account-id")]
+        account_ids: Vec<i64>,
+        /// Unlink all accounts from this TV device.
+        #[arg(long, conflicts_with = "account_ids")]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -93,6 +111,15 @@ enum GoogleCommand {
     Link {
         #[arg(long, env = "LUMEN_OAUTH_TOKEN", hide_env_values = true)]
         oauth_token: Option<SecretText>,
+        /// Grant all existing paired TV devices access to this account.
+        #[arg(long)]
+        link_devices: bool,
+    },
+    /// Permanently unlink a Google account and remove its synced metadata and
+    /// cached images.
+    Unlink {
+        /// Account id to unlink.
+        account_id: i64,
     },
     /// Sync linked Google accounts (init or delta) and print counts.
     /// Resumes from the last committed page after a crash.
@@ -288,11 +315,12 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     db.clone(),
                     Arc::clone(&key),
                     auth,
-                    Some(auth_cache),
+                    Some(Arc::clone(&auth_cache)),
                 ));
                 let mut state = AppState::new(db.clone(), cache)
                     .with_sync_worker(sync_worker)
-                    .with_account_linker(linker);
+                    .with_account_linker(linker)
+                    .with_auth_cache(auth_cache);
                 if let Some(admin_pw) = cfg.admin_password.clone() {
                     state = state.with_admin_auth(AdminAuth::from_master_key(&key, admin_pw));
                 } else {
@@ -366,9 +394,100 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 db.close().await;
                 res
             }
+            PairCommand::List => {
+                let cfg = Config::load(&config_path)?;
+                cfg.validate()?;
+                let db = Db::open_read_only(&cfg.db_path()).await?;
+                let res: Result<(), AppError> = async {
+                    let devices = db.list_devices().await?;
+                    if devices.is_empty() {
+                        println!("no paired devices");
+                        return Ok(());
+                    }
+                    for dev in devices {
+                        let accts = db.device_accounts(dev.id).await?;
+                        let acct_ids: Vec<String> =
+                            accts.iter().map(|a| a.id.to_string()).collect();
+                        let last_seen = dev
+                            .last_seen
+                            .map_or_else(|| "never".to_string(), |ts| ts.to_string());
+                        println!(
+                            "id={} name={:?} accounts=[{}] last_seen_ms={}",
+                            dev.id,
+                            dev.name,
+                            acct_ids.join(","),
+                            last_seen
+                        );
+                    }
+                    Ok(())
+                }
+                .await;
+                db.close().await;
+                res
+            }
+            PairCommand::Revoke { device_id } => {
+                let cfg = Config::load(&config_path)?;
+                cfg.validate()?;
+                let db = Db::open_existing(&cfg.db_path()).await?;
+                let res: Result<(), AppError> = async {
+                    db.migrate().await?;
+                    if !db.revoke_device(device_id).await? {
+                        return Err(AppError::NotFound);
+                    }
+                    println!("revoked device id {device_id}");
+                    Ok(())
+                }
+                .await;
+                db.close().await;
+                res
+            }
+            PairCommand::SetAccounts {
+                device_id,
+                account_ids,
+                clear,
+            } => {
+                if account_ids.is_empty() && !clear {
+                    return Err(AppError::BadRequest(
+                        "pass at least one --account-id <ID>, or --clear to unlink all accounts"
+                            .to_string(),
+                    ));
+                }
+                let cfg = Config::load(&config_path)?;
+                cfg.validate()?;
+                let db = Db::open_existing(&cfg.db_path()).await?;
+                let res: Result<(), AppError> = async {
+                    db.migrate().await?;
+                    let accounts = db.list_accounts().await?;
+                    let valid_ids: HashSet<i64> = accounts.iter().map(|a| a.id).collect();
+                    let unknown: Vec<String> = account_ids
+                        .iter()
+                        .filter(|id| !valid_ids.contains(id))
+                        .map(ToString::to_string)
+                        .collect();
+                    if !unknown.is_empty() {
+                        return Err(AppError::BadRequest(format!(
+                            "unknown --account-id value(s): {}",
+                            unknown.join(", ")
+                        )));
+                    }
+                    let target = if clear { Vec::new() } else { account_ids };
+                    db.set_device_accounts(device_id, &target).await?;
+                    let linked_accounts = db.device_accounts(device_id).await?.len();
+                    println!(
+                        "updated device id {device_id} (linked_accounts={linked_accounts})"
+                    );
+                    Ok(())
+                }
+                .await;
+                db.close().await;
+                res
+            }
         },
         Command::Google { action } => match action {
-            GoogleCommand::Link { oauth_token } => {
+            GoogleCommand::Link {
+                oauth_token,
+                link_devices,
+            } => {
                 let oauth_token = oauth_token.ok_or_else(|| {
                     AppError::BadRequest(
                         "pass --oauth-token <cookie> or set LUMEN_OAUTH_TOKEN".to_string(),
@@ -384,7 +503,36 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     let auth = GoogleAuth::new()?;
                     let account = link_google_account(&db, &key, &auth, &oauth_token).await?;
                     let email = account.email.as_deref().unwrap_or("?");
-                    println!("linked Google account: {email} (account id {})", account.id);
+                    if link_devices {
+                        let linked_devices = db.link_account_to_all_devices(account.id).await?;
+                        println!(
+                            "linked Google account: {email} (account id {}, linked_devices={linked_devices})",
+                            account.id
+                        );
+                    } else {
+                        println!("linked Google account: {email} (account id {})", account.id);
+                    }
+                    Ok(())
+                }
+                .await;
+                db.close().await;
+                res
+            }
+            GoogleCommand::Unlink { account_id } => {
+                let cfg = Config::load(&config_path)?;
+                cfg.validate()?;
+                let db = Db::open_existing(&cfg.db_path()).await?;
+                let res: Result<(), AppError> = async {
+                    db.migrate().await?;
+                    let Some(deleted) = db.delete_account(account_id).await? else {
+                        return Err(AppError::NotFound);
+                    };
+                    let purged =
+                        purge_cache_files(&cfg.cache_dir(), &deleted.purged_cache_files).await;
+                    let email = deleted.email.as_deref().unwrap_or("?");
+                    println!(
+                        "unlinked Google account: {email} (account id {account_id}, purged_cache_files={purged})"
+                    );
                     Ok(())
                 }
                 .await;
@@ -567,7 +715,7 @@ mod tests {
         let cli = Cli::try_parse_from(["lumen", "google", "link", "--oauth-token", secret])
             .expect("parse google link");
         let token = if let Command::Google {
-            action: GoogleCommand::Link { oauth_token },
+            action: GoogleCommand::Link { oauth_token, .. },
         } = cli.command
         {
             oauth_token
@@ -599,5 +747,101 @@ mod tests {
         assert!(!parse(&["lumen", "google", "sync"]));
         assert!(parse(&["lumen", "google", "sync", "--resync"]));
         assert!(parse(&["lumen", "google", "sync", "--full"]));
+    }
+
+    #[test]
+    fn pair_and_google_lifecycle_cli_subcommands_parse() {
+        let list = Cli::try_parse_from(["lumen", "pair", "list"]).expect("pair list");
+        assert!(matches!(
+            list.command,
+            Command::Pair {
+                action: PairCommand::List
+            }
+        ));
+
+        let revoke = Cli::try_parse_from(["lumen", "pair", "revoke", "42"]).expect("pair revoke");
+        assert!(matches!(
+            revoke.command,
+            Command::Pair {
+                action: PairCommand::Revoke { device_id: 42 }
+            }
+        ));
+
+        let set_accts = Cli::try_parse_from([
+            "lumen",
+            "pair",
+            "set-accounts",
+            "7",
+            "--account-id",
+            "1",
+            "--account-id",
+            "2",
+        ])
+        .expect("pair set-accounts");
+        assert!(matches!(
+            set_accts.command,
+            Command::Pair {
+                action: PairCommand::SetAccounts {
+                    device_id: 7,
+                    ref account_ids,
+                    clear: false,
+                }
+            } if account_ids == &[1, 2]
+        ));
+
+        let clear_accts =
+            Cli::try_parse_from(["lumen", "pair", "set-accounts", "7", "--clear"]).expect("clear");
+        assert!(matches!(
+            clear_accts.command,
+            Command::Pair {
+                action: PairCommand::SetAccounts {
+                    device_id: 7,
+                    ref account_ids,
+                    clear: true,
+                }
+            } if account_ids.is_empty()
+        ));
+
+        assert!(
+            Cli::try_parse_from([
+                "lumen",
+                "pair",
+                "set-accounts",
+                "7",
+                "--account-id",
+                "1",
+                "--clear",
+            ])
+            .is_err(),
+            "--clear must conflict with --account-id"
+        );
+
+        let link_devs = Cli::try_parse_from([
+            "lumen",
+            "google",
+            "link",
+            "--oauth-token",
+            "tok",
+            "--link-devices",
+        ])
+        .expect("google link --link-devices");
+        assert!(matches!(
+            link_devs.command,
+            Command::Google {
+                action: GoogleCommand::Link {
+                    link_devices: true,
+                    ..
+                }
+            }
+        ));
+
+        let unlink =
+            Cli::try_parse_from(["lumen", "google", "unlink", "9"]).expect("google unlink");
+        assert!(matches!(
+            unlink.command,
+            Command::Google {
+                action: GoogleCommand::Unlink { account_id: 9 }
+            }
+        ));
     }
 }

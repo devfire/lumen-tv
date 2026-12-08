@@ -574,3 +574,127 @@ async fn doctor_reports_albums_excludes_pending_devices_and_warns_unhealthy_acco
         "expected last_error in: {stdout}"
     );
 }
+
+#[tokio::test]
+async fn cli_pair_list_set_accounts_revoke_and_google_unlink_lifecycle() {
+    let dir = TestDir::new("cli-lifecycle");
+    let config_path = dir.path().join("config.toml");
+    let data_dir = dir.path().join("data");
+
+    let init = lumen_cmd(&config_path, &data_dir)
+        .arg("init")
+        .output()
+        .expect("run init");
+    assert!(init.status.success());
+
+    let key = MasterKey::load(None, &data_dir.join("secret.key")).expect("load key");
+    let db = Db::open_existing(&data_dir.join("lumen.db"))
+        .await
+        .expect("open db");
+    let acct1 = db
+        .upsert_google_account(&key, "one@example.com", &SecretText::new("m1"), "aid-1")
+        .await
+        .expect("acct1");
+    let acct2 = db
+        .upsert_google_account(&key, "two@example.com", &SecretText::new("m2"), "aid-2")
+        .await
+        .expect("acct2");
+    let (dev, _tok) = db
+        .create_device_direct("Office TV", &[], 1_000)
+        .await
+        .expect("create dev");
+
+    // Seed a cached file for acct1 to verify `lumen google unlink` purges it.
+    let rel_path = "11/22/1111111111111111111111111111111111111111111111111111111111111111-2222222222222222222222222222222222222222222222222222222222222222.jpg";
+    let full_cache_file = data_dir.join("cache").join(rel_path);
+    std::fs::create_dir_all(full_cache_file.parent().unwrap()).expect("mkdir cache");
+    std::fs::write(&full_cache_file, b"\xff\xd8\xff\xe0img").expect("write cache");
+    sqlx::query(
+        "INSERT INTO cache_entries (key, account_id, path, bytes, fetched_at, last_access) \
+         VALUES ('1111111111111111111111111111111111111111111111111111111111111111', ?, ?, 7, 100, 100)",
+    )
+    .bind(acct1.id)
+    .bind(rel_path)
+    .execute(db.pool())
+    .await
+    .expect("seed cache");
+    db.close().await;
+
+    // 1. `lumen pair list` shows the device with empty accounts.
+    let list = lumen_cmd(&config_path, &data_dir)
+        .args(["pair", "list"])
+        .output()
+        .expect("pair list");
+    assert!(list.status.success());
+    let list_out = String::from_utf8_lossy(&list.stdout);
+    assert!(list_out.contains("Office TV") && list_out.contains("accounts=[]"));
+
+    // 2. `lumen pair set-accounts` rejects unknown --account-id cleanly.
+    let bad_set = lumen_cmd(&config_path, &data_dir)
+        .args([
+            "pair",
+            "set-accounts",
+            &dev.id.to_string(),
+            "--account-id",
+            "9999",
+        ])
+        .output()
+        .expect("bad set-accounts");
+    assert!(!bad_set.status.success());
+    assert!(String::from_utf8_lossy(&bad_set.stderr).contains("9999"));
+
+    // 3. `lumen pair set-accounts` attaches both accounts.
+    let set_ok = lumen_cmd(&config_path, &data_dir)
+        .args([
+            "pair",
+            "set-accounts",
+            &dev.id.to_string(),
+            "--account-id",
+            &acct1.id.to_string(),
+            "--account-id",
+            &acct2.id.to_string(),
+        ])
+        .output()
+        .expect("set-accounts");
+    assert!(
+        set_ok.status.success(),
+        "set-accounts failed: {}",
+        String::from_utf8_lossy(&set_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&set_ok.stdout).contains("linked_accounts=2"));
+
+    // 4. `lumen pair set-accounts --clear` clears all accounts.
+    let clear_ok = lumen_cmd(&config_path, &data_dir)
+        .args(["pair", "set-accounts", &dev.id.to_string(), "--clear"])
+        .output()
+        .expect("clear");
+    assert!(clear_ok.status.success());
+    assert!(String::from_utf8_lossy(&clear_ok.stdout).contains("linked_accounts=0"));
+
+    // 5. `lumen pair revoke` removes the device.
+    let revoke = lumen_cmd(&config_path, &data_dir)
+        .args(["pair", "revoke", &dev.id.to_string()])
+        .output()
+        .expect("revoke");
+    assert!(revoke.status.success());
+    let list_after = lumen_cmd(&config_path, &data_dir)
+        .args(["pair", "list"])
+        .output()
+        .expect("pair list after");
+    assert!(String::from_utf8_lossy(&list_after.stdout).contains("no paired devices"));
+
+    // 6. `lumen google unlink` deletes the account and purges its cached file from disk.
+    let unlink = lumen_cmd(&config_path, &data_dir)
+        .args(["google", "unlink", &acct1.id.to_string()])
+        .output()
+        .expect("unlink");
+    assert!(
+        unlink.status.success(),
+        "unlink failed: {}",
+        String::from_utf8_lossy(&unlink.stderr)
+    );
+    let unlink_out = String::from_utf8_lossy(&unlink.stdout);
+    assert!(unlink_out.contains("one@example.com"));
+    assert!(unlink_out.contains("purged_cache_files=1"));
+    assert!(!full_cache_file.exists(), "cache file must be purged on unlink");
+}

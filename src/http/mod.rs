@@ -32,6 +32,7 @@ use crate::crypto::sha256_hex;
 use crate::db::Db;
 use crate::db::devices::Device;
 use crate::error::{AppError, AppResult, UnauthorizedReason};
+use crate::providers::google::GoogleAuthCache;
 use crate::sync_worker::{SyncDrainReport, SyncWorker};
 
 use self::pair::PairingRateLimiter;
@@ -51,6 +52,7 @@ pub struct AppState {
     pub admin_login_limiter: AdminLoginRateLimiter,
     pub sync_worker: Option<SyncWorker>,
     pub account_linker: Option<Arc<dyn AccountLinker>>,
+    pub auth_cache: Option<Arc<GoogleAuthCache>>,
     draining: Arc<AtomicBool>,
 }
 
@@ -66,6 +68,7 @@ impl AppState {
             admin_login_limiter: AdminLoginRateLimiter::default(),
             sync_worker: None,
             account_linker: None,
+            auth_cache: None,
             draining: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -92,6 +95,11 @@ impl AppState {
 
     pub fn with_account_linker(mut self, linker: Arc<dyn AccountLinker>) -> Self {
         self.account_linker = Some(linker);
+        self
+    }
+
+    pub fn with_auth_cache(mut self, auth_cache: Arc<GoogleAuthCache>) -> Self {
+        self.auth_cache = Some(auth_cache);
         self
     }
 

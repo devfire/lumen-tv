@@ -591,6 +591,75 @@ impl Db {
         Ok(())
     }
 
+    /// Fetch a single claimed paired device by id. Unclaimed `"pending:..."`
+    /// rows awaiting TV poll completion are excluded.
+    pub async fn get_device(&self, device_id: i64) -> AppResult<Option<Device>> {
+        let row = sqlx::query(
+            "SELECT id, name, slideshow_seed, created_at, last_seen \
+             FROM devices \
+             WHERE id = ? AND token_hash NOT LIKE 'pending:%'",
+        )
+        .bind(device_id)
+        .fetch_optional(&self.read_pool)
+        .await?;
+        row.as_ref().map(device_from_row).transpose()
+    }
+
+    /// Atomically replace the set of accounts linked to a claimed paired
+    /// device. Returns [`AppError::NotFound`] if the device does not exist
+    /// (or is still unclaimed).
+    pub async fn set_device_accounts(&self, device_id: i64, account_ids: &[i64]) -> AppResult<()> {
+        let mut tx = self.begin_immediate().await?;
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM devices WHERE id = ? AND token_hash NOT LIKE 'pending:%'",
+        )
+        .bind(device_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if exists.is_none() {
+            rollback_tx(tx).await;
+            return Err(AppError::NotFound);
+        }
+
+        sqlx::query("DELETE FROM device_accounts WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await?;
+        insert_device_accounts(&mut tx, device_id, account_ids).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Grant every currently claimed paired device access to `account_id`.
+    /// Returns the number of devices newly linked to `account_id`.
+    pub async fn link_account_to_all_devices(&self, account_id: i64) -> AppResult<u64> {
+        let mut tx = self.begin_immediate().await?;
+        let res = sqlx::query(
+            "INSERT INTO device_accounts (device_id, account_id) \
+             SELECT d.id, ? \
+             FROM devices d \
+             WHERE d.token_hash NOT LIKE 'pending:%' \
+             ON CONFLICT (device_id, account_id) DO NOTHING",
+        )
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Permanently revoke and delete a claimed paired device (and cascade its
+    /// `device_accounts` links). Returns `true` if a device row was deleted.
+    pub async fn revoke_device(&self, device_id: i64) -> AppResult<bool> {
+        let mut tx = self.begin_immediate().await?;
+        let res = sqlx::query("DELETE FROM devices WHERE id = ? AND token_hash NOT LIKE 'pending:%'")
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// List all claimed paired devices ordered by creation id.
     /// Unclaimed `"pending:..."` rows awaiting TV poll completion are excluded.
     pub async fn list_devices(&self) -> AppResult<Vec<Device>> {
@@ -1159,5 +1228,148 @@ mod tests {
             dup.is_err(),
             "duplicate pairings.user_code_hash must fail UNIQUE constraint"
         );
+    }
+
+    #[tokio::test]
+    async fn set_device_accounts_replaces_links_and_rejects_missing_or_pending_device() {
+        let (db, acct1) = setup_db().await;
+        let acct2 = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'two@example.com', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("acct2")
+        .last_insert_rowid();
+
+        let (dev, _tok) = db
+            .create_device_direct("Den TV", &[], 1_000)
+            .await
+            .expect("create");
+        assert!(db.device_accounts(dev.id).await.expect("empty").is_empty());
+
+        db.set_device_accounts(dev.id, &[acct1, acct2])
+            .await
+            .expect("set both");
+        let ids: Vec<i64> = db
+            .device_accounts(dev.id)
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(ids, vec![acct1, acct2]);
+
+        db.set_device_accounts(dev.id, &[acct2])
+            .await
+            .expect("replace with acct2");
+        let ids: Vec<i64> = db
+            .device_accounts(dev.id)
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(ids, vec![acct2]);
+
+        db.set_device_accounts(dev.id, &[])
+            .await
+            .expect("clear all");
+        assert!(db.device_accounts(dev.id).await.expect("cleared").is_empty());
+
+        // Missing device returns NotFound.
+        let err = db
+            .set_device_accounts(999_999, &[acct1])
+            .await
+            .expect_err("missing device");
+        assert!(matches!(err, AppError::NotFound));
+
+        // Unclaimed pending device is excluded from get_device & set_device_accounts.
+        let started = db
+            .start_pairing(2_000, PAIRING_TTL_MS)
+            .await
+            .expect("start");
+        let pending = db
+            .approve_pairing(&started.user_code, "Pending TV", &[], 2_500)
+            .await
+            .expect("approve");
+        assert!(db.get_device(pending.id).await.expect("get").is_none());
+        let err = db
+            .set_device_accounts(pending.id, &[acct1])
+            .await
+            .expect_err("pending device");
+        assert!(matches!(err, AppError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn link_account_to_all_devices_links_only_claimed_devices_idempotently() {
+        let (db, acct1) = setup_db().await;
+        let (dev1, _t1) = db
+            .create_device_direct("TV 1", &[], 1_000)
+            .await
+            .expect("dev1");
+        let (dev2, _t2) = db
+            .create_device_direct("TV 2", &[acct1], 1_000)
+            .await
+            .expect("dev2");
+        let started = db
+            .start_pairing(1_000, PAIRING_TTL_MS)
+            .await
+            .expect("start");
+        let pending = db
+            .approve_pairing(&started.user_code, "Pending TV", &[], 1_100)
+            .await
+            .expect("approve");
+
+        // dev1 gets linked; dev2 already has acct1; pending is ignored.
+        let added = db
+            .link_account_to_all_devices(acct1)
+            .await
+            .expect("link all");
+        assert_eq!(added, 1);
+        assert!(db.device_can_access_account(dev1.id, acct1).await.expect("dev1"));
+        assert!(db.device_can_access_account(dev2.id, acct1).await.expect("dev2"));
+        assert!(
+            !db.device_can_access_account(pending.id, acct1)
+                .await
+                .expect("pending")
+        );
+
+        // Idempotent second call adds 0 rows.
+        assert_eq!(
+            db.link_account_to_all_devices(acct1)
+                .await
+                .expect("idempotent"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn revoke_device_invalidates_bearer_token_and_cascades_accounts() {
+        let (db, acct) = setup_db().await;
+        let (dev, tok) = db
+            .create_device_direct("Bedroom TV", &[acct], 1_000)
+            .await
+            .expect("create");
+        let tok_hash = sha256_hex(tok.expose().as_bytes());
+        assert!(
+            db.authenticate_device(&tok_hash, 1_500)
+                .await
+                .expect("auth before")
+                .is_some()
+        );
+
+        assert!(db.revoke_device(dev.id).await.expect("revoke"));
+        assert!(
+            !db.revoke_device(dev.id)
+                .await
+                .expect("second revoke returns false")
+        );
+        assert!(
+            db.authenticate_device(&tok_hash, 2_000)
+                .await
+                .expect("auth after")
+                .is_none()
+        );
+        assert!(db.device_accounts(dev.id).await.expect("cascaded").is_empty());
     }
 }

@@ -15,7 +15,8 @@ use crate::crypto::{MasterKey, SecretText};
 use crate::error::{AppError, AppResult};
 use crate::providers::ProviderKind;
 
-use super::{Db, now_ms};
+use super::sync::PurgedCacheFile;
+use super::{Db, now_ms, rollback_tx};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountStatus {
@@ -59,6 +60,15 @@ pub struct Account {
     pub status: AccountStatus,
     pub secret_generation: i64,
     pub created_at: i64,
+}
+
+/// Result of deleting an account, including committed cache file paths that
+/// were cascade-deleted from `cache_entries` and should be unlinked from disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedAccount {
+    pub id: i64,
+    pub email: Option<String>,
+    pub purged_cache_files: Vec<PurgedCacheFile>,
 }
 
 /// Summary row combining `accounts`, `sync_state`, and media counts for the
@@ -324,6 +334,53 @@ impl Db {
             });
         }
         Ok(out)
+    }
+
+    /// Permanently unlink and delete an account, cascading `media_items`,
+    /// `albums`, `sync_state`, `device_accounts`, and `cache_entries`.
+    /// Returns `Ok(None)` if no account with `account_id` exists; otherwise
+    /// returns the deleted account metadata and any committed cache file paths
+    /// that callers should unlink from disk.
+    pub async fn delete_account(&self, account_id: i64) -> AppResult<Option<DeletedAccount>> {
+        let mut tx = self.begin_immediate().await?;
+        let row = sqlx::query("SELECT email FROM accounts WHERE id = ?")
+            .bind(account_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            rollback_tx(tx).await;
+            return Ok(None);
+        };
+        let email: Option<String> = row.try_get("email")?;
+
+        let cache_rows = sqlx::query(
+            "SELECT path, bytes FROM cache_entries \
+             WHERE account_id = ? AND path IS NOT NULL",
+        )
+        .bind(account_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut purged_cache_files = Vec::with_capacity(cache_rows.len());
+        for crow in cache_rows {
+            let path: String = crow.try_get("path")?;
+            let bytes_raw: i64 = crow.try_get("bytes")?;
+            purged_cache_files.push(PurgedCacheFile {
+                path,
+                bytes: u64::try_from(bytes_raw.max(0)).unwrap_or(0),
+            });
+        }
+
+        sqlx::query("DELETE FROM accounts WHERE id = ?")
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        Ok(Some(DeletedAccount {
+            id: account_id,
+            email,
+            purged_cache_files,
+        }))
     }
 }
 
@@ -669,6 +726,76 @@ mod tests {
                 .expect("some")
                 .status,
             AccountStatus::NeedsRelink
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_account_cascades_related_rows_and_returns_purged_cache_files() {
+        let (db, key) = test_db().await;
+        let acct = db
+            .upsert_google_account(&key, "del@example.com", &SecretText::new("m1"), "android-1")
+            .await
+            .expect("insert");
+        let (dev, _tok) = db
+            .create_device_direct("TV", &[acct.id], 1_000)
+            .await
+            .expect("dev");
+        sqlx::query(
+            "INSERT INTO media_items (account_id, provider, provider_key, dedup_key, kind) \
+             VALUES (?, 'google', 'MK1', 'DK1', 'photo')",
+        )
+        .bind(acct.id)
+        .execute(db.pool())
+        .await
+        .expect("media");
+        sqlx::query(
+            "INSERT INTO albums (account_id, provider_key, title, item_count, collection_type, \
+                                 sync_generation, created_at, updated_at) \
+             VALUES (?, 'ALB1', 'Trips', 1, 1, 1, 1, 1)",
+        )
+        .bind(acct.id)
+        .execute(db.pool())
+        .await
+        .expect("album");
+        sqlx::query(
+            "INSERT INTO cache_entries (key, account_id, path, bytes, fetched_at, last_access) \
+             VALUES ('k1', ?, 'aa/bb/k1-e1.jpg', 4096, 100, 100), \
+                    ('k2_neg', ?, NULL, 0, 100, 100)",
+        )
+        .bind(acct.id)
+        .bind(acct.id)
+        .execute(db.pool())
+        .await
+        .expect("cache entries");
+
+        let deleted = db
+            .delete_account(acct.id)
+            .await
+            .expect("delete")
+            .expect("existed");
+        assert_eq!(deleted.id, acct.id);
+        assert_eq!(deleted.email.as_deref(), Some("del@example.com"));
+        assert_eq!(
+            deleted.purged_cache_files,
+            vec![PurgedCacheFile {
+                path: "aa/bb/k1-e1.jpg".to_string(),
+                bytes: 4096,
+            }]
+        );
+
+        assert!(db.get_account(acct.id).await.expect("get").is_none());
+        assert!(db.device_accounts(dev.id).await.expect("dev accts").is_empty());
+        let counts = db.counts().await.expect("counts");
+        assert_eq!(counts.accounts, 0);
+        assert_eq!(counts.media_items, 0);
+        assert_eq!(counts.albums, 0);
+        assert_eq!(counts.cache_entries, 0);
+
+        assert!(
+            db.delete_account(acct.id)
+                .await
+                .expect("second delete")
+                .is_none()
         );
     }
 }

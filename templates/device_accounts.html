@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}TV Accounts — Lumen TV{% endblock %}
+{% block nav %}
+<div class="nav-links">
+<a href="/">Status</a>
+<a href="/pair">Approve TV</a>
+<a href="/link">Link Google</a>
+</div>
+<form method="post" action="/logout">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit" class="btn-secondary btn-sm">Sign out</button>
+</form>
+{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ device_name }}</h1>
+  <p class="muted">Device ID #{{ device_id }} &middot; Choose which linked accounts can appear on this TV.</p>
+</div>
+<div class="card">
+  {% match error %}
+    {% when Some with (msg) %}
+    <div class="banner banner-err">{{ msg }}</div>
+    {% when None %}
+  {% endmatch %}
+  {% if accounts.is_empty() %}
+  <div class="banner banner-warn">
+    No Google accounts are linked yet. <a href="/link">Link a Google account</a> first, then return here to grant this TV access.
+  </div>
+  <div class="actions">
+    <a class="btn btn-secondary" href="/">Back to Status</a>
+  </div>
+  {% else %}
+  <form method="post" action="/devices/{{ device_id }}/accounts">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Accounts shown on this TV</label>
+    <div class="check-list">
+      {% for acct in accounts %}
+      <label class="check-row">
+        <input type="checkbox" name="account_id" value="{{ acct.id }}"{% if acct.linked %} checked{% endif %}>
+        <span>{{ acct.email }} <span class="muted">({{ acct.provider }})</span></span>
+      </label>
+      {% endfor %}
+    </div>
+    <div class="actions">
+      <button type="submit">Save accounts</button>
+      <a class="btn btn-secondary" href="/">Cancel</a>
+    </div>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}

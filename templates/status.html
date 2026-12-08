@@ -117,8 +117,8 @@
         {% when None %}
       {% endmatch %}
     </div>
-    {% if sync_available %}
     <div class="actions">
+      {% if sync_available %}
       <form method="post" action="/sync" style="margin: 0;">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="account_id" value="{{ acct.id }}">
@@ -130,8 +130,12 @@
         <input type="hidden" name="mode" value="full">
         <button type="submit" class="btn-secondary btn-sm">Full resync</button>
       </form>
+      {% endif %}
+      <form method="post" action="/accounts/{{ acct.id }}/unlink" style="margin: 0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn-danger btn-sm">Unlink</button>
+      </form>
     </div>
-    {% endif %}
   </div>
   {% endfor %}
   {% endif %}
@@ -148,12 +152,24 @@
   {% for dev in devices %}
   <div class="row-item">
     <div class="row-main">
-      <div class="row-title"><strong>{{ dev.name }}</strong></div>
+      <div class="row-title">
+        <strong>{{ dev.name }}</strong>
+        {% if dev.account_count == 0 %}
+        <span class="badge badge-warn">no accounts</span>
+        {% endif %}
+      </div>
       <div class="muted row-meta">
         ID #{{ dev.id }} &middot; {{ dev.account_count }} linked account(s)
         {% match dev.last_seen_label %}
           {% when Some with (ts) %} &middot; last seen: {{ ts }}{% when None %} &middot; never seen{% endmatch %}
       </div>
+    </div>
+    <div class="actions">
+      <a class="btn btn-secondary btn-sm" href="/devices/{{ dev.id }}/accounts">Accounts</a>
+      <form method="post" action="/devices/{{ dev.id }}/revoke" style="margin: 0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn-danger btn-sm">Revoke</button>
+      </form>
     </div>
   </div>
   {% endfor %}

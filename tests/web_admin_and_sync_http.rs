@@ -1670,3 +1670,382 @@ async fn post_sync_full_mode_transitions_account_to_needs_resync_and_rejects_inv
         .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5))
         .await;
 }
+
+#[tokio::test]
+async fn web_device_accounts_management_and_csrf_guards() {
+    use axum::http::header::AUTHORIZATION;
+
+    let (state, clock, key, _dir) = make_state("device-accts", Some("pw-dev")).await;
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&state, "pw-dev").await;
+
+    // Pair a TV BEFORE linking any Google account (0 accounts).
+    let (device, tv_token) = state
+        .db
+        .create_device_direct("Kitchen TV", &[], clock.now_ms())
+        .await
+        .expect("create tv");
+
+    // Status page renders the stranded TV with "no accounts" badge and manage/revoke actions.
+    let status_resp = router(state.clone())
+        .oneshot(
+            Request::get("/")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("status");
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_html = body_string(status_resp).await;
+    assert!(status_html.contains("no accounts"));
+    assert!(status_html.contains(&format!("/devices/{}/accounts", device.id)));
+    assert!(status_html.contains(&format!("/devices/{}/revoke", device.id)));
+
+    // Link two accounts afterwards.
+    let acct1 = state
+        .db
+        .upsert_google_account(&key, "alice@example.com", &SecretText::new("m1"), "a1")
+        .await
+        .expect("acct1");
+    let acct2 = state
+        .db
+        .upsert_google_account(&key, "bob@example.com", &SecretText::new("m2"), "a2")
+        .await
+        .expect("acct2");
+
+    // GET /devices/{id}/accounts lists both accounts.
+    let page = router(state.clone())
+        .oneshot(
+            Request::get(format!("/devices/{}/accounts", device.id))
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("get device accounts");
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_web_security_headers(&page);
+    let html = body_string(page).await;
+    assert!(html.contains("Kitchen TV"));
+    assert!(html.contains("alice@example.com"));
+    assert!(html.contains("bob@example.com"));
+
+    // POST without valid CSRF is rejected with 403.
+    let bad_csrf = router(state.clone())
+        .oneshot(form_post(
+            &format!("/devices/{}/accounts", device.id),
+            Some(&cookie),
+            &format!("csrf_token=wrong&account_id={}", acct1.id),
+        ))
+        .await
+        .expect("bad csrf");
+    assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+    assert!(
+        state
+            .db
+            .device_accounts(device.id)
+            .await
+            .expect("accts")
+            .is_empty()
+    );
+
+    // POST with unknown account_id is rejected with 400.
+    let unknown = router(state.clone())
+        .oneshot(form_post(
+            &format!("/devices/{}/accounts", device.id),
+            Some(&cookie),
+            &format!("csrf_token={csrf}&account_id=999999"),
+        ))
+        .await
+        .expect("unknown acct");
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+
+    // POST attaching acct1 succeeds and immediately reflects in TV `/v1/me`.
+    let attach = router(state.clone())
+        .oneshot(form_post(
+            &format!("/devices/{}/accounts", device.id),
+            Some(&cookie),
+            &format!("csrf_token={csrf}&account_id={}", acct1.id),
+        ))
+        .await
+        .expect("attach");
+    assert_eq!(attach.status(), StatusCode::SEE_OTHER);
+    assert_eq!(attach.headers()[LOCATION], "/?msg=device_accounts_updated");
+
+    let me = router(state.clone())
+        .oneshot(
+            Request::get("/v1/me")
+                .header(AUTHORIZATION, format!("Bearer {}", tv_token.expose()))
+                .body(Body::empty())
+                .expect("me req"),
+        )
+        .await
+        .expect("me");
+    assert_eq!(me.status(), StatusCode::OK);
+    let me_json: Value = serde_json::from_str(&body_string(me).await).expect("json");
+    assert_eq!(me_json["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(me_json["accounts"][0]["email"], "alice@example.com");
+
+    // POST replacing acct1 with acct2 updates atomically.
+    let replace = router(state.clone())
+        .oneshot(form_post(
+            &format!("/devices/{}/accounts", device.id),
+            Some(&cookie),
+            &format!("csrf_token={csrf}&account_id={}", acct2.id),
+        ))
+        .await
+        .expect("replace");
+    assert_eq!(replace.status(), StatusCode::SEE_OTHER);
+    let linked: Vec<i64> = state
+        .db
+        .device_accounts(device.id)
+        .await
+        .expect("linked")
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(linked, vec![acct2.id]);
+
+    // POST with no account_id clears linked accounts back to 0.
+    let clear = router(state.clone())
+        .oneshot(form_post(
+            &format!("/devices/{}/accounts", device.id),
+            Some(&cookie),
+            &format!("csrf_token={csrf}"),
+        ))
+        .await
+        .expect("clear");
+    assert_eq!(clear.status(), StatusCode::SEE_OTHER);
+    assert!(
+        state
+            .db
+            .device_accounts(device.id)
+            .await
+            .expect("cleared")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn web_link_checkbox_grants_existing_paired_tvs_access() {
+    let (state, clock, key, _dir) = make_state("link-all-tvs", Some("pw-link")).await;
+    let linker = Arc::new(FakeLinker::ok(state.db.clone(), Arc::clone(&key)));
+    let state = state.with_account_linker(linker);
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&state, "pw-link").await;
+
+    let (tv, _tok) = state
+        .db
+        .create_device_direct("Living Room TV", &[], clock.now_ms())
+        .await
+        .expect("create tv");
+
+    let link_page = router(state.clone())
+        .oneshot(
+            Request::get("/link")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("get link");
+    assert_eq!(link_page.status(), StatusCode::OK);
+    let html = body_string(link_page).await;
+    assert!(html.contains("name=\"link_all_devices\""));
+    assert!(html.contains("1 paired TV(s)"));
+
+    let resp = router(state.clone())
+        .oneshot(form_post(
+            "/link",
+            Some(&cookie),
+            &format!("csrf_token={csrf}&oauth_token=oauth2_4/test-cookie&link_all_devices=1"),
+        ))
+        .await
+        .expect("post link");
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    let linked = state.db.device_accounts(tv.id).await.expect("device accts");
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].email.as_deref(), Some("linked@example.com"));
+}
+
+#[tokio::test]
+async fn web_device_revoke_invalidates_tv_bearer_token_immediately() {
+    use axum::http::header::AUTHORIZATION;
+
+    let (state, clock, _key, _dir) = make_state("device-revoke", Some("pw-rev")).await;
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&state, "pw-rev").await;
+    let (tv, tv_token) = state
+        .db
+        .create_device_direct("Patio TV", &[], clock.now_ms())
+        .await
+        .expect("create tv");
+
+    // Token works before revocation.
+    let before = router(state.clone())
+        .oneshot(
+            Request::get("/v1/me")
+                .header(AUTHORIZATION, format!("Bearer {}", tv_token.expose()))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("before");
+    assert_eq!(before.status(), StatusCode::OK);
+
+    // Bad CSRF does not revoke.
+    let bad = router(state.clone())
+        .oneshot(form_post(
+            &format!("/devices/{}/revoke", tv.id),
+            Some(&cookie),
+            "csrf_token=invalid",
+        ))
+        .await
+        .expect("bad csrf");
+    assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+
+    // Valid CSRF revokes and redirects.
+    let revoked = router(state.clone())
+        .oneshot(form_post(
+            &format!("/devices/{}/revoke", tv.id),
+            Some(&cookie),
+            &format!("csrf_token={csrf}"),
+        ))
+        .await
+        .expect("revoke");
+    assert_eq!(revoked.status(), StatusCode::SEE_OTHER);
+    assert_eq!(revoked.headers()[LOCATION], "/?msg=device_revoked");
+
+    // Bearer token is immediately rejected with 401.
+    let after = router(state.clone())
+        .oneshot(
+            Request::get("/v1/me")
+                .header(AUTHORIZATION, format!("Bearer {}", tv_token.expose()))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("after");
+    assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+
+    // Revoking again returns 404.
+    let second = router(state)
+        .oneshot(form_post(
+            &format!("/devices/{}/revoke", tv.id),
+            Some(&cookie),
+            &format!("csrf_token={csrf}"),
+        ))
+        .await
+        .expect("second");
+    assert_eq!(second.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn web_account_unlink_deletes_rows_clears_auth_and_reaps_cache_files() {
+    use lumen_tv::providers::google::GoogleAuthCache;
+    use lumen_tv::providers::google::auth::GoogleAuth;
+    use lumen_tv::providers::google::sync::AccountCredentials;
+
+    let (mut state, clock, key, dir) = make_state("acct-unlink", Some("pw-un")).await;
+    let auth_cache = Arc::new(GoogleAuthCache::new(
+        state.db.clone(),
+        Arc::clone(&key),
+        GoogleAuth::new().expect("auth"),
+    ));
+    let syncer = Arc::new(RecordingSyncer::immediate());
+    let worker = SyncWorker::with_jitter(
+        state.db.clone(),
+        syncer,
+        Duration::from_secs(3600),
+        Arc::new(FixedJitter(Duration::ZERO)),
+    );
+    state = state
+        .with_auth_cache(Arc::clone(&auth_cache))
+        .with_sync_worker(worker.clone());
+
+    let acct = state
+        .db
+        .upsert_google_account(&key, "old@example.com", &SecretText::new("master-old"), "aid-1")
+        .await
+        .expect("acct");
+    let (tv, _tok) = state
+        .db
+        .create_device_direct("TV", &[acct.id], clock.now_ms())
+        .await
+        .expect("tv");
+
+    // Populate GoogleAuthCache for this account.
+    auth_cache
+        .get_or_insert_with_credentials(
+            acct.id,
+            AccountCredentials {
+                email: "old@example.com".to_string(),
+                master_token: SecretText::new("master-old"),
+                android_id: "aid-1".to_string(),
+                secret_generation: acct.secret_generation,
+                secret_fingerprint: "fp1".to_string(),
+            },
+        )
+        .expect("seed auth cache");
+    assert_eq!(auth_cache.cached_generation(acct.id), Some(acct.secret_generation));
+
+    // Seed a cached image file on disk + DB row for this account.
+    let rel_path = "ab/cd/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jpg";
+    let full_path = dir.path().join(rel_path);
+    std::fs::create_dir_all(full_path.parent().unwrap()).expect("mkdir");
+    std::fs::write(&full_path, b"\xff\xd8\xff\xe0cached-jpg").expect("write");
+    sqlx::query(
+        "INSERT INTO cache_entries (key, account_id, path, bytes, content_type, etag, fetched_at, last_access) \
+         VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, ?, 14, 'image/jpeg', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 1000, 1000)",
+    )
+    .bind(acct.id)
+    .bind(rel_path)
+    .execute(state.db.pool())
+    .await
+    .expect("seed cache row");
+
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&state, "pw-un").await;
+
+    // Bad CSRF rejected with 403; account and file remain untouched.
+    let bad = router(state.clone())
+        .oneshot(form_post(
+            &format!("/accounts/{}/unlink", acct.id),
+            Some(&cookie),
+            "csrf_token=bad",
+        ))
+        .await
+        .expect("bad csrf");
+    assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+    assert!(full_path.exists());
+
+    // Valid CSRF unlinks account, drops auth cache, and deletes cached file on disk.
+    let ok = router(state.clone())
+        .oneshot(form_post(
+            &format!("/accounts/{}/unlink", acct.id),
+            Some(&cookie),
+            &format!("csrf_token={csrf}"),
+        ))
+        .await
+        .expect("unlink");
+    assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+    assert_eq!(ok.headers()[LOCATION], "/?msg=account_unlinked");
+
+    assert!(state.db.get_account(acct.id).await.expect("get").is_none());
+    assert!(state.db.device_accounts(tv.id).await.expect("tv accts").is_empty());
+    assert_eq!(auth_cache.cached_generation(acct.id), None);
+    assert!(!full_path.exists(), "cached image file must be reaped promptly");
+
+    // Second unlink returns 404.
+    let second = router(state)
+        .oneshot(form_post(
+            &format!("/accounts/{}/unlink", acct.id),
+            Some(&cookie),
+            &format!("csrf_token={csrf}"),
+        ))
+        .await
+        .expect("second");
+    assert_eq!(second.status(), StatusCode::NOT_FOUND);
+
+    worker
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await;
+}

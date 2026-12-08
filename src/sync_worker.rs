@@ -345,6 +345,13 @@ impl SyncWorker {
         lock.try_lock().is_err()
     }
 
+    /// Drop idle per-account lock and pending-rerun state for an unlinked
+    /// account. If a sync is currently in flight, clears any queued rerun so
+    /// the task will exit cleanly without rescheduling.
+    pub fn forget_account(&self, account_id: i64) {
+        self.inner.remove_idle_account_lock(account_id);
+    }
+
     /// Total panics observed across worker tasks since creation.
     pub fn panicked_task_count(&self) -> usize {
         self.inner.panicked_tasks.load(Ordering::SeqCst)

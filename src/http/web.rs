@@ -31,7 +31,7 @@ use askama::Template;
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, LOCATION, REFERRER_POLICY,
     RETRY_AFTER, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
@@ -646,6 +646,12 @@ fn flash_message(code: Option<&str>) -> Option<(FlashKind, &'static str)> {
             FlashKind::Ok,
             "TV approved. It will finish pairing on its next poll.",
         )),
+        "device_accounts_updated" => Some((FlashKind::Ok, "TV account access updated.")),
+        "device_revoked" => Some((FlashKind::Ok, "TV device revoked.")),
+        "account_unlinked" => Some((
+            FlashKind::Ok,
+            "Google account unlinked and cached files cleaned up.",
+        )),
         "sync_started" => Some((FlashKind::Ok, "Background library sync started.")),
         "resync_started" => Some((FlashKind::Ok, "Background full resync started.")),
         "sync_already_running" => Some((FlashKind::Warn, "Sync is already running.")),
@@ -705,6 +711,12 @@ pub fn web_router() -> Router<AppState> {
         .route("/logout", post(post_logout))
         .route("/link", get(get_link).post(post_link))
         .route("/pair", get(get_pair).post(post_pair))
+        .route(
+            "/devices/{id}/accounts",
+            get(get_device_accounts).post(post_device_accounts),
+        )
+        .route("/devices/{id}/revoke", post(post_device_revoke))
+        .route("/accounts/{id}/unlink", post(post_account_unlink))
         .route("/sync", post(post_sync))
         .layer(DefaultBodyLimit::max(MAX_WEB_FORM_BYTES))
         .layer(middleware::from_fn(web_security_headers_middleware))
@@ -769,6 +781,24 @@ struct LinkTemplate<'a> {
     csrf_token: &'a str,
     error: Option<&'a str>,
     linker_available: bool,
+    paired_device_count: usize,
+}
+
+struct DeviceAccountOption {
+    id: i64,
+    email: String,
+    provider: &'static str,
+    linked: bool,
+}
+
+#[derive(Template)]
+#[template(path = "device_accounts.html")]
+struct DeviceAccountsTemplate<'a> {
+    csrf_token: &'a str,
+    error: Option<&'a str>,
+    device_id: i64,
+    device_name: String,
+    accounts: Vec<DeviceAccountOption>,
 }
 
 struct PairAccountOption {
@@ -1060,12 +1090,20 @@ async fn get_status(
 }
 
 async fn get_link(State(state): State<AppState>, session: AdminSession) -> Response {
+    let paired_device_count = match state.db.list_devices().await {
+        Ok(devices) => devices.len(),
+        Err(err) => {
+            tracing::error!(error = %err, "failed loading devices for link page");
+            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
     render_html(
         StatusCode::OK,
         &LinkTemplate {
             csrf_token: session.csrf_token(),
             error: None,
             linker_available: state.account_linker.is_some(),
+            paired_device_count,
         },
     )
 }
@@ -1080,10 +1118,37 @@ async fn post_link(
     let mut form = FormFields::parse(&body)?;
     let csrf = form.take_secret("csrf_token")?;
     let oauth_token = form.take_secret("oauth_token")?;
+    let link_all_devices_raw = form.take_unique("link_all_devices")?;
     form.finish()?;
     if !session.verify_csrf(csrf.as_ref()) {
         return Ok(csrf_forbidden());
     }
+
+    let grant_all_devices = match link_all_devices_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => false,
+        Some("1" | "on" | "true") => true,
+        Some(_) => {
+            return Ok(plain_error(
+                StatusCode::BAD_REQUEST,
+                "invalid link_all_devices value",
+            ));
+        }
+    };
+
+    let paired_device_count = match state.db.list_devices().await {
+        Ok(devices) => devices.len(),
+        Err(err) => {
+            tracing::error!(error = %err, "failed loading devices for link submission");
+            return Ok(plain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error",
+            ));
+        }
+    };
 
     let Some(linker) = &state.account_linker else {
         return Ok(render_html(
@@ -1092,6 +1157,7 @@ async fn post_link(
                 csrf_token: session.csrf_token(),
                 error: Some("Google account linking is not configured on this server."),
                 linker_available: false,
+                paired_device_count,
             },
         ));
     };
@@ -1103,6 +1169,7 @@ async fn post_link(
                 csrf_token: session.csrf_token(),
                 error: Some("Please paste a non-empty oauth_token cookie."),
                 linker_available: true,
+                paired_device_count,
             },
         ));
     };
@@ -1113,6 +1180,24 @@ async fn post_link(
                 account_id = account.id,
                 "linked Google account via admin web UI"
             );
+            if grant_all_devices {
+                match state.db.link_account_to_all_devices(account.id).await {
+                    Ok(linked_devices) => {
+                        tracing::info!(
+                            account_id = account.id,
+                            linked_devices,
+                            "granted existing paired TVs access to newly linked account"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            account_id = account.id,
+                            error = %err,
+                            "failed granting existing paired TVs access to newly linked account"
+                        );
+                    }
+                }
+            }
             let flash_location = if let Some(worker) = &state.sync_worker {
                 match worker.trigger_account_after_relink(account.id).await {
                     Ok(TriggerOutcome::Started) => "/?msg=account_linked",
@@ -1203,6 +1288,7 @@ async fn post_link(
                     csrf_token: session.csrf_token(),
                     error: Some(msg),
                     linker_available: true,
+                    paired_device_count,
                 },
             )
         }
@@ -1382,6 +1468,209 @@ async fn post_pair(
     )
 }
 
+async fn get_device_accounts(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(device_id): Path<i64>,
+) -> Response {
+    let device = match state.db.get_device(device_id).await {
+        Ok(Some(dev)) => dev,
+        Ok(None) => return plain_error(StatusCode::NOT_FOUND, "device not found"),
+        Err(err) => {
+            tracing::error!(device_id, error = %err, "failed loading device for accounts page");
+            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+    let accounts = match load_device_account_options(&state.db, device_id).await {
+        Ok(opts) => opts,
+        Err(err) => {
+            tracing::error!(device_id, error = %err, "failed loading accounts for device page");
+            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+    render_html(
+        StatusCode::OK,
+        &DeviceAccountsTemplate {
+            csrf_token: session.csrf_token(),
+            error: None,
+            device_id: device.id,
+            device_name: device.name,
+            accounts,
+        },
+    )
+}
+
+async fn post_device_accounts(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(device_id): Path<i64>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    check_web_post_request(&headers)?;
+    let mut form = FormFields::parse(&body)?;
+    let csrf = form.take_secret("csrf_token")?;
+    let raw_account_ids = form.take_all("account_id");
+    form.finish()?;
+    if !session.verify_csrf(csrf.as_ref()) {
+        return Ok(csrf_forbidden());
+    }
+
+    let device = match state.db.get_device(device_id).await {
+        Ok(Some(dev)) => dev,
+        Ok(None) => return Ok(plain_error(StatusCode::NOT_FOUND, "device not found")),
+        Err(err) => {
+            tracing::error!(device_id, error = %err, "failed loading device for account update");
+            return Ok(plain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error",
+            ));
+        }
+    };
+    let accounts = match load_device_account_options(&state.db, device_id).await {
+        Ok(opts) => opts,
+        Err(err) => {
+            tracing::error!(device_id, error = %err, "failed loading accounts for device update");
+            return Ok(plain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error",
+            ));
+        }
+    };
+    let valid_ids: HashSet<i64> = accounts.iter().map(|a| a.id).collect();
+    let mut selected_account_ids = Vec::with_capacity(raw_account_ids.len());
+    for raw_id in &raw_account_ids {
+        let Ok(id) = raw_id.trim().parse::<i64>() else {
+            return Ok(render_html(
+                StatusCode::BAD_REQUEST,
+                &DeviceAccountsTemplate {
+                    csrf_token: session.csrf_token(),
+                    error: Some("Invalid account selection."),
+                    device_id: device.id,
+                    device_name: device.name,
+                    accounts,
+                },
+            ));
+        };
+        if !valid_ids.contains(&id) {
+            return Ok(render_html(
+                StatusCode::BAD_REQUEST,
+                &DeviceAccountsTemplate {
+                    csrf_token: session.csrf_token(),
+                    error: Some("Selected account does not exist."),
+                    device_id: device.id,
+                    device_name: device.name,
+                    accounts,
+                },
+            ));
+        }
+        selected_account_ids.push(id);
+    }
+
+    match state
+        .db
+        .set_device_accounts(device_id, &selected_account_ids)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                device_id,
+                account_count = selected_account_ids.len(),
+                "updated device accounts via admin web UI"
+            );
+            Ok(redirect_see_other("/?msg=device_accounts_updated"))
+        }
+        Err(AppError::NotFound) => Ok(plain_error(StatusCode::NOT_FOUND, "device not found")),
+        Err(err) => {
+            tracing::error!(device_id, error = %err, "failed updating device accounts via web");
+            Ok(plain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error",
+            ))
+        }
+    }
+}
+
+async fn post_device_revoke(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(device_id): Path<i64>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    check_web_post_request(&headers)?;
+    let mut form = FormFields::parse(&body)?;
+    let csrf = form.take_secret("csrf_token")?;
+    form.finish()?;
+    if !session.verify_csrf(csrf.as_ref()) {
+        return Ok(csrf_forbidden());
+    }
+
+    match state.db.revoke_device(device_id).await {
+        Ok(true) => {
+            tracing::info!(device_id, "revoked TV device via admin web UI");
+            Ok(redirect_see_other("/?msg=device_revoked"))
+        }
+        Ok(false) => Ok(plain_error(StatusCode::NOT_FOUND, "device not found")),
+        Err(err) => {
+            tracing::error!(device_id, error = %err, "failed revoking device via web");
+            Ok(plain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error",
+            ))
+        }
+    }
+}
+
+async fn post_account_unlink(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(account_id): Path<i64>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    check_web_post_request(&headers)?;
+    let mut form = FormFields::parse(&body)?;
+    let csrf = form.take_secret("csrf_token")?;
+    form.finish()?;
+    if !session.verify_csrf(csrf.as_ref()) {
+        return Ok(csrf_forbidden());
+    }
+
+    match state.db.delete_account(account_id).await {
+        Ok(Some(deleted)) => {
+            if let Some(auth_cache) = &state.auth_cache {
+                auth_cache.invalidate_account(account_id);
+            }
+            if let Some(worker) = &state.sync_worker {
+                worker.forget_account(account_id);
+            }
+            let purged = state.cache.purge_files(&deleted.purged_cache_files).await;
+            if let Err(err) = state.cache.gc().await {
+                tracing::warn!(
+                    account_id,
+                    error = %err,
+                    "cache gc after account unlink failed"
+                );
+            }
+            tracing::info!(
+                account_id,
+                purged_cache_files = purged,
+                "unlinked Google account via admin web UI"
+            );
+            Ok(redirect_see_other("/?msg=account_unlinked"))
+        }
+        Ok(None) => Ok(plain_error(StatusCode::NOT_FOUND, "account not found")),
+        Err(err) => {
+            tracing::error!(account_id, error = %err, "failed unlinking account via web");
+            Ok(plain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error",
+            ))
+        }
+    }
+}
+
 async fn post_sync(
     State(state): State<AppState>,
     session: AdminSession,
@@ -1487,6 +1776,28 @@ async fn load_pair_account_options(db: &Db) -> AppResult<Vec<PairAccountOption>>
             id: a.id,
             email: a.email.unwrap_or_else(|| format!("account #{}", a.id)),
             provider: a.provider.as_str(),
+        })
+        .collect())
+}
+
+async fn load_device_account_options(
+    db: &Db,
+    device_id: i64,
+) -> AppResult<Vec<DeviceAccountOption>> {
+    let accounts = db.list_accounts().await?;
+    let linked_ids: HashSet<i64> = db
+        .device_accounts(device_id)
+        .await?
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    Ok(accounts
+        .into_iter()
+        .map(|a| DeviceAccountOption {
+            id: a.id,
+            email: a.email.unwrap_or_else(|| format!("account #{}", a.id)),
+            provider: a.provider.as_str(),
+            linked: linked_ids.contains(&a.id),
         })
         .collect())
 }
