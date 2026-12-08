@@ -13,9 +13,21 @@ use crate::providers::google::parse::MediaItem;
 
 use super::{Db, now_ms};
 
+/// In-progress delta cycle state persisted while paging within a single delta
+/// cycle so crashes, transient errors, cancellations, or page-budget stops can
+/// resume from `resume_token` instead of restarting from `state(sync_token)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaCycle {
+    pub resume_token: String,
+    pub pending_sync_token: String,
+    pub trigger_next: bool,
+}
+
 /// Persisted sync state (mirrors PLAN.md's state machine). During init
 /// paging, `pending_sync_token` is the sync token delivered by the first
-/// `get_library_state` page, held until init completes.
+/// `get_library_state` page, held until init completes. During delta paging,
+/// `cycle` holds the active resume token, the target sync token to commit when
+/// paging finishes, and whether the server requested another delta cycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncState {
     Uninitialized,
@@ -25,8 +37,16 @@ pub enum SyncState {
     },
     Ready {
         sync_token: String,
+        cycle: Option<DeltaCycle>,
     },
     NeedsResync,
+}
+
+struct PersistedTokens<'a> {
+    sync_token: Option<&'a str>,
+    resume_token: Option<&'a str>,
+    pending_sync_token: Option<&'a str>,
+    pending_trigger_next: i64,
 }
 
 impl SyncState {
@@ -39,27 +59,75 @@ impl SyncState {
         }
     }
 
-    fn tokens(&self) -> (Option<&str>, Option<&str>) {
+    fn persisted_tokens(&self) -> PersistedTokens<'_> {
         match self {
-            Self::Uninitialized | Self::NeedsResync => (None, None),
+            Self::Uninitialized | Self::NeedsResync => PersistedTokens {
+                sync_token: None,
+                resume_token: None,
+                pending_sync_token: None,
+                pending_trigger_next: 0,
+            },
             Self::Initializing {
                 resume_token,
                 pending_sync_token,
-            } => (
-                pending_sync_token.as_deref().filter(|s| !s.is_empty()),
-                Some(resume_token.as_str()),
-            ),
-            Self::Ready { sync_token } => (Some(sync_token.as_str()), None),
+            } => PersistedTokens {
+                sync_token: pending_sync_token.as_deref().filter(|s| !s.is_empty()),
+                resume_token: Some(resume_token.as_str()),
+                pending_sync_token: None,
+                pending_trigger_next: 0,
+            },
+            Self::Ready {
+                sync_token,
+                cycle: None,
+            } => PersistedTokens {
+                sync_token: Some(sync_token.as_str()),
+                resume_token: None,
+                pending_sync_token: None,
+                pending_trigger_next: 0,
+            },
+            Self::Ready {
+                sync_token,
+                cycle: Some(cycle),
+            } => PersistedTokens {
+                sync_token: Some(sync_token.as_str()),
+                resume_token: Some(cycle.resume_token.as_str()),
+                pending_sync_token: Some(cycle.pending_sync_token.as_str()),
+                pending_trigger_next: i64::from(cycle.trigger_next),
+            },
         }
     }
 }
 
-/// Loaded sync state paired with its optimistic-concurrency version.
-/// `version == None` means no `sync_state` row existed yet.
+/// Loaded sync state paired with its optimistic-concurrency version and
+/// monotonic mark-and-sweep generation. `version == None` means no `sync_state`
+/// row existed yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncCursor {
     pub state: SyncState,
     pub version: Option<i64>,
+    pub sync_generation: i64,
+}
+
+/// How [`Db::apply_sync_page`] interacts with `sync_generation` and stale-row
+/// sweeping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncGenerationOp {
+    /// Keep the cursor's existing `sync_generation` and do not sweep (delta sync).
+    Preserve,
+    /// Stamp `sync_state` and upserted items with `generation` without sweeping
+    /// (in-progress init page, or init ending in [`SyncState::NeedsResync`]).
+    Stamp { generation: i64 },
+    /// Stamp `sync_state` and upserted items with `generation`, then delete any
+    /// `media_items` for this account with `sync_generation < generation`
+    /// (atomic mark-and-sweep on full sync completion).
+    StampAndSweep { generation: i64 },
+}
+
+/// Result of committing one sync page atomically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncPageCommit {
+    pub cursor: SyncCursor,
+    pub swept_items: u64,
 }
 
 /// Saturating u64 -> i64 for SQLite storage (wire values are realistic
@@ -69,11 +137,13 @@ fn clamp_i64(v: u64) -> i64 {
 }
 
 impl Db {
-    /// Load the account's sync state and optimistic-concurrency version; a
-    /// missing row is `Uninitialized` with `version: None`.
+    /// Load the account's sync state, optimistic-concurrency version, and
+    /// monotonic `sync_generation`; a missing row is `Uninitialized` with
+    /// `version: None` and `sync_generation: 0`.
     pub async fn load_sync_cursor(&self, account_id: i64) -> AppResult<SyncCursor> {
         let row = sqlx::query(
-            "SELECT status, sync_token, resume_token, version \
+            "SELECT status, sync_token, resume_token, pending_sync_token, \
+                    pending_trigger_next, sync_generation, version \
              FROM sync_state WHERE account_id = ?",
         )
         .bind(account_id)
@@ -83,12 +153,32 @@ impl Db {
             return Ok(SyncCursor {
                 state: SyncState::Uninitialized,
                 version: None,
+                sync_generation: 0,
             });
         };
         let status: String = row.try_get("status")?;
         let sync_token: Option<String> = row.try_get("sync_token")?;
         let resume_token: Option<String> = row.try_get("resume_token")?;
+        let pending_sync_token: Option<String> = row.try_get("pending_sync_token")?;
+        let pending_trigger_next_raw: i64 = row.try_get("pending_trigger_next")?;
+        let sync_generation: i64 = row.try_get("sync_generation")?;
         let version: i64 = row.try_get("version")?;
+
+        if sync_generation < 0 {
+            return Err(AppError::Internal(format!(
+                "corrupt sync_state for account {account_id}: negative sync_generation {sync_generation}"
+            )));
+        }
+        let trigger_next = match pending_trigger_next_raw {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(AppError::Internal(format!(
+                    "corrupt sync_state for account {account_id}: invalid pending_trigger_next {other}"
+                )));
+            }
+        };
+
         let state = match status.as_str() {
             "uninitialized" => SyncState::Uninitialized,
             "initializing" => {
@@ -108,7 +198,34 @@ impl Db {
                         "corrupt sync_state for account {account_id}: status 'ready' missing sync_token"
                     ))
                 })?;
-                SyncState::Ready { sync_token }
+                let resume = resume_token.filter(|s| !s.is_empty());
+                let pending = pending_sync_token.filter(|s| !s.is_empty());
+                let cycle = match (resume, pending) {
+                    (None, None) => {
+                        if trigger_next {
+                            return Err(AppError::Internal(format!(
+                                "corrupt sync_state for account {account_id}: status 'ready' has pending_trigger_next without active delta cycle"
+                            )));
+                        }
+                        None
+                    }
+                    (Some(resume_token), Some(pending_sync_token)) => Some(DeltaCycle {
+                        resume_token,
+                        pending_sync_token,
+                        trigger_next,
+                    }),
+                    (Some(_), None) => {
+                        return Err(AppError::Internal(format!(
+                            "corrupt sync_state for account {account_id}: status 'ready' has resume_token without pending_sync_token"
+                        )));
+                    }
+                    (None, Some(_)) => {
+                        return Err(AppError::Internal(format!(
+                            "corrupt sync_state for account {account_id}: status 'ready' has pending_sync_token without resume_token"
+                        )));
+                    }
+                };
+                SyncState::Ready { sync_token, cycle }
             }
             "needs_resync" => SyncState::NeedsResync,
             other => {
@@ -120,6 +237,7 @@ impl Db {
         Ok(SyncCursor {
             state,
             version: Some(version),
+            sync_generation,
         })
     }
 
@@ -129,7 +247,7 @@ impl Db {
     }
 
     /// Apply one fetched page and advance the state atomically using
-    /// compare-and-swap against `expected`. Returns the updated [`SyncCursor`]
+    /// compare-and-swap against `expected`. Returns the updated [`SyncPageCommit`]
     /// on success, or [`AppError::SyncConflict`] (with the entire transaction
     /// rolled back) if another sync process concurrently modified `sync_state`.
     pub async fn apply_sync_page(
@@ -139,11 +257,28 @@ impl Db {
         items: &[MediaItem],
         deletions: &[String],
         next: &SyncState,
-    ) -> AppResult<SyncCursor> {
+        gen_op: SyncGenerationOp,
+    ) -> AppResult<SyncPageCommit> {
         match next {
-            SyncState::Ready { sync_token } if sync_token.is_empty() => {
+            SyncState::Ready { sync_token, .. } if sync_token.is_empty() => {
                 return Err(AppError::Internal(
                     "cannot persist sync_state 'ready' with empty sync_token".to_string(),
+                ));
+            }
+            SyncState::Ready {
+                cycle: Some(cycle), ..
+            } if cycle.resume_token.is_empty() => {
+                return Err(AppError::Internal(
+                    "cannot persist sync_state 'ready' delta cycle with empty resume_token"
+                        .to_string(),
+                ));
+            }
+            SyncState::Ready {
+                cycle: Some(cycle), ..
+            } if cycle.pending_sync_token.is_empty() => {
+                return Err(AppError::Internal(
+                    "cannot persist sync_state 'ready' delta cycle with empty pending_sync_token"
+                        .to_string(),
                 ));
             }
             SyncState::Initializing { resume_token, .. } if resume_token.is_empty() => {
@@ -157,8 +292,34 @@ impl Db {
             | SyncState::NeedsResync => {}
         }
 
-        let (sync_token, resume_token) = next.tokens();
-        let last_sync_at: Option<i64> = matches!(next, SyncState::Ready { .. }).then(now_ms);
+        let (next_generation, sweep) = match gen_op {
+            SyncGenerationOp::Preserve => (expected.sync_generation, false),
+            SyncGenerationOp::Stamp { generation } => (generation, false),
+            SyncGenerationOp::StampAndSweep { generation } => {
+                if !matches!(next, SyncState::Ready { cycle: None, .. }) {
+                    return Err(AppError::Internal(
+                        "cannot sweep stale media items unless transitioning to ready without an active delta cycle"
+                            .to_string(),
+                    ));
+                }
+                (generation, true)
+            }
+        };
+        if next_generation < 0 {
+            return Err(AppError::Internal(format!(
+                "cannot persist negative sync_generation {next_generation}"
+            )));
+        }
+        if next_generation < expected.sync_generation {
+            return Err(AppError::Internal(format!(
+                "sync_generation cannot decrease from {} to {next_generation}",
+                expected.sync_generation
+            )));
+        }
+
+        let next_tokens = next.persisted_tokens();
+        let last_sync_at: Option<i64> =
+            matches!(next, SyncState::Ready { cycle: None, .. }).then(now_ms);
 
         let mut tx = self.pool.begin().await?;
 
@@ -172,14 +333,18 @@ impl Db {
                 }
                 let res = sqlx::query(
                     "INSERT INTO sync_state \
-                         (account_id, status, sync_token, resume_token, last_sync_at, last_error, version) \
-                     VALUES (?, ?, ?, ?, ?, NULL, 1) \
+                         (account_id, status, sync_token, resume_token, pending_sync_token, \
+                          pending_trigger_next, sync_generation, last_sync_at, last_error, version) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1) \
                      ON CONFLICT (account_id) DO NOTHING",
                 )
                 .bind(account_id)
                 .bind(next.status_str())
-                .bind(sync_token)
-                .bind(resume_token)
+                .bind(next_tokens.sync_token)
+                .bind(next_tokens.resume_token)
+                .bind(next_tokens.pending_sync_token)
+                .bind(next_tokens.pending_trigger_next)
+                .bind(next_generation)
                 .bind(last_sync_at)
                 .execute(&mut *tx)
                 .await?;
@@ -192,27 +357,38 @@ impl Db {
                 let next_version = expected_version
                     .checked_add(1)
                     .ok_or_else(|| AppError::Internal("sync_state version overflow".to_string()))?;
-                let (exp_sync, exp_resume) = expected.state.tokens();
+                let exp_tokens = expected.state.persisted_tokens();
                 let res = sqlx::query(
                     "UPDATE sync_state \
                      SET status = ?, sync_token = ?, resume_token = ?, \
+                         pending_sync_token = ?, pending_trigger_next = ?, \
+                         sync_generation = ?, \
                          last_sync_at = COALESCE(?, last_sync_at), \
                          last_error = NULL, version = ? \
                      WHERE account_id = ? \
                        AND status = ? \
                        AND NULLIF(sync_token, '') IS ? \
                        AND NULLIF(resume_token, '') IS ? \
+                       AND NULLIF(pending_sync_token, '') IS ? \
+                       AND pending_trigger_next = ? \
+                       AND sync_generation = ? \
                        AND version = ?",
                 )
                 .bind(next.status_str())
-                .bind(sync_token)
-                .bind(resume_token)
+                .bind(next_tokens.sync_token)
+                .bind(next_tokens.resume_token)
+                .bind(next_tokens.pending_sync_token)
+                .bind(next_tokens.pending_trigger_next)
+                .bind(next_generation)
                 .bind(last_sync_at)
                 .bind(next_version)
                 .bind(account_id)
                 .bind(expected.state.status_str())
-                .bind(exp_sync)
-                .bind(exp_resume)
+                .bind(exp_tokens.sync_token)
+                .bind(exp_tokens.resume_token)
+                .bind(exp_tokens.pending_sync_token)
+                .bind(exp_tokens.pending_trigger_next)
+                .bind(expected.sync_generation)
                 .bind(expected_version)
                 .execute(&mut *tx)
                 .await?;
@@ -228,8 +404,9 @@ impl Db {
                 "INSERT INTO media_items ( \
                      account_id, provider, provider_key, dedup_key, kind, file_name, \
                      width, height, size_bytes, taken_at, tz_offset, content_version, \
-                     location_name, is_trashed, is_archived, is_favorite, is_locked, updated_at \
-                 ) VALUES (?, 'google', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     location_name, is_trashed, is_archived, is_favorite, is_locked, \
+                     sync_generation, updated_at \
+                 ) VALUES (?, 'google', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (account_id, provider_key) DO UPDATE SET \
                      dedup_key = excluded.dedup_key, kind = excluded.kind, \
                      file_name = excluded.file_name, width = excluded.width, \
@@ -239,6 +416,7 @@ impl Db {
                      location_name = excluded.location_name, \
                      is_trashed = excluded.is_trashed, is_archived = excluded.is_archived, \
                      is_favorite = excluded.is_favorite, is_locked = excluded.is_locked, \
+                     sync_generation = excluded.sync_generation, \
                      updated_at = excluded.updated_at",
             )
             .bind(account_id)
@@ -257,6 +435,7 @@ impl Db {
             .bind(i64::from(item.is_archived))
             .bind(i64::from(item.is_favorite))
             .bind(i64::from(item.is_locked))
+            .bind(next_generation)
             .bind(now_ms())
             .execute(&mut *tx)
             .await?;
@@ -270,10 +449,25 @@ impl Db {
                 .await?;
         }
 
+        let swept_items = if sweep {
+            sqlx::query("DELETE FROM media_items WHERE account_id = ? AND sync_generation < ?")
+                .bind(account_id)
+                .bind(next_generation)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+        } else {
+            0
+        };
+
         tx.commit().await?;
-        Ok(SyncCursor {
-            state: next.clone(),
-            version: Some(new_version),
+        Ok(SyncPageCommit {
+            cursor: SyncCursor {
+                state: next.clone(),
+                version: Some(new_version),
+                sync_generation: next_generation,
+            },
+            swept_items,
         })
     }
 
@@ -369,15 +563,26 @@ mod tests {
     async fn page_and_state_commit_together() {
         let (db, id) = test_db().await;
         let initial = db.load_sync_cursor(id).await.expect("cursor");
+        assert_eq!(initial.sync_generation, 0);
         let next = SyncState::Initializing {
             resume_token: "R1".to_string(),
             pending_sync_token: Some("S1".to_string()),
         };
-        let cursor = db
-            .apply_sync_page(id, &initial, &[item("K1"), item("K2")], &[], &next)
+        let commit = db
+            .apply_sync_page(
+                id,
+                &initial,
+                &[item("K1"), item("K2")],
+                &[],
+                &next,
+                SyncGenerationOp::Stamp { generation: 1 },
+            )
             .await
             .expect("apply");
+        let cursor = commit.cursor;
         assert_eq!(cursor.version, Some(1));
+        assert_eq!(cursor.sync_generation, 1);
+        assert_eq!(commit.swept_items, 0);
         assert_eq!(db.load_sync_state(id).await.expect("state"), next);
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM media_items WHERE account_id = ?")
@@ -388,7 +593,7 @@ mod tests {
         assert_eq!(count, 2);
 
         // Re-applying with the updated cursor succeeds atomically.
-        let cursor2 = db
+        let commit2 = db
             .apply_sync_page(
                 id,
                 &cursor,
@@ -396,11 +601,14 @@ mod tests {
                 &["K2".to_string()],
                 &SyncState::Ready {
                     sync_token: "S1".to_string(),
+                    cycle: None,
                 },
+                SyncGenerationOp::StampAndSweep { generation: 1 },
             )
             .await
             .expect("reapply");
-        assert_eq!(cursor2.version, Some(2));
+        assert_eq!(commit2.cursor.version, Some(2));
+        assert_eq!(commit2.swept_items, 0);
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM media_items WHERE account_id = ?")
                 .bind(id)
@@ -411,7 +619,8 @@ mod tests {
         assert_eq!(
             db.load_sync_state(id).await.expect("state"),
             SyncState::Ready {
-                sync_token: "S1".to_string()
+                sync_token: "S1".to_string(),
+                cycle: None,
             }
         );
     }
@@ -435,7 +644,8 @@ mod tests {
                 "INSERT INTO sync_state (account_id, status, sync_token, resume_token) \
                  VALUES (?, ?, NULL, NULL) \
                  ON CONFLICT (account_id) DO UPDATE SET \
-                     status = excluded.status, sync_token = NULL, resume_token = NULL",
+                     status = excluded.status, sync_token = NULL, resume_token = NULL, \
+                     pending_sync_token = NULL, pending_trigger_next = 0",
             )
             .bind(id)
             .bind(status)
@@ -448,7 +658,8 @@ mod tests {
         // 'ready' with NULL or empty sync_token is rejected.
         for bad_token in [None, Some("")] {
             sqlx::query(
-                "UPDATE sync_state SET status = 'ready', sync_token = ?, resume_token = NULL \
+                "UPDATE sync_state SET status = 'ready', sync_token = ?, resume_token = NULL, \
+                 pending_sync_token = NULL, pending_trigger_next = 0 \
                  WHERE account_id = ?",
             )
             .bind(bad_token)
@@ -463,10 +674,87 @@ mod tests {
             assert!(err.to_string().contains("missing sync_token"), "{err}");
         }
 
+        // 'ready' with half-populated delta cycle columns is rejected.
+        sqlx::query(
+            "UPDATE sync_state SET status = 'ready', sync_token = 'S1', resume_token = 'R1', \
+             pending_sync_token = NULL, pending_trigger_next = 0 WHERE account_id = ?",
+        )
+        .bind(id)
+        .execute(db.pool())
+        .await
+        .expect("seed resume without pending");
+        let err = db
+            .load_sync_state(id)
+            .await
+            .expect_err("resume_token without pending_sync_token must fail");
+        assert!(
+            err.to_string()
+                .contains("resume_token without pending_sync_token"),
+            "{err}"
+        );
+
+        sqlx::query(
+            "UPDATE sync_state SET status = 'ready', sync_token = 'S1', resume_token = NULL, \
+             pending_sync_token = 'S2', pending_trigger_next = 0 WHERE account_id = ?",
+        )
+        .bind(id)
+        .execute(db.pool())
+        .await
+        .expect("seed pending without resume");
+        let err = db
+            .load_sync_state(id)
+            .await
+            .expect_err("pending_sync_token without resume_token must fail");
+        assert!(
+            err.to_string()
+                .contains("pending_sync_token without resume_token"),
+            "{err}"
+        );
+
+        sqlx::query(
+            "UPDATE sync_state SET status = 'ready', sync_token = 'S1', resume_token = NULL, \
+             pending_sync_token = NULL, pending_trigger_next = 1 WHERE account_id = ?",
+        )
+        .bind(id)
+        .execute(db.pool())
+        .await
+        .expect("seed trigger without cycle");
+        let err = db
+            .load_sync_state(id)
+            .await
+            .expect_err("pending_trigger_next without active delta cycle must fail");
+        assert!(
+            err.to_string()
+                .contains("pending_trigger_next without active delta cycle"),
+            "{err}"
+        );
+
+        // Valid 'ready' with active delta cycle round-trips cleanly.
+        sqlx::query(
+            "UPDATE sync_state SET status = 'ready', sync_token = 'S1', resume_token = 'R1', \
+             pending_sync_token = 'S2', pending_trigger_next = 1 WHERE account_id = ?",
+        )
+        .bind(id)
+        .execute(db.pool())
+        .await
+        .expect("seed active delta cycle");
+        assert_eq!(
+            db.load_sync_state(id).await.expect("active delta cycle"),
+            SyncState::Ready {
+                sync_token: "S1".to_string(),
+                cycle: Some(DeltaCycle {
+                    resume_token: "R1".to_string(),
+                    pending_sync_token: "S2".to_string(),
+                    trigger_next: true,
+                }),
+            }
+        );
+
         // 'initializing' with NULL or empty resume_token is rejected.
         for bad_token in [None, Some("")] {
             sqlx::query(
-                "UPDATE sync_state SET status = 'initializing', sync_token = 'S1', resume_token = ? \
+                "UPDATE sync_state SET status = 'initializing', sync_token = 'S1', \
+                 resume_token = ?, pending_sync_token = NULL, pending_trigger_next = 0 \
                  WHERE account_id = ?",
             )
             .bind(bad_token)
@@ -481,16 +769,32 @@ mod tests {
             assert!(err.to_string().contains("missing resume_token"), "{err}");
         }
 
-        // Unknown status (bypassing SQLite CHECK) surfaces an error instead of falling back.
+        // Unknown status and negative sync_generation (bypassing CHECK) fail closed.
         sqlx::query("PRAGMA ignore_check_constraints = ON")
             .execute(db.pool())
             .await
             .expect("disable check");
-        sqlx::query("UPDATE sync_state SET status = 'bogus' WHERE account_id = ?")
+        sqlx::query("UPDATE sync_state SET sync_generation = -1 WHERE account_id = ?")
             .bind(id)
             .execute(db.pool())
             .await
-            .expect("seed bogus status");
+            .expect("seed negative gen");
+        let err = db
+            .load_sync_state(id)
+            .await
+            .expect_err("negative sync_generation must fail");
+        assert!(
+            err.to_string().contains("negative sync_generation"),
+            "{err}"
+        );
+
+        sqlx::query(
+            "UPDATE sync_state SET sync_generation = 0, status = 'bogus' WHERE account_id = ?",
+        )
+        .bind(id)
+        .execute(db.pool())
+        .await
+        .expect("seed bogus status");
         sqlx::query("PRAGMA ignore_check_constraints = OFF")
             .execute(db.pool())
             .await
@@ -503,7 +807,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_sync_page_rejects_empty_required_tokens() {
+    async fn apply_sync_page_rejects_invalid_tokens_and_generation_ops() {
         let (db, id) = test_db().await;
         let cursor = db.load_sync_cursor(id).await.expect("cursor");
         let err = db
@@ -514,7 +818,9 @@ mod tests {
                 &[],
                 &SyncState::Ready {
                     sync_token: String::new(),
+                    cycle: None,
                 },
+                SyncGenerationOp::Preserve,
             )
             .await
             .expect_err("empty ready sync_token must fail");
@@ -526,14 +832,126 @@ mod tests {
                 &cursor,
                 &[],
                 &[],
+                &SyncState::Ready {
+                    sync_token: "S1".to_string(),
+                    cycle: Some(DeltaCycle {
+                        resume_token: String::new(),
+                        pending_sync_token: "S2".to_string(),
+                        trigger_next: false,
+                    }),
+                },
+                SyncGenerationOp::Preserve,
+            )
+            .await
+            .expect_err("empty delta resume_token must fail");
+        assert!(err.to_string().contains("empty resume_token"), "{err}");
+
+        let err = db
+            .apply_sync_page(
+                id,
+                &cursor,
+                &[],
+                &[],
+                &SyncState::Ready {
+                    sync_token: "S1".to_string(),
+                    cycle: Some(DeltaCycle {
+                        resume_token: "R1".to_string(),
+                        pending_sync_token: String::new(),
+                        trigger_next: false,
+                    }),
+                },
+                SyncGenerationOp::Preserve,
+            )
+            .await
+            .expect_err("empty delta pending_sync_token must fail");
+        assert!(
+            err.to_string().contains("empty pending_sync_token"),
+            "{err}"
+        );
+
+        let err = db
+            .apply_sync_page(
+                id,
+                &cursor,
+                &[],
+                &[],
                 &SyncState::Initializing {
                     resume_token: String::new(),
                     pending_sync_token: Some("S1".to_string()),
                 },
+                SyncGenerationOp::Stamp { generation: 1 },
             )
             .await
             .expect_err("empty initializing resume_token must fail");
         assert!(err.to_string().contains("empty resume_token"), "{err}");
+
+        let err = db
+            .apply_sync_page(
+                id,
+                &cursor,
+                &[],
+                &[],
+                &SyncState::Initializing {
+                    resume_token: "R1".to_string(),
+                    pending_sync_token: Some("S1".to_string()),
+                },
+                SyncGenerationOp::StampAndSweep { generation: 1 },
+            )
+            .await
+            .expect_err("sweep during initializing must fail");
+        assert!(err.to_string().contains("cannot sweep"), "{err}");
+
+        let err = db
+            .apply_sync_page(
+                id,
+                &cursor,
+                &[],
+                &[],
+                &SyncState::Ready {
+                    sync_token: "S1".to_string(),
+                    cycle: Some(DeltaCycle {
+                        resume_token: "R1".to_string(),
+                        pending_sync_token: "S2".to_string(),
+                        trigger_next: false,
+                    }),
+                },
+                SyncGenerationOp::StampAndSweep { generation: 1 },
+            )
+            .await
+            .expect_err("sweep with active delta cycle must fail");
+        assert!(err.to_string().contains("cannot sweep"), "{err}");
+
+        // Advance generation to 2, then verify decreasing generation is rejected.
+        let cur2 = db
+            .apply_sync_page(
+                id,
+                &cursor,
+                &[],
+                &[],
+                &SyncState::Ready {
+                    sync_token: "S1".to_string(),
+                    cycle: None,
+                },
+                SyncGenerationOp::StampAndSweep { generation: 2 },
+            )
+            .await
+            .expect("gen 2")
+            .cursor;
+        let err = db
+            .apply_sync_page(
+                id,
+                &cur2,
+                &[],
+                &[],
+                &SyncState::Ready {
+                    sync_token: "S2".to_string(),
+                    cycle: None,
+                },
+                SyncGenerationOp::Stamp { generation: 1 },
+            )
+            .await
+            .expect_err("decreasing sync_generation must fail");
+        assert!(err.to_string().contains("cannot decrease"), "{err}");
     }
 
     #[tokio::test]
@@ -553,10 +971,13 @@ mod tests {
                 &[],
                 &SyncState::Ready {
                     sync_token: "S1".to_string(),
+                    cycle: None,
                 },
+                SyncGenerationOp::StampAndSweep { generation: 1 },
             )
             .await
-            .expect("process B wins initial insert");
+            .expect("process B wins initial insert")
+            .cursor;
 
         let err = db
             .apply_sync_page(
@@ -566,7 +987,9 @@ mod tests {
                 &[],
                 &SyncState::Ready {
                     sync_token: "S_A".to_string(),
+                    cycle: None,
                 },
+                SyncGenerationOp::StampAndSweep { generation: 1 },
             )
             .await
             .expect_err("process A must fail CAS on initial insert");
@@ -576,19 +999,27 @@ mod tests {
         let snap_a = cur_b.clone();
         let snap_b = cur_b;
 
-        // Process A commits a mid-cycle page keeping Ready{S1} (bumps version).
+        // Process A commits a mid-cycle page persisting DeltaCycle (bumps version).
+        let mid_state = SyncState::Ready {
+            sync_token: "S1".to_string(),
+            cycle: Some(DeltaCycle {
+                resume_token: "R1".to_string(),
+                pending_sync_token: "S2".to_string(),
+                trigger_next: false,
+            }),
+        };
         let cur_a1 = db
             .apply_sync_page(
                 id,
                 &snap_a,
                 &[item("MID")],
                 &[],
-                &SyncState::Ready {
-                    sync_token: "S1".to_string(),
-                },
+                &mid_state,
+                SyncGenerationOp::Preserve,
             )
             .await
-            .expect("mid-cycle commit succeeds");
+            .expect("mid-cycle commit succeeds")
+            .cursor;
         assert_eq!(cur_a1.version, Some(2));
 
         // Process B tries to commit Ready{S_B} from its stale version-1 snapshot
@@ -601,7 +1032,9 @@ mod tests {
                 &["REAL".to_string()],
                 &SyncState::Ready {
                     sync_token: "S_B".to_string(),
+                    cycle: None,
                 },
+                SyncGenerationOp::Preserve,
             )
             .await
             .expect_err("stale mid-cycle snapshot must fail CAS");
@@ -616,11 +1049,146 @@ mod tests {
         .await
         .expect("keys");
         assert_eq!(keys, vec!["MID".to_string(), "REAL".to_string()]);
-        assert_eq!(
-            db.load_sync_state(id).await.expect("state"),
-            SyncState::Ready {
-                sync_token: "S1".to_string()
-            }
-        );
+        assert_eq!(db.load_sync_state(id).await.expect("state"), mid_state);
+    }
+
+    #[tokio::test]
+    async fn apply_sync_page_stamp_and_sweep_isolates_accounts_and_preserves_mid_cycle_last_sync_at()
+     {
+        let (db, a1) = test_db().await;
+        let a2 = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'other@b.c', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("account 2")
+        .last_insert_rowid();
+
+        // Seed account 1 with generation 1 items and account 2 with generation 0 item.
+        let c1 = db.load_sync_cursor(a1).await.expect("c1");
+        let c1 = db
+            .apply_sync_page(
+                a1,
+                &c1,
+                &[item("KEEP"), item("STALE")],
+                &[],
+                &SyncState::Ready {
+                    sync_token: "S1".to_string(),
+                    cycle: None,
+                },
+                SyncGenerationOp::StampAndSweep { generation: 1 },
+            )
+            .await
+            .expect("seed a1")
+            .cursor;
+        let c2 = db.load_sync_cursor(a2).await.expect("c2");
+        db.apply_sync_page(
+            a2,
+            &c2,
+            &[item("OTHER_ACCT")],
+            &[],
+            &SyncState::Ready {
+                sync_token: "S_OTHER".to_string(),
+                cycle: None,
+            },
+            SyncGenerationOp::Preserve,
+        )
+        .await
+        .expect("seed a2");
+
+        // Pin last_sync_at on account 1 to a known past value and verify mid-cycle
+        // delta commit does NOT overwrite it.
+        sqlx::query("UPDATE sync_state SET last_sync_at = 12345 WHERE account_id = ?")
+            .bind(a1)
+            .execute(db.pool())
+            .await
+            .expect("pin last_sync_at");
+        let c1 = db
+            .apply_sync_page(
+                a1,
+                &c1,
+                &[],
+                &[],
+                &SyncState::Ready {
+                    sync_token: "S1".to_string(),
+                    cycle: Some(DeltaCycle {
+                        resume_token: "R1".to_string(),
+                        pending_sync_token: "S2".to_string(),
+                        trigger_next: false,
+                    }),
+                },
+                SyncGenerationOp::Preserve,
+            )
+            .await
+            .expect("mid-cycle")
+            .cursor;
+        let last_sync_mid: Option<i64> =
+            sqlx::query_scalar("SELECT last_sync_at FROM sync_state WHERE account_id = ?")
+                .bind(a1)
+                .fetch_one(db.pool())
+                .await
+                .expect("last_sync_at");
+        assert_eq!(last_sync_mid, Some(12345));
+
+        // Transition a1 to generation 2: stamp KEEP without sweeping first, verify STALE remains.
+        let c1 = db
+            .apply_sync_page(
+                a1,
+                &c1,
+                &[item("KEEP")],
+                &[],
+                &SyncState::Initializing {
+                    resume_token: "IR1".to_string(),
+                    pending_sync_token: Some("S3".to_string()),
+                },
+                SyncGenerationOp::Stamp { generation: 2 },
+            )
+            .await
+            .expect("stamp gen 2")
+            .cursor;
+        let a1_keys: Vec<String> = sqlx::query_scalar(
+            "SELECT provider_key FROM media_items WHERE account_id = ? ORDER BY provider_key",
+        )
+        .bind(a1)
+        .fetch_all(db.pool())
+        .await
+        .expect("keys");
+        assert_eq!(a1_keys, vec!["KEEP".to_string(), "STALE".to_string()]);
+
+        // Complete init with StampAndSweep { generation: 2 } -> sweeps STALE only.
+        let commit = db
+            .apply_sync_page(
+                a1,
+                &c1,
+                &[item("NEW")],
+                &[],
+                &SyncState::Ready {
+                    sync_token: "S3".to_string(),
+                    cycle: None,
+                },
+                SyncGenerationOp::StampAndSweep { generation: 2 },
+            )
+            .await
+            .expect("sweep gen 2");
+        assert_eq!(commit.swept_items, 1);
+
+        let a1_keys: Vec<String> = sqlx::query_scalar(
+            "SELECT provider_key FROM media_items WHERE account_id = ? ORDER BY provider_key",
+        )
+        .bind(a1)
+        .fetch_all(db.pool())
+        .await
+        .expect("a1 keys");
+        assert_eq!(a1_keys, vec!["KEEP".to_string(), "NEW".to_string()]);
+
+        // Account 2 must be completely untouched.
+        let a2_keys: Vec<String> = sqlx::query_scalar(
+            "SELECT provider_key FROM media_items WHERE account_id = ? ORDER BY provider_key",
+        )
+        .bind(a2)
+        .fetch_all(db.pool())
+        .await
+        .expect("a2 keys");
+        assert_eq!(a2_keys, vec!["OTHER_ACCT".to_string()]);
     }
 }

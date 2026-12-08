@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::crypto::{MasterKey, SecretText};
 use crate::db::Db;
 use crate::db::accounts::AccountStatus;
-use crate::db::sync::{SyncCursor, SyncState};
+use crate::db::sync::{DeltaCycle, SyncCursor, SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
 
 use super::api::GoogleApi;
@@ -318,6 +318,40 @@ pub async fn sync_account_with_cancel(
     }
 }
 
+enum InitMode {
+    Fresh {
+        generation: i64,
+    },
+    Resume {
+        resume_token: String,
+        pending_sync_token: Option<String>,
+        generation: i64,
+    },
+}
+
+fn next_delta_state(
+    old_sync: &str,
+    new_sync: &str,
+    resume_token: &str,
+    trigger_next: bool,
+) -> SyncState {
+    if resume_token.is_empty() {
+        SyncState::Ready {
+            sync_token: new_sync.to_string(),
+            cycle: None,
+        }
+    } else {
+        SyncState::Ready {
+            sync_token: old_sync.to_string(),
+            cycle: Some(DeltaCycle {
+                resume_token: resume_token.to_string(),
+                pending_sync_token: new_sync.to_string(),
+                trigger_next,
+            }),
+        }
+    }
+}
+
 struct Ctx<'a> {
     db: &'a Db,
     source: &'a dyn LibrarySource,
@@ -331,16 +365,30 @@ impl Ctx<'_> {
     async fn run(&mut self) -> AppResult<()> {
         let cursor = self.db.load_sync_cursor(self.account_id).await?;
         let initial_state = cursor.state.clone();
+        let current_generation = cursor.sync_generation;
         self.cursor = Some(cursor);
         match initial_state {
             SyncState::Uninitialized | SyncState::NeedsResync => {
-                self.init(true, String::new(), None).await
+                let next_generation = current_generation
+                    .checked_add(1)
+                    .ok_or_else(|| AppError::Internal("sync_generation overflow".to_string()))?;
+                self.init(InitMode::Fresh {
+                    generation: next_generation,
+                })
+                .await
             }
             SyncState::Initializing {
                 resume_token,
                 pending_sync_token,
-            } => self.init(false, resume_token, pending_sync_token).await,
-            SyncState::Ready { sync_token } => self.delta(sync_token).await,
+            } => {
+                self.init(InitMode::Resume {
+                    resume_token,
+                    pending_sync_token,
+                    generation: current_generation,
+                })
+                .await
+            }
+            SyncState::Ready { sync_token, cycle } => self.delta(sync_token, cycle).await,
         }
     }
 
@@ -353,12 +401,17 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    async fn apply(&mut self, page: &LibraryPage, next: &SyncState) -> AppResult<()> {
+    async fn apply(
+        &mut self,
+        page: &LibraryPage,
+        next: &SyncState,
+        gen_op: SyncGenerationOp,
+    ) -> AppResult<()> {
         let expected = self
             .cursor
             .as_ref()
             .ok_or_else(|| AppError::Internal("sync cursor missing before apply".to_string()))?;
-        let updated = self
+        let commit = self
             .db
             .apply_sync_page(
                 self.account_id,
@@ -366,13 +419,26 @@ impl Ctx<'_> {
                 &page.items,
                 &page.deletions,
                 next,
+                gen_op,
             )
             .await?;
-        self.cursor = Some(updated);
+        self.cursor = Some(commit.cursor);
         self.report.pages += 1;
         self.report.items += page.items.len();
         self.report.items_skipped += page.items_skipped;
-        self.report.deletions += page.deletions.len();
+        let swept = usize::try_from(commit.swept_items).unwrap_or(usize::MAX);
+        self.report.deletions = self
+            .report
+            .deletions
+            .saturating_add(page.deletions.len())
+            .saturating_add(swept);
+        if commit.swept_items > 0 {
+            tracing::info!(
+                account_id = self.account_id,
+                swept_items = commit.swept_items,
+                "swept stale media items absent from full resync"
+            );
+        }
         if page.items_skipped > 0 {
             tracing::warn!(
                 account_id = self.account_id,
@@ -385,29 +451,34 @@ impl Ctx<'_> {
     }
 
     /// Init path: one `state` call (only when starting fresh), then
-    /// `page_init` paging until the resume token runs dry.
-    async fn init(
-        &mut self,
-        fresh: bool,
-        mut resume: String,
-        mut pending_sync: Option<String>,
-    ) -> AppResult<()> {
+    /// `page_init` paging until the resume token runs dry. Every page stamps
+    /// items with `generation`, and the final page atomically sweeps rows with
+    /// an older generation when transitioning to `Ready`.
+    async fn init(&mut self, mode: InitMode) -> AppResult<()> {
         let mut seen_resumes = HashSet::new();
-        if fresh {
-            if self.cancel.is_cancelled() {
-                self.report.state = "paused (shutdown)".to_string();
-                return Ok(());
+        let (generation, mut resume, mut pending_sync) = match mode {
+            InitMode::Fresh { generation } => {
+                if self.cancel.is_cancelled() {
+                    self.report.state = "paused (shutdown)".to_string();
+                    return Ok(());
+                }
+                self.check_page_budget()?;
+                let page = self.source.state("").await?;
+                let pending_sync = (!page.sync_token.is_empty()).then(|| page.sync_token.clone());
+                let resume = self
+                    .apply_init_page(&page, pending_sync.clone(), generation)
+                    .await?;
+                if resume.is_empty() {
+                    return self.finish_init(pending_sync);
+                }
+                (generation, resume, pending_sync)
             }
-            self.check_page_budget()?;
-            let page = self.source.state("").await?;
-            if !page.sync_token.is_empty() {
-                pending_sync = Some(page.sync_token.clone());
-            }
-            resume = self.apply_init_page(&page, pending_sync.clone()).await?;
-            if resume.is_empty() {
-                return self.finish_init(pending_sync);
-            }
-        }
+            InitMode::Resume {
+                resume_token,
+                pending_sync_token,
+                generation,
+            } => (generation, resume_token, pending_sync_token),
+        };
         loop {
             if self.cancel.is_cancelled() {
                 self.report.state = "paused (shutdown)".to_string();
@@ -421,9 +492,11 @@ impl Ctx<'_> {
                     "sync aborted: resume token did not advance".to_string(),
                 ));
             }
-            resume = self.apply_init_page(&page, pending_sync.clone()).await?;
+            resume = self
+                .apply_init_page(&page, pending_sync.clone(), generation)
+                .await?;
             if resume.is_empty() {
-                return self.finish_init(pending_sync);
+                return self.finish_init(pending_sync.take());
             }
         }
     }
@@ -433,20 +506,33 @@ impl Ctx<'_> {
         &mut self,
         page: &LibraryPage,
         pending_sync: Option<String>,
+        generation: i64,
     ) -> AppResult<String> {
         let pending_sync = pending_sync.filter(|s| !s.is_empty());
-        let next = if page.resume_token.is_empty() {
+        let (next, gen_op) = if page.resume_token.is_empty() {
             match pending_sync {
-                Some(sync_token) => SyncState::Ready { sync_token },
-                None => SyncState::NeedsResync,
+                Some(sync_token) => (
+                    SyncState::Ready {
+                        sync_token,
+                        cycle: None,
+                    },
+                    SyncGenerationOp::StampAndSweep { generation },
+                ),
+                None => (
+                    SyncState::NeedsResync,
+                    SyncGenerationOp::Stamp { generation },
+                ),
             }
         } else {
-            SyncState::Initializing {
-                resume_token: page.resume_token.clone(),
-                pending_sync_token: pending_sync,
-            }
+            (
+                SyncState::Initializing {
+                    resume_token: page.resume_token.clone(),
+                    pending_sync_token: pending_sync,
+                },
+                SyncGenerationOp::Stamp { generation },
+            )
         };
-        self.apply(page, &next).await?;
+        self.apply(page, &next, gen_op).await?;
         Ok(page.resume_token.clone())
     }
 
@@ -463,37 +549,41 @@ impl Ctx<'_> {
     }
 
     /// Delta path: cycles of `state` + `page` paging while the server sets
-    /// `trigger_next`, bounded and cycle-guarded.
-    async fn delta(&mut self, mut sync_token: String) -> AppResult<()> {
+    /// `trigger_next`, bounded and cycle-guarded. Mid-cycle progress is
+    /// persisted in `SyncState::Ready { cycle: Some(...) }` so errors,
+    /// cancellations, and page-budget stops resume from the last committed
+    /// page instead of restarting the cycle from `state(old_sync_token)`.
+    async fn delta(
+        &mut self,
+        mut sync_token: String,
+        mut pending_cycle: Option<DeltaCycle>,
+    ) -> AppResult<()> {
         for _cycle in 0..MAX_DELTA_CYCLES {
-            if self.cancel.is_cancelled() {
-                self.report.state = "paused (shutdown)".to_string();
-                return Ok(());
-            }
-            self.check_page_budget()?;
-            let page = self.source.state(&sync_token).await?;
-            let trigger = page.trigger_next;
-            let new_sync = if page.sync_token.is_empty() {
-                sync_token.clone()
-            } else {
-                page.sync_token.clone()
+            let (new_sync, trigger, mut resume) = match pending_cycle.take() {
+                Some(cycle) => (
+                    cycle.pending_sync_token,
+                    cycle.trigger_next,
+                    cycle.resume_token,
+                ),
+                None => {
+                    if self.cancel.is_cancelled() {
+                        self.report.state = "paused (shutdown)".to_string();
+                        return Ok(());
+                    }
+                    self.check_page_budget()?;
+                    let page = self.source.state(&sync_token).await?;
+                    let trigger = page.trigger_next;
+                    let new_sync = if page.sync_token.is_empty() {
+                        sync_token.clone()
+                    } else {
+                        page.sync_token.clone()
+                    };
+                    let resume = page.resume_token.clone();
+                    let next = next_delta_state(&sync_token, &new_sync, &resume, trigger);
+                    self.apply(&page, &next, SyncGenerationOp::Preserve).await?;
+                    (new_sync, trigger, resume)
+                }
             };
-            let mut resume = page.resume_token.clone();
-            // Keep the old sync token persisted until the cycle's final page
-            // (`resume.is_empty()`) so a crash or mid-cycle error replays from
-            // `sync_token` instead of skipping unfetched pages.
-            let committed_sync = if resume.is_empty() {
-                &new_sync
-            } else {
-                &sync_token
-            };
-            self.apply(
-                &page,
-                &SyncState::Ready {
-                    sync_token: committed_sync.clone(),
-                },
-            )
-            .await?;
 
             // Page within the cycle using the *old* sync token as context.
             let mut seen_resumes = HashSet::new();
@@ -511,18 +601,8 @@ impl Ctx<'_> {
                     ));
                 }
                 resume = p.resume_token.clone();
-                let committed_sync = if resume.is_empty() {
-                    &new_sync
-                } else {
-                    &sync_token
-                };
-                self.apply(
-                    &p,
-                    &SyncState::Ready {
-                        sync_token: committed_sync.clone(),
-                    },
-                )
-                .await?;
+                let next = next_delta_state(&sync_token, &new_sync, &resume, trigger);
+                self.apply(&p, &next, SyncGenerationOp::Preserve).await?;
             }
 
             if !trigger {
@@ -641,10 +721,13 @@ mod tests {
             &[],
             &SyncState::Ready {
                 sync_token: sync_token.to_string(),
+                cycle: None,
             },
+            SyncGenerationOp::Stamp { generation: 1 },
         )
         .await
         .expect("seed ready")
+        .cursor
     }
 
     async fn item_count(db: &Db, id: i64) -> i64 {
@@ -653,6 +736,16 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .expect("count")
+    }
+
+    async fn item_keys(db: &Db, id: i64) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT provider_key FROM media_items WHERE account_id = ? ORDER BY provider_key",
+        )
+        .bind(id)
+        .fetch_all(db.pool())
+        .await
+        .expect("keys")
     }
 
     #[tokio::test]
@@ -675,7 +768,8 @@ mod tests {
         assert_eq!(
             db.load_sync_state(id).await.expect("state"),
             SyncState::Ready {
-                sync_token: "S1".to_string()
+                sync_token: "S1".to_string(),
+                cycle: None,
             }
         );
     }
@@ -715,7 +809,8 @@ mod tests {
         assert_eq!(
             db.load_sync_state(id).await.expect("state"),
             SyncState::Ready {
-                sync_token: "S1".to_string()
+                sync_token: "S1".to_string(),
+                cycle: None,
             }
         );
     }
@@ -765,13 +860,14 @@ mod tests {
         assert_eq!(
             db.load_sync_state(id).await.expect("state"),
             SyncState::Ready {
-                sync_token: "S2".to_string()
+                sync_token: "S2".to_string(),
+                cycle: None,
             }
         );
     }
 
     #[tokio::test]
-    async fn crash_mid_delta_resumes_without_losing_pages() {
+    async fn crash_mid_delta_resumes_from_committed_page_without_replaying() {
         let (db, id) = test_db().await;
         seed_ready(&db, id, &[item("OLD")], "S1").await;
 
@@ -794,46 +890,40 @@ mod tests {
             .push_back(Err(AppError::Upstream("503".to_string())));
 
         assert!(sync_account(&db, &fake1, id).await.is_err());
-        // Sync token must NOT advance to S2 while pages remain unfetched.
+        // Sync token stays at S1 and mid-cycle progress (R2 -> S2) is persisted.
         assert_eq!(
             db.load_sync_state(id).await.expect("state"),
             SyncState::Ready {
-                sync_token: "S1".to_string()
+                sync_token: "S1".to_string(),
+                cycle: Some(DeltaCycle {
+                    resume_token: "R2".to_string(),
+                    pending_sync_token: "S2".to_string(),
+                    trigger_next: false,
+                }),
             }
         );
 
-        // Run 2: replays from S1 and fetches all 3 pages including page 3's item & deletion.
+        // Run 2: resumes directly at page(R2, S1) with NO state() call or R1 replay.
         let fake2 = FakeSource::default();
-        fake2
-            .states
-            .lock()
-            .expect("l")
-            .push_back(Ok(page(vec![item("K1")], "R1", "S2")));
-        fake2
-            .pages
-            .lock()
-            .expect("l")
-            .push_back(Ok(page(vec![item("K2")], "R2", "")));
         let mut p3 = page(vec![item("K3")], "", "");
         p3.deletions = vec!["OLD".to_string()];
         fake2.pages.lock().expect("l").push_back(Ok(p3));
 
         let report = sync_account(&db, &fake2, id).await.expect("resume delta");
-        assert_eq!(report.pages, 3);
+        assert_eq!(report.pages, 1);
+        assert_eq!(report.items, 1);
         assert_eq!(report.deletions, 1);
-        assert_eq!(*fake2.state_calls.lock().expect("l"), vec!["S1"]);
+        assert!(fake2.state_calls.lock().expect("l").is_empty());
         assert_eq!(
             *fake2.page_calls.lock().expect("l"),
-            vec![
-                ("R1".to_string(), "S1".to_string()),
-                ("R2".to_string(), "S1".to_string()),
-            ]
+            vec![("R2".to_string(), "S1".to_string())]
         );
-        assert_eq!(item_count(&db, id).await, 3);
+        assert_eq!(item_keys(&db, id).await, vec!["K1", "K2", "K3"]);
         assert_eq!(
             db.load_sync_state(id).await.expect("state"),
             SyncState::Ready {
-                sync_token: "S2".to_string()
+                sync_token: "S2".to_string(),
+                cycle: None,
             }
         );
     }
@@ -861,8 +951,11 @@ mod tests {
             db.load_sync_state(id).await.expect("state"),
             SyncState::NeedsResync
         );
+        // Failed init (no sync token) must not prematurely sweep already-written rows.
+        assert_eq!(item_keys(&db, id).await, vec!["K1", "K2"]);
 
-        // Next run must enter init (calling page_init, NOT delta's page).
+        // Next run must enter init (calling page_init, NOT delta's page) and
+        // sweep K2 since K2 is absent from the fresh listing [K1, K3].
         let fake2 = FakeSource::default();
         fake2
             .states
@@ -876,13 +969,15 @@ mod tests {
             .push_back(Ok(page(vec![item("K3")], "", "")));
         let report = sync_account(&db, &fake2, id).await.expect("resync");
         assert_eq!(report.pages, 2);
+        assert_eq!(report.deletions, 1);
         assert_eq!(*fake2.state_calls.lock().expect("l"), vec![""]);
         assert!(fake2.page_calls.lock().expect("l").is_empty());
-        assert_eq!(item_count(&db, id).await, 3);
+        assert_eq!(item_keys(&db, id).await, vec!["K1", "K3"]);
         assert_eq!(
             db.load_sync_state(id).await.expect("state"),
             SyncState::Ready {
-                sync_token: "S1".to_string()
+                sync_token: "S1".to_string(),
+                cycle: None,
             }
         );
     }
@@ -957,7 +1052,12 @@ mod tests {
         assert_eq!(
             db.load_sync_state(id).await.expect("state"),
             SyncState::Ready {
-                sync_token: "S1".to_string()
+                sync_token: "S1".to_string(),
+                cycle: Some(DeltaCycle {
+                    resume_token: "R2".to_string(),
+                    pending_sync_token: "S2".to_string(),
+                    trigger_next: false,
+                }),
             }
         );
     }
@@ -1260,6 +1360,7 @@ mod tests {
             db.load_sync_state(id).await.expect("state"),
             SyncState::Ready {
                 sync_token: "S1".to_string(),
+                cycle: None,
             }
         );
     }
@@ -1319,6 +1420,7 @@ mod tests {
             db.load_sync_state(id).await.expect("state"),
             SyncState::Ready {
                 sync_token: "S1".to_string(),
+                cycle: None,
             }
         );
         let last_error: Option<String> =
@@ -1358,7 +1460,9 @@ mod tests {
                         &["ALIVE".to_string()],
                         &SyncState::Ready {
                             sync_token: "S2".to_string(),
+                            cycle: None,
                         },
+                        SyncGenerationOp::Preserve,
                     )
                     .await?;
                 // Return our stale view that still carries GHOST and S_STALE.
@@ -1391,6 +1495,7 @@ mod tests {
             db.load_sync_state(id).await.expect("state"),
             SyncState::Ready {
                 sync_token: "S2".to_string(),
+                cycle: None,
             }
         );
         let keys: Vec<String> = sqlx::query_scalar(
@@ -1443,5 +1548,399 @@ mod tests {
 
         // Freshly relinked generation-2 account must stay Ok, NOT NeedsRelink.
         assert_eq!(account_status(&db, id).await, AccountStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_delta_cycle_commits_progress_and_resumes_next_run() {
+        let (db, id) = test_db().await;
+        seed_ready(&db, id, &[item("OLD")], "S1").await;
+        let cancel = CancellationToken::new();
+
+        struct CancelAfterDeltaState {
+            cancel: CancellationToken,
+        }
+        #[async_trait]
+        impl LibrarySource for CancelAfterDeltaState {
+            async fn state(&self, sync_token: &str) -> AppResult<LibraryPage> {
+                assert_eq!(sync_token, "S1");
+                self.cancel.cancel();
+                Ok(page(vec![item("K1")], "R1", "S2"))
+            }
+            async fn page_init(&self, _resume_token: &str) -> AppResult<LibraryPage> {
+                Err(AppError::Internal("unexpected page_init".to_string()))
+            }
+            async fn page(&self, _resume_token: &str, _sync_token: &str) -> AppResult<LibraryPage> {
+                Err(AppError::Internal(
+                    "page must not run after cancellation".to_string(),
+                ))
+            }
+        }
+
+        let source1 = CancelAfterDeltaState {
+            cancel: cancel.clone(),
+        };
+        let report1 = sync_account_with_cancel(&db, &source1, id, &cancel)
+            .await
+            .expect("cancelled delta returns Ok with committed progress");
+        assert_eq!(report1.pages, 1);
+        assert_eq!(report1.items, 1);
+        assert_eq!(report1.state, "paused (shutdown)");
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S1".to_string(),
+                cycle: Some(DeltaCycle {
+                    resume_token: "R1".to_string(),
+                    pending_sync_token: "S2".to_string(),
+                    trigger_next: false,
+                }),
+            }
+        );
+
+        // Next run resumes directly from page(R1, S1) without calling state().
+        let fake2 = FakeSource::default();
+        fake2
+            .pages
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K2")], "", "")));
+        let report2 = sync_account(&db, &fake2, id).await.expect("resume delta");
+        assert_eq!(report2.pages, 1);
+        assert_eq!(report2.items, 1);
+        assert!(fake2.state_calls.lock().expect("l").is_empty());
+        assert_eq!(
+            *fake2.page_calls.lock().expect("l"),
+            vec![("R1".to_string(), "S1".to_string())]
+        );
+        assert_eq!(item_keys(&db, id).await, vec!["K1", "K2", "OLD"]);
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S2".to_string(),
+                cycle: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn delta_cycle_exceeding_page_budget_resumes_and_completes_on_next_run() {
+        let (db, id) = test_db().await;
+        seed_ready(&db, id, &[item("OLD")], "S1").await;
+
+        // Script a single 1,003-page delta cycle (exceeding MAX_PAGES_PER_RUN = 1,000).
+        let total_pages = MAX_PAGES_PER_RUN + 3;
+        let fake = FakeSource::default();
+        fake.states
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("FIRST")], "R1", "S2")));
+        {
+            let mut pages = fake.pages.lock().expect("l");
+            for idx in 1..total_pages {
+                let is_last = idx + 1 == total_pages;
+                let next_resume = if is_last {
+                    String::new()
+                } else {
+                    format!("R{}", idx + 1)
+                };
+                let mut p = if is_last {
+                    page(vec![item("LAST")], &next_resume, "")
+                } else {
+                    page(vec![], &next_resume, "")
+                };
+                if is_last {
+                    p.deletions = vec!["OLD".to_string()];
+                }
+                pages.push_back(Ok(p));
+            }
+        }
+
+        // Run 1 commits 1,000 pages and aborts at the page budget with R1000 persisted.
+        let err = sync_account(&db, &fake, id)
+            .await
+            .expect_err("first run must stop at page budget");
+        assert!(
+            err.to_string().contains("exceeded 1000 pages"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S1".to_string(),
+                cycle: Some(DeltaCycle {
+                    resume_token: format!("R{MAX_PAGES_PER_RUN}"),
+                    pending_sync_token: "S2".to_string(),
+                    trigger_next: false,
+                }),
+            }
+        );
+        assert_eq!(fake.state_calls.lock().expect("l").len(), 1);
+        assert_eq!(
+            fake.page_calls.lock().expect("l").len(),
+            MAX_PAGES_PER_RUN - 1
+        );
+
+        // Run 2 resumes directly at R1000 (no state() replay) and completes the final 3 pages.
+        let report2 = sync_account(&db, &fake, id)
+            .await
+            .expect("second run must finish remaining delta pages");
+        assert_eq!(report2.pages, 3);
+        assert_eq!(report2.items, 1);
+        assert_eq!(report2.deletions, 1);
+        assert_eq!(fake.state_calls.lock().expect("l").len(), 1);
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S2".to_string(),
+                cycle: None,
+            }
+        );
+        assert_eq!(item_keys(&db, id).await, vec!["FIRST", "LAST"]);
+    }
+
+    #[tokio::test]
+    async fn interrupted_delta_cycle_preserves_trigger_next_and_runs_following_cycle() {
+        let (db, id) = test_db().await;
+        seed_ready(&db, id, &[], "S1").await;
+
+        // Run 1: cycle 1 starts with trigger_next = true, then fails on page 2.
+        let fake1 = FakeSource::default();
+        let mut c1p1 = page(vec![item("C1_P1")], "R1", "S2");
+        c1p1.trigger_next = true;
+        fake1.states.lock().expect("l").push_back(Ok(c1p1));
+        fake1
+            .pages
+            .lock()
+            .expect("l")
+            .push_back(Err(AppError::Upstream("503".to_string())));
+        assert!(sync_account(&db, &fake1, id).await.is_err());
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S1".to_string(),
+                cycle: Some(DeltaCycle {
+                    resume_token: "R1".to_string(),
+                    pending_sync_token: "S2".to_string(),
+                    trigger_next: true,
+                }),
+            }
+        );
+
+        // Run 2: finishes cycle 1 via page(R1, S1), then immediately executes cycle 2 state(S2).
+        let fake2 = FakeSource::default();
+        fake2
+            .pages
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("C1_P2")], "", "")));
+        fake2
+            .states
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("C2_P1")], "", "S3")));
+
+        let report = sync_account(&db, &fake2, id)
+            .await
+            .expect("resumed trigger_next cycle must run cycle 2");
+        assert_eq!(report.pages, 2);
+        assert_eq!(
+            *fake2.page_calls.lock().expect("l"),
+            vec![("R1".to_string(), "S1".to_string())]
+        );
+        assert_eq!(*fake2.state_calls.lock().expect("l"), vec!["S2"]);
+        assert_eq!(item_keys(&db, id).await, vec!["C1_P1", "C1_P2", "C2_P1"]);
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S3".to_string(),
+                cycle: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_delta_cycle_with_unchanged_token_and_trigger_next_still_aborts() {
+        let (db, id) = test_db().await;
+        seed_ready(&db, id, &[], "S1").await;
+
+        let fake1 = FakeSource::default();
+        let mut p1 = page(vec![item("K1")], "R1", "S1");
+        p1.trigger_next = true;
+        fake1.states.lock().expect("l").push_back(Ok(p1));
+        fake1
+            .pages
+            .lock()
+            .expect("l")
+            .push_back(Err(AppError::Upstream("503".to_string())));
+        assert!(sync_account(&db, &fake1, id).await.is_err());
+
+        let fake2 = FakeSource::default();
+        fake2
+            .pages
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K2")], "", "")));
+        let err = sync_account(&db, &fake2, id)
+            .await
+            .expect_err("unchanged sync token with trigger_next must still abort after resume");
+        assert!(err.to_string().contains("sync token unchanged"), "{err}");
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S1".to_string(),
+                cycle: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn needs_resync_sweeps_upstream_deletions_across_multi_page_crash_resume() {
+        let (db, id) = test_db().await;
+        let other_id = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'other@b.c', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("other account")
+        .last_insert_rowid();
+        seed_ready(&db, other_id, &[item("OTHER_ACCOUNT_PHOTO")], "S_OTHER").await;
+
+        // Initial full sync populates K_KEEP_P1, K_KEEP_P2, K_DEL_INIT.
+        let init_fake = FakeSource::default();
+        init_fake.states.lock().expect("l").push_back(Ok(page(
+            vec![item("K_KEEP_P1"), item("K_KEEP_P2"), item("K_DEL_INIT")],
+            "",
+            "S1",
+        )));
+        sync_account(&db, &init_fake, id)
+            .await
+            .expect("initial sync");
+
+        // Follow-up delta adds K_DEL_DELTA (which will also be deleted before resync).
+        let delta_fake = FakeSource::default();
+        delta_fake.states.lock().expect("l").push_back(Ok(page(
+            vec![item("K_DEL_DELTA")],
+            "",
+            "S2",
+        )));
+        sync_account(&db, &delta_fake, id)
+            .await
+            .expect("delta sync");
+        assert_eq!(
+            item_keys(&db, id).await,
+            vec!["K_DEL_DELTA", "K_DEL_INIT", "K_KEEP_P1", "K_KEEP_P2"]
+        );
+
+        // Force account into NeedsResync (e.g. invalidated sync token).
+        let cur = db.load_sync_cursor(id).await.expect("cursor");
+        db.apply_sync_page(
+            id,
+            &cur,
+            &[],
+            &[],
+            &SyncState::NeedsResync,
+            SyncGenerationOp::Preserve,
+        )
+        .await
+        .expect("mark needs_resync");
+
+        // Resync run 1: page 1 returns K_KEEP_P1 + K_NEW, then page 2 fails mid-init.
+        let resync1 = FakeSource::default();
+        resync1.states.lock().expect("l").push_back(Ok(page(
+            vec![item("K_KEEP_P1"), item("K_NEW")],
+            "R1",
+            "S3",
+        )));
+        resync1
+            .inits
+            .lock()
+            .expect("l")
+            .push_back(Err(AppError::Upstream("503".to_string())));
+        assert!(sync_account(&db, &resync1, id).await.is_err());
+
+        // Mid-resync: nothing has been swept yet (K_KEEP_P2 and deleted rows still present).
+        assert_eq!(
+            item_keys(&db, id).await,
+            vec![
+                "K_DEL_DELTA",
+                "K_DEL_INIT",
+                "K_KEEP_P1",
+                "K_KEEP_P2",
+                "K_NEW",
+            ]
+        );
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Initializing {
+                resume_token: "R1".to_string(),
+                pending_sync_token: Some("S3".to_string()),
+            }
+        );
+
+        // Resync run 2: resumes from R1 (same sync_generation!), returns K_KEEP_P2, completes.
+        let resync2 = FakeSource::default();
+        resync2
+            .inits
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![item("K_KEEP_P2")], "", "")));
+        let report = sync_account(&db, &resync2, id)
+            .await
+            .expect("resumed resync must complete");
+        assert_eq!(report.pages, 1);
+        assert_eq!(report.items, 1);
+        assert_eq!(report.deletions, 2);
+        assert!(resync2.state_calls.lock().expect("l").is_empty());
+
+        // Stale items from both init (K_DEL_INIT) and delta (K_DEL_DELTA) are swept;
+        // items from pre-crash page 1 (K_KEEP_P1, K_NEW) and page 2 (K_KEEP_P2) survive.
+        assert_eq!(
+            item_keys(&db, id).await,
+            vec!["K_KEEP_P1", "K_KEEP_P2", "K_NEW"]
+        );
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S3".to_string(),
+                cycle: None,
+            }
+        );
+        // Other account's items must remain completely untouched.
+        assert_eq!(item_keys(&db, other_id).await, vec!["OTHER_ACCOUNT_PHOTO"]);
+    }
+
+    #[tokio::test]
+    async fn needs_resync_empty_listing_sweeps_all_stale_items() {
+        let (db, id) = test_db().await;
+        seed_ready(&db, id, &[item("K1"), item("K2")], "S1").await;
+        let cur = db.load_sync_cursor(id).await.expect("cursor");
+        db.apply_sync_page(
+            id,
+            &cur,
+            &[],
+            &[],
+            &SyncState::NeedsResync,
+            SyncGenerationOp::Preserve,
+        )
+        .await
+        .expect("mark needs_resync");
+
+        let fake = FakeSource::default();
+        fake.states
+            .lock()
+            .expect("l")
+            .push_back(Ok(page(vec![], "", "S2")));
+        let report = sync_account(&db, &fake, id).await.expect("empty resync");
+        assert_eq!(report.pages, 1);
+        assert_eq!(report.items, 0);
+        assert_eq!(report.deletions, 2);
+        assert!(item_keys(&db, id).await.is_empty());
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S2".to_string(),
+                cycle: None,
+            }
+        );
     }
 }

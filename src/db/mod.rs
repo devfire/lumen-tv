@@ -344,4 +344,73 @@ mod tests {
             .expect("select email");
         assert_eq!(email, "mixed@example.com");
     }
+
+    #[tokio::test]
+    async fn migration_v5_preserves_preexisting_sync_state_and_media_items() {
+        use crate::db::sync::SyncState;
+
+        let db = Db::open_in_memory().await.expect("db");
+        for sql in [
+            include_str!("../../migrations/20261207000001_init.sql"),
+            include_str!("../../migrations/20261207000002_unique_constraints.sql"),
+            include_str!("../../migrations/20261207000003_sync_relink_guards.sql"),
+            include_str!("../../migrations/20261207000004_cache_negative_kind.sql"),
+        ] {
+            sqlx::raw_sql(sql)
+                .execute(db.pool())
+                .await
+                .expect("pre-v5 migration");
+        }
+
+        let id = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'u@example.com', 1)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("account")
+        .last_insert_rowid();
+        sqlx::query(
+            "INSERT INTO media_items (account_id, provider, provider_key, dedup_key, kind) \
+             VALUES (?, 'google', 'PRE_V5', 'd1', 'photo')",
+        )
+        .bind(id)
+        .execute(db.pool())
+        .await
+        .expect("media item");
+        sqlx::query(
+            "INSERT INTO sync_state (account_id, status, sync_token, resume_token, version) \
+             VALUES (?, 'initializing', 'S1', 'R1', 3)",
+        )
+        .bind(id)
+        .execute(db.pool())
+        .await
+        .expect("sync_state");
+
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261207000005_resumable_delta_and_sync_generation.sql"
+        ))
+        .execute(db.pool())
+        .await
+        .expect("apply v5 migration");
+
+        let cursor = db.load_sync_cursor(id).await.expect("load cursor");
+        assert_eq!(cursor.version, Some(3));
+        assert_eq!(cursor.sync_generation, 0);
+        assert_eq!(
+            cursor.state,
+            SyncState::Initializing {
+                resume_token: "R1".to_string(),
+                pending_sync_token: Some("S1".to_string()),
+            }
+        );
+
+        let item_gen: i64 = sqlx::query_scalar(
+            "SELECT sync_generation FROM media_items WHERE account_id = ? AND provider_key = 'PRE_V5'",
+        )
+        .bind(id)
+        .fetch_one(db.pool())
+        .await
+        .expect("item gen");
+        assert_eq!(item_gen, 0);
+    }
 }
