@@ -1,22 +1,22 @@
 {% extends "base.html" %}
 {% block title %}Link Google Account — Lumen TV{% endblock %}
-{% block header %}
-<header>
-  <nav class="nav">
-    <a class="brand" href="/">Lumen TV</a>
-    <a href="/">Status</a>
-    <a href="/pair">Approve TV</a>
-    <a href="/link">Link Google</a>
-    <form method="post" action="/logout">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit" class="btn-secondary btn-sm">Sign out</button>
-    </form>
-  </nav>
-</header>
+{% block nav %}
+<div class="nav-links">
+<a href="/">Status</a>
+<a href="/pair">Approve TV</a>
+<a href="/link" aria-current="page">Link Google</a>
+</div>
+<form method="post" action="/logout">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit" class="btn-secondary btn-sm">Sign out</button>
+</form>
 {% endblock %}
 {% block content %}
+<div class="page-head">
+  <h1>Link Google Photos</h1>
+  <p class="muted">Connect a Google account so its photos can flow to your TVs.</p>
+</div>
 <div class="card">
-  <h1>Link Google Photos account</h1>
   {% match error %}
     {% when Some with (msg) %}
     <div class="banner banner-err">{{ msg }}</div>
@@ -26,8 +26,8 @@
     Use a <strong>laptop or desktop browser</strong> to copy the cookie — DevTools is awkward on a phone.
     Where practical, use a dedicated Google account for your photo frame.
   </div>
-  <ol>
-    <li>Open <code>https://accounts.google.com/EmbeddedSetup</code> in a desktop browser and sign in.</li>
+  <ol class="steps">
+    <li>Open <a href="https://accounts.google.com/EmbeddedSetup"><code class="url-code">https://accounts.google.com/EmbeddedSetup</code></a> in a desktop browser and sign in.</li>
     <li>Open browser DevTools &rarr; <strong>Application</strong> (or Storage) &rarr; <strong>Cookies</strong> &rarr; <code>accounts.google.com</code>.</li>
     <li>Copy the value of the <code>oauth_token</code> cookie and paste it below.</li>
   </ol>
@@ -44,7 +44,7 @@
     <button type="submit">Link account</button>
   </form>
   {% else %}
-  <p class="muted">Google account linking is not configured on this server instance.</p>
+  <p class="empty-state">Google account linking is not configured on this server instance.</p>
   {% endif %}
 </div>
 {% endblock %}

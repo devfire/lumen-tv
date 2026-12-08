@@ -1,18 +1,15 @@
 {% extends "base.html" %}
 {% block title %}Status — Lumen TV{% endblock %}
-{% block header %}
-<header>
-  <nav class="nav">
-    <a class="brand" href="/">Lumen TV</a>
-    <a href="/">Status</a>
-    <a href="/pair">Approve TV</a>
-    <a href="/link">Link Google</a>
-    <form method="post" action="/logout">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit" class="btn-secondary btn-sm">Sign out</button>
-    </form>
-  </nav>
-</header>
+{% block nav %}
+<div class="nav-links">
+<a href="/" aria-current="page">Status</a>
+<a href="/pair">Approve TV</a>
+<a href="/link">Link Google</a>
+</div>
+<form method="post" action="/logout">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit" class="btn-secondary btn-sm">Sign out</button>
+</form>
 {% endblock %}
 {% block content %}
 {% match notice %}
@@ -26,29 +23,68 @@
   {% when None %}
 {% endmatch %}
 
+<div class="page-head">
+  <h1>Good to see you</h1>
+  <p class="muted">Here&rsquo;s what your Lumen setup is up to.</p>
+</div>
+
 <div class="stats">
   <div class="stat">
-    <div class="stat-label">Accounts</div>
+    <div class="stat-top">
+      <div class="stat-label">Accounts</div>
+      <div class="stat-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="9" cy="8" r="3.2"/>
+          <path d="M3.2 19.2c.6-3.2 2.9-5 5.8-5s5.2 1.8 5.8 5"/>
+          <path d="M16 5.6a3.2 3.2 0 0 1 0 5.6M17.8 14.5c1.6.7 2.6 2.2 3 4.5"/>
+        </svg>
+      </div>
+    </div>
     <div class="stat-value">{{ accounts.len() }}</div>
   </div>
   <div class="stat">
-    <div class="stat-label">Media items</div>
+    <div class="stat-top">
+      <div class="stat-label">Media items</div>
+      <div class="stat-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4" width="18" height="16" rx="2.5"/>
+          <circle cx="8.5" cy="9.5" r="1.5"/>
+          <path d="m4 17.5 4.8-4.8a2 2 0 0 1 2.8 0l4.4 4.4M14 14.5l1.2-1.2a2 2 0 0 1 2.8 0l2.5 2.5"/>
+        </svg>
+      </div>
+    </div>
     <div class="stat-value">{{ total_media_items }}</div>
   </div>
   <div class="stat">
-    <div class="stat-label">Paired TVs</div>
+    <div class="stat-top">
+      <div class="stat-label">Paired TVs</div>
+      <div class="stat-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2.5" y="5" width="19" height="13" rx="2.5"/>
+          <path d="M8 21.5h8M12 18v3.5"/>
+        </svg>
+      </div>
+    </div>
     <div class="stat-value">{{ devices.len() }}</div>
   </div>
   <div class="stat">
-    <div class="stat-label">Image cache</div>
+    <div class="stat-top">
+      <div class="stat-label">Image cache</div>
+      <div class="stat-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <ellipse cx="12" cy="5.5" rx="8" ry="3"/>
+          <path d="M4 5.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6M4 11.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>
+        </svg>
+      </div>
+    </div>
     <div class="stat-value">{{ cache_size_human }}</div>
     <div class="muted">{{ cache_entries }} cached</div>
   </div>
 </div>
 
 <div class="card">
-  <div class="actions" style="justify-content: space-between; margin-bottom: 0.75rem;">
-    <h2 style="margin: 0;">Linked accounts</h2>
+  <div class="card-header">
+    <h2>Linked accounts</h2>
     <div class="actions">
       <a class="btn btn-secondary btn-sm" href="/link">Link Google account</a>
       {% if !accounts.is_empty() && sync_available %}
@@ -61,21 +97,23 @@
   </div>
 
   {% if accounts.is_empty() %}
-  <p class="muted">No Google accounts linked yet. <a href="/link">Link one now</a>.</p>
+  <p class="empty-state">No Google accounts linked yet. <a href="/link">Link one now</a> to start your frame.</p>
   {% else %}
   {% for acct in accounts %}
   <div class="row-item">
-    <div>
-      <strong>{{ acct.email }}</strong>
-      <span class="badge {{ acct.status_class }}">{{ acct.status_label }}</span>
-      <div class="muted">
+    <div class="row-main">
+      <div class="row-title">
+        <strong>{{ acct.email }}</strong>
+        <span class="badge {{ acct.status_class }}">{{ acct.status_label }}</span>
+      </div>
+      <div class="muted row-meta">
         {{ acct.provider }} &middot; {{ acct.item_count }} items &middot; sync: {{ acct.sync_status }}
         {% match acct.last_sync_label %}
           {% when Some with (ts) %} &middot; last sync: {{ ts }}{% when None %}{% endmatch %}
       </div>
       {% match acct.last_error %}
         {% when Some with (err) %}
-        <div class="muted" style="color: var(--err-fg);">Last error: {{ err }}</div>
+        <div class="row-error">Last error: {{ err }}</div>
         {% when None %}
       {% endmatch %}
     </div>
@@ -92,18 +130,18 @@
 </div>
 
 <div class="card">
-  <div class="actions" style="justify-content: space-between; margin-bottom: 0.75rem;">
-    <h2 style="margin: 0;">Paired TV devices</h2>
+  <div class="card-header">
+    <h2>Paired TV devices</h2>
     <a class="btn btn-secondary btn-sm" href="/pair">Approve a TV</a>
   </div>
   {% if devices.is_empty() %}
-  <p class="muted">No TV devices paired yet. Open the Lumen app on your TV and enter its code on <a href="/pair">Approve TV</a>.</p>
+  <p class="empty-state">No TV devices paired yet. Open the Lumen app on your TV and enter its code on <a href="/pair">Approve TV</a>.</p>
   {% else %}
   {% for dev in devices %}
   <div class="row-item">
-    <div>
-      <strong>{{ dev.name }}</strong>
-      <div class="muted">
+    <div class="row-main">
+      <div class="row-title"><strong>{{ dev.name }}</strong></div>
+      <div class="muted row-meta">
         ID #{{ dev.id }} &middot; {{ dev.account_count }} linked account(s)
         {% match dev.last_seen_label %}
           {% when Some with (ts) %} &middot; last seen: {{ ts }}{% when None %} &middot; never seen{% endmatch %}
