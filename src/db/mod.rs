@@ -15,6 +15,7 @@ use sqlx::{Row, SqlitePool};
 use crate::error::{AppError, AppResult};
 
 pub mod accounts;
+pub mod albums;
 pub mod cache;
 pub mod devices;
 pub mod media;

@@ -109,10 +109,9 @@ impl SharedFetchError {
     pub(super) fn allows_stale_fallback(&self) -> bool {
         match self {
             Self::OriginTransient(_) => true,
-            Self::NotFound
-            | Self::NeedsRelink
-            | Self::OriginRejected(_)
-            | Self::Internal(_) => false,
+            Self::NotFound | Self::NeedsRelink | Self::OriginRejected(_) | Self::Internal(_) => {
+                false
+            }
         }
     }
 

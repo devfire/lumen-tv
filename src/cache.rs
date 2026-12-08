@@ -147,15 +147,17 @@ impl PassThroughCache {
                 None => {
                     // Negative entry (404 or permanent origin rejection).
                     if neg_ttl_ms > 0 && age_ms < neg_ttl_ms {
-                        return Err(match entry.negative_kind.unwrap_or(NegativeKind::NotFound) {
-                            NegativeKind::NotFound => CacheError::NotFound,
-                            NegativeKind::TooLarge => CacheError::Upstream(
-                                "origin image exceeded max size (cached)".to_string(),
-                            ),
-                            NegativeKind::InvalidContentType => CacheError::Upstream(
-                                "origin returned disallowed content-type (cached)".to_string(),
-                            ),
-                        });
+                        return Err(
+                            match entry.negative_kind.unwrap_or(NegativeKind::NotFound) {
+                                NegativeKind::NotFound => CacheError::NotFound,
+                                NegativeKind::TooLarge => CacheError::Upstream(
+                                    "origin image exceeded max size (cached)".to_string(),
+                                ),
+                                NegativeKind::InvalidContentType => CacheError::Upstream(
+                                    "origin returned disallowed content-type (cached)".to_string(),
+                                ),
+                            },
+                        );
                     }
                 }
                 Some(rel_path) => {

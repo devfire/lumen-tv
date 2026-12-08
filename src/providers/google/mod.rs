@@ -135,7 +135,9 @@ impl GoogleImageOrigin {
             .db
             .get_account(account_id)
             .await
-            .map_err(|e| OriginError::Upstream(format!("failed loading account {account_id}: {e}")))?
+            .map_err(|e| {
+                OriginError::Upstream(format!("failed loading account {account_id}: {e}"))
+            })?
             .ok_or(OriginError::NotFound)?;
 
         if account.status == AccountStatus::NeedsRelink {
@@ -143,15 +145,17 @@ impl GoogleImageOrigin {
         }
 
         let secret_generation = account.secret_generation;
-        let secret_blob = account.secret_enc.as_deref().ok_or(OriginError::NeedsRelink)?;
+        let secret_blob = account
+            .secret_enc
+            .as_deref()
+            .ok_or(OriginError::NeedsRelink)?;
         let fingerprint = sha256_hex(secret_blob);
 
         // Short critical section: never hold std::sync::Mutex across .await.
         {
-            let map = self
-                .accounts
-                .lock()
-                .map_err(|_| OriginError::Upstream("account auth cache lock poisoned".to_string()))?;
+            let map = self.accounts.lock().map_err(|_| {
+                OriginError::Upstream("account auth cache lock poisoned".to_string())
+            })?;
             if let Some(cached) = map.get(&account_id)
                 && cached.secret_generation == secret_generation
                 && cached.secret_fingerprint == fingerprint

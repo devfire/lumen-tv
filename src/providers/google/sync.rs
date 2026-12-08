@@ -69,6 +69,8 @@ pub struct SyncReport {
     pub pages: usize,
     pub items: usize,
     pub items_skipped: usize,
+    pub collections: usize,
+    pub collections_skipped: usize,
     pub deletions: usize,
     pub state: String,
 }
@@ -420,12 +422,15 @@ impl Ctx<'_> {
                 &page.deletions,
                 next,
                 gen_op,
+                &page.collections,
             )
             .await?;
         self.cursor = Some(commit.cursor);
         self.report.pages += 1;
         self.report.items += page.items.len();
         self.report.items_skipped += page.items_skipped;
+        self.report.collections += page.collections.len();
+        self.report.collections_skipped += page.collections_skipped;
         let swept = usize::try_from(commit.swept_items).unwrap_or(usize::MAX);
         self.report.deletions = self
             .report
@@ -685,6 +690,7 @@ mod tests {
             is_favorite: false,
             is_locked: false,
             location_name: None,
+            collection_key: None,
         }
     }
 
@@ -695,6 +701,8 @@ mod tests {
             trigger_next: false,
             items,
             items_skipped: 0,
+            collections: vec![],
+            collections_skipped: 0,
             deletions: vec![],
         }
     }
@@ -724,6 +732,7 @@ mod tests {
                 cycle: None,
             },
             SyncGenerationOp::Stamp { generation: 1 },
+            &[],
         )
         .await
         .expect("seed ready")
@@ -1463,6 +1472,7 @@ mod tests {
                             cycle: None,
                         },
                         SyncGenerationOp::Preserve,
+                        &[],
                     )
                     .await?;
                 // Return our stale view that still carries GHOST and S_STALE.
@@ -1840,6 +1850,7 @@ mod tests {
             &[],
             &SyncState::NeedsResync,
             SyncGenerationOp::Preserve,
+            &[],
         )
         .await
         .expect("mark needs_resync");
@@ -1921,6 +1932,7 @@ mod tests {
             &[],
             &SyncState::NeedsResync,
             SyncGenerationOp::Preserve,
+            &[],
         )
         .await
         .expect("mark needs_resync");

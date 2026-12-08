@@ -197,6 +197,8 @@ impl AccountSyncer for RecordingSyncer {
             pages: 1,
             items: 1,
             items_skipped: 0,
+            collections: 0,
+            collections_skipped: 0,
             deletions: 0,
             state: "ready".to_string(),
         })
@@ -419,7 +421,11 @@ async fn login_session_expiry_tamper_open_redirect_and_logout() {
     let csrf = extract_csrf_token(&status_html);
 
     let r_logout = router(state.clone())
-        .oneshot(form_post("/logout", Some(&cookie), &format!("csrf_token={csrf}")))
+        .oneshot(form_post(
+            "/logout",
+            Some(&cookie),
+            &format!("csrf_token={csrf}"),
+        ))
         .await
         .expect("logout");
     assert_eq!(r_logout.status(), StatusCode::SEE_OTHER);
@@ -501,7 +507,11 @@ async fn csrf_unknown_fields_and_body_cap_enforced_on_all_mutating_posts() {
             .oneshot(form_post(uri, Some(&cookie), ""))
             .await
             .expect("missing csrf");
-        assert_eq!(r_missing.status(), StatusCode::FORBIDDEN, "missing on {uri}");
+        assert_eq!(
+            r_missing.status(),
+            StatusCode::FORBIDDEN,
+            "missing on {uri}"
+        );
 
         let r_wrong = router(state.clone())
             .oneshot(form_post(uri, Some(&cookie), "csrf_token=wrong-token"))
@@ -522,11 +532,18 @@ async fn csrf_unknown_fields_and_body_cap_enforced_on_all_mutating_posts() {
             ))
             .await
             .expect("unknown field");
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "unknown field on {uri}");
+        assert_eq!(
+            r.status(),
+            StatusCode::BAD_REQUEST,
+            "unknown field on {uri}"
+        );
     }
 
     // Body one byte over MAX_WEB_FORM_BYTES -> 413 Payload Too Large.
-    let huge = format!("csrf_token={csrf}&oauth_token={}", "a".repeat(MAX_WEB_FORM_BYTES));
+    let huge = format!(
+        "csrf_token={csrf}&oauth_token={}",
+        "a".repeat(MAX_WEB_FORM_BYTES)
+    );
     let r_big = router(state.clone())
         .oneshot(form_post("/link", Some(&cookie), &huge))
         .await
@@ -728,11 +745,7 @@ async fn status_page_escapes_stored_xss_ignores_unknown_flash_and_triggers_sync(
         .expect("set error");
     state
         .db
-        .create_device_direct(
-            &format!("TV {xss_payload}"),
-            &[acct.id],
-            clock.now_ms(),
-        )
+        .create_device_direct(&format!("TV {xss_payload}"), &[acct.id], clock.now_ms())
         .await
         .expect("device");
 
@@ -763,8 +776,14 @@ async fn status_page_escapes_stored_xss_ignores_unknown_flash_and_triggers_sync(
     let csp = resp.headers()[CONTENT_SECURITY_POLICY].to_str().unwrap();
     assert!(csp.contains("default-src 'none'"));
     let html = body_string(resp).await;
-    assert!(!html.contains(xss_payload), "live <script> tag must never appear");
-    assert!(!html.contains("alert(2)"), "unknown flash query must be ignored");
+    assert!(
+        !html.contains(xss_payload),
+        "live <script> tag must never appear"
+    );
+    assert!(
+        !html.contains("alert(2)"),
+        "unknown flash query must be ignored"
+    );
     assert!(
         html.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
             || html.contains("&#60;script&#62;alert(1)&#60;/script&#62;"),
@@ -876,12 +895,12 @@ async fn serve_graceful_shutdown_flips_readiness_and_drains_sync_worker() {
     assert_eq!(health.status(), StatusCode::OK);
 
     // Server drains cleanly (CancellationToken wakes both scheduler and gated syncer).
-    let report = server_handle
-        .await
-        .expect("join server")
-        .expect("serve ok");
+    let report = server_handle.await.expect("join server").expect("serve ok");
     assert!(!report.is_truncated());
-    assert!(report.sync.completed >= 2, "scheduler + account sync drained");
+    assert!(
+        report.sync.completed >= 2,
+        "scheduler + account sync drained"
+    );
     assert_eq!(report.sync.panicked, 0);
 }
 
@@ -1084,16 +1103,21 @@ async fn login_rate_limiter_isolates_peer_ips_enforces_global_backstop_and_block
 
     // Real admin on a distinct peer IP is NOT locked out and signs in cleanly.
     let r_admin = router(state.clone())
-        .oneshot(form_post_from("/login", None, "password=pw-ok", admin, None))
+        .oneshot(form_post_from(
+            "/login",
+            None,
+            "password=pw-ok",
+            admin,
+            None,
+        ))
         .await
         .expect("admin login");
     assert_eq!(r_admin.status(), StatusCode::SEE_OTHER);
     assert!(r_admin.headers().get(SET_COOKIE).is_some());
 
     // Global backstop kicks in when multiple distinct hosts combine to exceed it.
-    let global_state = state.with_admin_login_limiter(AdminLoginRateLimiter::with_limits(
-        2, 4, 60_000,
-    ));
+    let global_state =
+        state.with_admin_login_limiter(AdminLoginRateLimiter::with_limits(2, 4, 60_000));
     for host in [20u8, 21u8] {
         let peer = SocketAddr::from(([192, 168, 1, host], 53000));
         for _ in 0..2 {
@@ -1106,7 +1130,13 @@ async fn login_rate_limiter_isolates_peer_ips_enforces_global_backstop_and_block
     }
     let third = SocketAddr::from(([192, 168, 1, 22], 53000));
     let r_global = router(global_state.clone())
-        .oneshot(form_post_from("/login", None, "password=pw-ok", third, None))
+        .oneshot(form_post_from(
+            "/login",
+            None,
+            "password=pw-ok",
+            third,
+            None,
+        ))
         .await
         .expect("global locked");
     assert_eq!(r_global.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -1114,7 +1144,13 @@ async fn login_rate_limiter_isolates_peer_ips_enforces_global_backstop_and_block
 
     clock.advance_secs(61);
     let r_recovered = router(global_state)
-        .oneshot(form_post_from("/login", None, "password=pw-ok", third, None))
+        .oneshot(form_post_from(
+            "/login",
+            None,
+            "password=pw-ok",
+            third,
+            None,
+        ))
         .await
         .expect("recovered");
     assert_eq!(r_recovered.status(), StatusCode::SEE_OTHER);
@@ -1219,10 +1255,7 @@ async fn serve_populates_connect_info_for_per_ip_rate_limiting() {
     assert_eq!(pair_resp.status(), reqwest::StatusCode::OK);
 
     shutdown.notify_one();
-    let report = server_handle
-        .await
-        .expect("join server")
-        .expect("serve ok");
+    let report = server_handle.await.expect("join server").expect("serve ok");
     assert!(!report.is_truncated());
 }
 

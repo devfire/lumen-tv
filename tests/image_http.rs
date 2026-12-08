@@ -77,7 +77,10 @@ impl Clock for ManualClock {
 }
 
 enum FakeReply {
-    Bytes { bytes: Vec<u8>, content_type: String },
+    Bytes {
+        bytes: Vec<u8>,
+        content_type: String,
+    },
     Gated {
         started: Arc<Notify>,
         release: Arc<Notify>,
@@ -183,7 +186,12 @@ async fn seed_db_with_photo(is_locked: bool) -> (Db, i64, i64, String) {
         .create_device_direct("Test TV", &[account_id], 0)
         .await
         .expect("device");
-    (db, account_id, media_id, format!("Bearer {}", token.expose()))
+    (
+        db,
+        account_id,
+        media_id,
+        format!("Bearer {}", token.expose()),
+    )
 }
 
 fn test_cache_config() -> CacheConfig {
@@ -284,7 +292,10 @@ async fn image_miss_then_hit_sets_headers_and_supports_if_none_match_304() {
     assert_eq!(res1.status(), StatusCode::OK);
     assert_eq!(res1.headers()["x-cache"], "MISS");
     assert_eq!(res1.headers()[CONTENT_TYPE], "image/jpeg");
-    assert_eq!(res1.headers()[CONTENT_LENGTH], jpeg.len().to_string().as_str());
+    assert_eq!(
+        res1.headers()[CONTENT_LENGTH],
+        jpeg.len().to_string().as_str()
+    );
     assert_eq!(res1.headers()[CACHE_CONTROL], "private, max-age=60");
     assert_eq!(res1.headers()[AGE], "0");
     assert_eq!(res1.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
@@ -692,7 +703,10 @@ async fn error_envelopes_buckets_unknown_query_and_locked_item() {
         .await
         .expect("4k");
     assert_eq!(body_bytes(res).await, b"img-4k");
-    assert_eq!(origin.seen_buckets(), vec![SizeBucket::P720, SizeBucket::P4k]);
+    assert_eq!(
+        origin.seen_buckets(),
+        vec![SizeBucket::P720, SizeBucket::P4k]
+    );
 
     // Default bucket (1080p) hits NeedsRelink -> 409 + TV error envelope.
     let res = router(state.clone())
@@ -945,8 +959,7 @@ async fn google_image_origin_fetches_scaled_thumbnail_and_marks_relink_on_bad_au
     Mock::given(method("POST"))
         .and(path("/bearer"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string("Auth=bearer-1\nExpiry=4102444800\n"),
+            ResponseTemplate::new(200).set_body_string("Auth=bearer-1\nExpiry=4102444800\n"),
         )
         .expect(1)
         .mount(&server)
@@ -1177,7 +1190,9 @@ async fn serve_graceful_shutdown_flips_readyz_drains_in_flight_fetch_and_blocks_
         let auth = auth.clone();
         async move {
             client
-                .get(format!("http://{addr}/v1/media/{media_id}/image?size=1080p"))
+                .get(format!(
+                    "http://{addr}/v1/media/{media_id}/image?size=1080p"
+                ))
                 .header(AUTHORIZATION, auth)
                 .send()
                 .await
@@ -1232,7 +1247,10 @@ async fn serve_graceful_shutdown_flips_readyz_drains_in_flight_fetch_and_blocks_
         .expect("in-flight HTTP request must succeed during drain");
     assert_eq!(img_resp.status(), reqwest::StatusCode::OK);
     assert_eq!(
-        img_resp.headers().get("x-cache").and_then(|v| v.to_str().ok()),
+        img_resp
+            .headers()
+            .get("x-cache")
+            .and_then(|v| v.to_str().ok()),
         Some("MISS")
     );
     let bytes = img_resp.bytes().await.expect("image body");
@@ -1297,7 +1315,9 @@ async fn serve_shutdown_deadline_truncates_stuck_fetch_without_hanging() {
         .expect("http client");
     let img_req = tokio::spawn(async move {
         client
-            .get(format!("http://{addr}/v1/media/{media_id}/image?size=1080p"))
+            .get(format!(
+                "http://{addr}/v1/media/{media_id}/image?size=1080p"
+            ))
             .header(AUTHORIZATION, auth)
             .send()
             .await
@@ -1332,7 +1352,10 @@ async fn serve_shutdown_deadline_truncates_stuck_fetch_without_hanging() {
         .await
         .expect("server join")
         .expect("server returns report on deadline expiry");
-    assert!(report.is_truncated(), "expected truncated drain: {report:?}");
+    assert!(
+        report.is_truncated(),
+        "expected truncated drain: {report:?}"
+    );
     assert!(report.http_timed_out);
     assert!(report.cache.timed_out);
     assert!(report.cache.aborted >= 1);

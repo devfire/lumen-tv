@@ -118,8 +118,7 @@ pub(super) async fn gc_with_snapshot(
     // refresh can never have its new row or file deleted by a stale snapshot.
     for entry in entries {
         let age_ms = now.saturating_sub(entry.fetched_at);
-        let key_busy =
-            active_keys.contains(&entry.key) || is_key_in_flight(in_flight, &entry.key);
+        let key_busy = active_keys.contains(&entry.key) || is_key_in_flight(in_flight, &entry.key);
         match entry.path.as_deref() {
             None => {
                 if age_ms >= neg_ttl_ms
@@ -222,8 +221,7 @@ pub(super) async fn gc_with_snapshot(
     // Pass 2: LRU-evict surviving entries while over max_bytes.
     live_paths.reserve(surviving.len());
     for (entry, full_path, bytes) in surviving {
-        let key_busy =
-            active_keys.contains(&entry.key) || is_key_in_flight(in_flight, &entry.key);
+        let key_busy = active_keys.contains(&entry.key) || is_key_in_flight(in_flight, &entry.key);
         if total_bytes > config.max_bytes && !key_busy {
             if db
                 .delete_cache_entry_if_unchanged(

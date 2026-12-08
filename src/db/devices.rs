@@ -712,7 +712,10 @@ mod tests {
         assert_eq!(dup.code(), "pairing_already_approved");
 
         // Poll now yields a fresh device_token and deletes the pairing row.
-        let outcome = db.poll_pairing(&dc_hash, now + 10_000).await.expect("claim");
+        let outcome = db
+            .poll_pairing(&dc_hash, now + 10_000)
+            .await
+            .expect("claim");
         let token = match outcome {
             PollOutcome::Approved {
                 device_id,
@@ -865,7 +868,10 @@ mod tests {
             .fetch_optional(db.pool())
             .await
             .expect("query p1");
-        assert!(p1_exists.is_none(), "expired pending device 1 must be purged");
+        assert!(
+            p1_exists.is_none(),
+            "expired pending device 1 must be purged"
+        );
 
         let p1_links: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM device_accounts WHERE device_id = ?")

@@ -177,12 +177,7 @@ async fn insert_photo(
     .last_insert_rowid()
 }
 
-fn make_state(
-    db: Db,
-    dir: &TestDir,
-    clock: Arc<ManualClock>,
-    origin: Arc<EchoOrigin>,
-) -> AppState {
+fn make_state(db: Db, dir: &TestDir, clock: Arc<ManualClock>, origin: Arc<EchoOrigin>) -> AppState {
     let cache = PassThroughCache::with_clock(
         db.clone(),
         origin,
@@ -218,8 +213,14 @@ async fn pairing_end_to_end_rate_limit_single_use_and_device_token_auth() {
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()[CACHE_CONTROL], "no-store");
     let started = body_json(res).await;
-    let device_code = started["device_code"].as_str().expect("device_code").to_string();
-    let user_code = started["user_code"].as_str().expect("user_code").to_string();
+    let device_code = started["device_code"]
+        .as_str()
+        .expect("device_code")
+        .to_string();
+    let user_code = started["user_code"]
+        .as_str()
+        .expect("user_code")
+        .to_string();
     assert_eq!(device_code.len(), 43);
     assert_eq!(user_code.len(), 9);
     assert_eq!(started["verify_url"], "http://192.168.1.42:8080/pair");
@@ -461,7 +462,8 @@ async fn unknown_device_code_polls_cannot_lock_out_legitimate_tv() {
 
     // Flood `/v1/pair/poll` with more than MAX_TRACKED_POLL_KEYS unknown codes.
     for i in 0..(MAX_TRACKED_POLL_KEYS + 32) {
-        let bogus_body = json!({ "device_code": format!("bogus-attacker-code-{i:06}") }).to_string();
+        let bogus_body =
+            json!({ "device_code": format!("bogus-attacker-code-{i:06}") }).to_string();
         let res = router(state.clone())
             .oneshot(
                 Request::post("/v1/pair/poll")
@@ -728,7 +730,10 @@ async fn slideshow_next_prev_peek_wrap_dedup_deleted_skip_and_prefetch() {
     }
     let unique_set: HashSet<i64> = unique_ids.iter().copied().collect();
     let visited_set: HashSet<i64> = cycle_ids.iter().copied().collect();
-    assert_eq!(visited_set, unique_set, "must visit every eligible photo once");
+    assert_eq!(
+        visited_set, unique_set,
+        "must visit every eligible photo once"
+    );
 
     // Wrap from position 4 -> position 0 with the exact same item as first slide.
     let res = router(state.clone())
@@ -971,7 +976,15 @@ async fn slideshow_peek_caps_n_at_8_and_handles_empty_library() {
 
     // Populate 12 photos -> peek?n=50 must cap at 8.
     for i in 0..12 {
-        insert_photo(&db, acct, &format!("K_{i}"), &format!("D_{i}"), i * 1000, None).await;
+        insert_photo(
+            &db,
+            acct,
+            &format!("K_{i}"),
+            &format!("D_{i}"),
+            i * 1000,
+            None,
+        )
+        .await;
     }
     let res = router(state)
         .oneshot(
@@ -1013,10 +1026,7 @@ async fn pairing_start_rate_limiter_isolates_peer_ips_and_enforces_global_backst
     // Attacker floods POST /v1/pair with rotating spoofed X-Forwarded-For headers.
     for i in 0..MAX_START_PER_IP_PER_WINDOW {
         let res = router(state.clone())
-            .oneshot(pair_start_req_from(
-                attacker,
-                Some(&format!("10.99.0.{i}")),
-            ))
+            .oneshot(pair_start_req_from(attacker, Some(&format!("10.99.0.{i}"))))
             .await
             .expect("attacker within burst");
         assert_eq!(res.status(), StatusCode::OK, "attempt #{i}");
@@ -1084,4 +1094,137 @@ async fn pairing_start_rate_limiter_isolates_peer_ips_and_enforces_global_backst
         .await
         .expect("recovered");
     assert_eq!(recovered.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn albums_list_and_album_scoped_slideshow() {
+    let db = Db::open_in_memory().await.expect("db");
+    db.migrate().await.expect("migrate");
+    let acct = insert_account(&db, "albums@example.com").await;
+    let other = insert_account(&db, "other@example.com").await;
+
+    // Library: 3 photos outside any album; album ALB1 holds copies of two
+    // of them (same dedup keys, album collection_key) plus a dup copy.
+    let lib1 = insert_photo(&db, acct, "LIB1", "D1", 1_700_000_000_000, None).await;
+    let _lib2 = insert_photo(&db, acct, "LIB2", "D2", 1_700_000_001_000, None).await;
+    let _lib3 = insert_photo(&db, acct, "LIB3", "D3", 1_700_000_002_000, None).await;
+    async fn album_copy(db: &Db, acct: i64, key: &str, dedup: &str, coll: &str) -> i64 {
+        sqlx::query(
+            "INSERT INTO media_items \
+             (account_id, provider, provider_key, dedup_key, kind, width, height, \
+              taken_at, tz_offset, content_version, collection_key) \
+             VALUES (?, 'google', ?, ?, 'photo', 4000, 3000, 0, 0, 1, ?)",
+        )
+        .bind(acct)
+        .bind(key)
+        .bind(dedup)
+        .bind(coll)
+        .execute(db.pool())
+        .await
+        .expect("album copy")
+        .last_insert_rowid()
+    }
+    let copy1 = album_copy(&db, acct, "COPY1", "D1", "ALB1").await;
+    let _copy2 = album_copy(&db, acct, "COPY2", "D2", "ALB1").await;
+    let _copy_dup = album_copy(&db, acct, "COPY1B", "D1", "ALB1").await;
+    let _other_lib = insert_photo(&db, other, "X1", "DX", 1_700_000_000_000, None).await;
+
+    let album_id: i64 = sqlx::query(
+        "INSERT INTO albums (account_id, provider_key, title, item_count, collection_type, \
+                             sync_generation, created_at, updated_at) \
+         VALUES (?, 'ALB1', 'Tokyo', 3, 1, 1, 0, 0)",
+    )
+    .bind(acct)
+    .execute(db.pool())
+    .await
+    .expect("album")
+    .last_insert_rowid();
+    let hidden_album_id: i64 = sqlx::query(
+        "INSERT INTO albums (account_id, provider_key, title, item_count, collection_type, \
+                             sync_generation, created_at, updated_at) \
+         VALUES (?, 'ALB9', 'Hidden', 1, 1, 1, 0, 0)",
+    )
+    .bind(other)
+    .execute(db.pool())
+    .await
+    .expect("hidden album")
+    .last_insert_rowid();
+
+    let (_dev, tok) = db
+        .create_device_direct_with_seed("Album TV", &[acct], 0, 0xA1B0_1234)
+        .await
+        .expect("dev");
+    let auth = format!("Bearer {}", tok.expose());
+    let dir = TestDir::new("albums");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(EchoOrigin::new());
+    let state = make_state(db.clone(), &dir, clock, origin.clone());
+
+    let get = |state: AppState, uri: String, auth: &str| {
+        let auth = auth.to_string();
+        async move {
+            router(state)
+                .oneshot(
+                    Request::get(&uri)
+                        .header(AUTHORIZATION, &auth)
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("resp")
+        }
+    };
+
+    // Album list: only the visible album, dedup count 2, cover present.
+    let res = get(state.clone(), "/v1/albums".to_string(), &auth).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_json(res).await;
+    let albums = body["albums"].as_array().expect("albums");
+    assert_eq!(albums.len(), 1);
+    assert_eq!(albums[0]["id"], album_id);
+    assert_eq!(albums[0]["title"], "Tokyo");
+    assert_eq!(albums[0]["item_count"], 2);
+    assert_eq!(albums[0]["provider_item_count"], 3);
+    assert_eq!(
+        albums[0]["cover_image_url"],
+        format!("/v1/media/{copy1}/image?size=720p")
+    );
+
+    // Whole-library next still sees all 3 dedup groups.
+    let res = get(state.clone(), "/v1/slideshow/next".to_string(), &auth).await;
+    assert_eq!(body_json(res).await["total"], 3);
+
+    // Album-scoped next: total 2, ids are album representatives (copy rows),
+    // never plain library rows of other dedup groups.
+    let mut seen = HashSet::new();
+    let mut pos: Option<u64> = None;
+    for _ in 0..2 {
+        let uri = match pos {
+            None => format!("/v1/slideshow/next?album_id={album_id}"),
+            Some(p) => format!("/v1/slideshow/next?album_id={album_id}&position={p}"),
+        };
+        let res = get(state.clone(), uri, &auth).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["total"], 2);
+        seen.insert(body["item"]["id"].as_i64().expect("id"));
+        pos = Some(body["position"].as_u64().expect("position"));
+    }
+    assert_eq!(seen.len(), 2);
+    assert!(seen.contains(&copy1));
+    assert!(!seen.contains(&lib1));
+
+    // Peek honours the album scope too.
+    let uri = format!("/v1/slideshow/peek?album_id={album_id}&n=8");
+    let res = get(state.clone(), uri, &auth).await;
+    let body = body_json(res).await;
+    assert_eq!(body["total"], 2);
+    assert_eq!(body["items"].as_array().expect("items").len(), 2);
+
+    // Unknown album and album on an unlinked account are both 404.
+    for bad in [999_999i64, hidden_album_id] {
+        let uri = format!("/v1/slideshow/next?album_id={bad}");
+        let res = get(state.clone(), uri, &auth).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "album_id={bad}");
+    }
 }

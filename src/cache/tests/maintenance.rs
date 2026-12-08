@@ -280,7 +280,10 @@ async fn gc_offline_refuses_to_run_while_live_cache_holds_shared_lock() {
         let exclusive = CacheLock::try_exclusive(dir.path()).expect("exclusive lock");
         let shared_err = CacheLock::try_shared(dir.path())
             .expect_err("shared lock must fail while exclusive lock is held");
-        assert!(matches!(shared_err, AppError::CacheLocked), "got {shared_err:?}");
+        assert!(
+            matches!(shared_err, AppError::CacheLocked),
+            "got {shared_err:?}"
+        );
         drop(exclusive);
     }
 
@@ -486,6 +489,9 @@ async fn in_process_gc_does_not_delete_entry_refreshed_after_snapshot() {
     assert_eq!(report.bytes_remaining, a2.bytes + b2.bytes);
     assert!(db.get_cache_entry(&a2.key).await.expect("get a2").is_some());
     assert!(db.get_cache_entry(&b2.key).await.expect("get b2").is_some());
-    assert_eq!(std::fs::read(&a2.path).expect("read a2"), b"v2-updated-bytes");
+    assert_eq!(
+        std::fs::read(&a2.path).expect("read a2"),
+        b"v2-updated-bytes"
+    );
     assert_eq!(std::fs::read(&b2.path).expect("read b2"), b"same-bytes");
 }

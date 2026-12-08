@@ -209,9 +209,7 @@ impl PairingRateLimiter {
 
         if state.last_poll_by_hash.len() >= MAX_TRACKED_POLL_KEYS {
             let stale_before = now_ms.saturating_sub(POLL_TRACK_STALE_MS);
-            state
-                .last_poll_by_hash
-                .retain(|_, ts| *ts >= stale_before);
+            state.last_poll_by_hash.retain(|_, ts| *ts >= stale_before);
             if state.last_poll_by_hash.len() >= MAX_TRACKED_POLL_KEYS
                 && let Some(oldest_key) = state
                     .last_poll_by_hash
@@ -384,10 +382,7 @@ pub async fn start_pairing(
 }
 
 /// `POST /v1/pair/poll` — poll a pairing using the secret `device_code`.
-pub async fn poll_pairing(
-    State(state): State<AppState>,
-    body: Bytes,
-) -> AppResult<Response> {
+pub async fn poll_pairing(State(state): State<AppState>, body: Bytes) -> AppResult<Response> {
     if body.len() > MAX_PAIR_BODY_BYTES {
         return Err(AppError::BadRequest("request body too large".to_string()));
     }
@@ -480,9 +475,9 @@ fn build_verify_url(headers: &HeaderMap) -> String {
 fn is_safe_host_header(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 255
-        && host.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
-        })
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
 }
 
 #[cfg(test)]

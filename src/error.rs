@@ -265,7 +265,8 @@ mod tests {
 
     #[test]
     fn unauthorized_responses_include_www_authenticate_header() {
-        let missing = AppError::Unauthorized(UnauthorizedReason::MissingCredentials).into_response();
+        let missing =
+            AppError::Unauthorized(UnauthorizedReason::MissingCredentials).into_response();
         assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             missing

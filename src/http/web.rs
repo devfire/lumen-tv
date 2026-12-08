@@ -78,8 +78,7 @@ pub const MAX_TRACKED_LOGIN_IPS: usize = 1024;
 /// to a session epoch bump (bounds memory without resurrecting revoked cookies).
 pub const MAX_REVOKED_SESSIONS: usize = 1024;
 const SESSION_VERSION: &str = "v1";
-const CSP_HEADER_VALUE: &str =
-    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const CSP_HEADER_VALUE: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 /// Consumer-owned port for linking a Google account via an `oauth_token`
 /// cookie (`rust-advanced-patterns` #15). Allows HTTP tests to inject a fake.
@@ -261,7 +260,8 @@ impl AdminAuth {
         if candidate.is_empty() || self.password.is_empty() {
             return false;
         }
-        self.signing_key.verify_secret_text(candidate, &self.password)
+        self.signing_key
+            .verify_secret_text(candidate, &self.password)
     }
 
     /// Mint a signed, expiring session cookie with a fresh 256-bit CSRF token
@@ -373,10 +373,9 @@ impl AdminAuth {
     /// epoch and clears the set so memory stays strictly bounded and no
     /// revoked cookie can ever be resurrected by eviction.
     pub fn revoke_session(&self, session: &AdminSession, now_secs: i64) -> AppResult<()> {
-        let mut state = self
-            .revocations
-            .lock()
-            .map_err(|_| AppError::Internal("admin session revocation lock poisoned".to_string()))?;
+        let mut state = self.revocations.lock().map_err(|_| {
+            AppError::Internal("admin session revocation lock poisoned".to_string())
+        })?;
         state.revoked.retain(|_, exp| *exp > now_secs);
         if session.epoch != state.epoch || session.expires_at <= now_secs {
             return Ok(());
@@ -385,9 +384,10 @@ impl AdminAuth {
             return Ok(());
         }
         if state.revoked.len() >= MAX_REVOKED_SESSIONS {
-            state.epoch = state.epoch.checked_add(1).ok_or_else(|| {
-                AppError::Internal("admin session epoch exhausted".to_string())
-            })?;
+            state.epoch = state
+                .epoch
+                .checked_add(1)
+                .ok_or_else(|| AppError::Internal("admin session epoch exhausted".to_string()))?;
             state.revoked.clear();
         } else {
             state
@@ -650,10 +650,7 @@ fn flash_message(code: Option<&str>) -> Option<(FlashKind, &'static str)> {
             FlashKind::Warn,
             "Account needs relinking before sync can run.",
         )),
-        "sync_busy" => Some((
-            FlashKind::Warn,
-            "Sync worker is busy; try again shortly.",
-        )),
+        "sync_busy" => Some((FlashKind::Warn, "Sync worker is busy; try again shortly.")),
         "sync_unavailable" => Some((
             FlashKind::Warn,
             "Background sync worker is not active on this server.",
@@ -926,18 +923,12 @@ fn logout_redirect_clearing_cookie() -> Response {
     let mut resp = redirect_see_other("/login?msg=logged_out");
     resp.headers_mut().insert(
         SET_COOKIE,
-        HeaderValue::from_static(
-            "lumen_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
-        ),
+        HeaderValue::from_static("lumen_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
     );
     resp
 }
 
-async fn post_logout(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn post_logout(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(admin_auth) = &state.admin_auth else {
         return render_disabled();
     };
@@ -1089,11 +1080,7 @@ async fn get_link(State(state): State<AppState>, session: AdminSession) -> Respo
     )
 }
 
-async fn post_link(
-    State(state): State<AppState>,
-    session: AdminSession,
-    body: Bytes,
-) -> Response {
+async fn post_link(State(state): State<AppState>, session: AdminSession, body: Bytes) -> Response {
     let pairs = match parse_form_pairs(&body) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -1145,7 +1132,10 @@ async fn post_link(
 
     match linker.link_google(&token).await {
         Ok(account) => {
-            tracing::info!(account_id = account.id, "linked Google account via admin web UI");
+            tracing::info!(
+                account_id = account.id,
+                "linked Google account via admin web UI"
+            );
             let flash_location = if let Some(worker) = &state.sync_worker {
                 match worker.trigger_account_after_relink(account.id).await {
                     Ok(TriggerOutcome::Started) => "/?msg=account_linked",
@@ -1261,11 +1251,7 @@ async fn get_pair(
     )
 }
 
-async fn post_pair(
-    State(state): State<AppState>,
-    session: AdminSession,
-    body: Bytes,
-) -> Response {
+async fn post_pair(State(state): State<AppState>, session: AdminSession, body: Bytes) -> Response {
     let pairs = match parse_form_pairs(&body) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -1364,7 +1350,10 @@ async fn post_pair(
         .await
     {
         Ok(device) => {
-            tracing::info!(device_id = device.id, "approved TV pairing via admin web UI");
+            tracing::info!(
+                device_id = device.id,
+                "approved TV pairing via admin web UI"
+            );
             redirect_see_other("/?msg=device_approved")
         }
         Err(err) => {
@@ -1419,11 +1408,7 @@ async fn post_pair(
     }
 }
 
-async fn post_sync(
-    State(state): State<AppState>,
-    session: AdminSession,
-    body: Bytes,
-) -> Response {
+async fn post_sync(State(state): State<AppState>, session: AdminSession, body: Bytes) -> Response {
     let pairs = match parse_form_pairs(&body) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -1455,7 +1440,11 @@ async fn post_sync(
         return redirect_see_other("/?msg=sync_unavailable");
     };
 
-    match account_id_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    match account_id_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw_id) => {
             let Ok(account_id) = raw_id.parse::<i64>() else {
                 return plain_error(StatusCode::BAD_REQUEST, "invalid account_id");
@@ -1535,10 +1524,7 @@ fn parse_form_pairs(body: &Bytes) -> Result<Vec<(String, String)>, Response> {
     let mut pairs = Vec::new();
     for (k, v) in form_urlencoded::parse(body) {
         if pairs.len() >= MAX_FORM_FIELDS {
-            return Err(plain_error(
-                StatusCode::BAD_REQUEST,
-                "too many form fields",
-            ));
+            return Err(plain_error(StatusCode::BAD_REQUEST, "too many form fields"));
         }
         pairs.push((k.into_owned(), v.into_owned()));
     }
@@ -1641,9 +1627,8 @@ mod tests {
     #[test]
     fn session_cookie_sign_verify_expiry_tamper_and_password_rotation() {
         let master = MasterKey::generate().expect("master");
-        let auth =
-            AdminAuth::from_master_key(&master, SecretText::new("super-secret-pw"))
-                .with_session_ttl(3600);
+        let auth = AdminAuth::from_master_key(&master, SecretText::new("super-secret-pw"))
+            .with_session_ttl(3600);
 
         let now = 1_700_000_000;
         let issued = auth.issue_session(now).expect("issue");
@@ -1768,9 +1753,14 @@ mod tests {
         // Filling the revocation set past MAX_REVOKED_SESSIONS bumps the epoch
         // and clears the map without resurrecting previously revoked cookies.
         for i in 0..MAX_REVOKED_SESSIONS {
-            let issued = auth.issue_session(now + i64::try_from(i).unwrap()).expect("issue");
+            let issued = auth
+                .issue_session(now + i64::try_from(i).unwrap())
+                .expect("issue");
             let verified = auth
-                .verify_session(issued.cookie_value.expose(), now + i64::try_from(i).unwrap())
+                .verify_session(
+                    issued.cookie_value.expose(),
+                    now + i64::try_from(i).unwrap(),
+                )
                 .expect("valid");
             auth.revoke_session(&verified, now + i64::try_from(i).unwrap())
                 .expect("revoke");

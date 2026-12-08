@@ -4,6 +4,8 @@
 //! - `GET /v1/slideshow/next?position=N&size=1080p` — deterministic next slide + bounded background prefetch
 //! - `GET /v1/slideshow/prev?position=N&size=1080p` — deterministic previous slide
 //! - `GET /v1/slideshow/peek?position=N&n=3&size=1080p` — look ahead up to 8 slides
+//! - `GET /v1/albums` — albums visible to the device; slideshow endpoints
+//!   accept `album_id` to restrict playback to one album
 //! - `GET /v1/media/{id}/image?size=720p|1080p|4k` — account-scoped cached image bytes
 
 use std::io;
@@ -22,6 +24,7 @@ use tokio::fs::File;
 use tokio_util::io::ReaderStream;
 
 use crate::cache::CacheHit;
+use crate::db::albums::AlbumRecord;
 use crate::db::media::MediaRecord;
 use crate::error::{AppError, AppResult};
 use crate::providers::{MediaRef, SizeBucket};
@@ -45,6 +48,8 @@ pub struct SlideQuery {
     pub position: Option<u64>,
     /// Fixed size bucket (`720p`, `1080p`, or `4k`). Defaults to `1080p`.
     pub size: Option<String>,
+    /// Restrict the slideshow to one album (from `GET /v1/albums`).
+    pub album_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +59,8 @@ pub struct PeekQuery {
     /// Number of upcoming slides to return (default 3, server-capped at 8).
     pub n: Option<usize>,
     pub size: Option<String>,
+    /// Restrict the peek to one album (from `GET /v1/albums`).
+    pub album_id: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -100,6 +107,65 @@ pub struct PeekEntryDto {
 pub struct PeekResponse {
     pub total: u64,
     pub items: Vec<PeekEntryDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AlbumDto {
+    pub id: i64,
+    pub account_id: i64,
+    /// Album title; `null` when the provider sent none.
+    pub title: Option<String>,
+    /// Slideshow-visible photos (eligible, deduplicated).
+    pub item_count: u64,
+    /// Provider-reported item count (includes videos and extra copies).
+    pub provider_item_count: i64,
+    /// Image URL for the album cover, when it has eligible photos.
+    pub cover_image_url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AlbumsResponse {
+    pub albums: Vec<AlbumDto>,
+}
+
+/// Resolve an optional `album_id` query parameter to a visible album;
+/// an unknown or unlinked album is `404`, matching slide semantics.
+async fn resolve_album(
+    state: &AppState,
+    device_id: i64,
+    album_id: Option<i64>,
+) -> AppResult<Option<AlbumRecord>> {
+    match album_id {
+        None => Ok(None),
+        Some(id) => state
+            .db
+            .get_album_for_device(device_id, id)
+            .await?
+            .map(Some)
+            .ok_or(AppError::NotFound),
+    }
+}
+
+/// `GET /v1/albums` — albums visible to the device, with slideshow counts.
+pub async fn get_albums(
+    State(state): State<AppState>,
+    DeviceAuth(device): DeviceAuth,
+) -> AppResult<Json<AlbumsResponse>> {
+    let summaries = state.db.list_albums_for_device(device.id).await?;
+    let albums = summaries
+        .into_iter()
+        .map(|s| AlbumDto {
+            id: s.album.id,
+            account_id: s.album.account_id,
+            title: s.album.title,
+            item_count: s.eligible_count,
+            provider_item_count: s.album.provider_item_count,
+            cover_image_url: s
+                .cover_media_id
+                .map(|id| format!("/v1/media/{id}/image?size=720p")),
+        })
+        .collect();
+    Ok(Json(AlbumsResponse { albums }))
 }
 
 fn parse_bucket(raw: Option<&str>) -> AppResult<SizeBucket> {
@@ -165,11 +231,13 @@ pub async fn get_slideshow_next(
     let Query(query) = query.map_err(|e| AppError::BadRequest(e.body_text()))?;
     let bucket = parse_bucket(query.size.as_deref())?;
 
+    let album = resolve_album(&state, device.id, query.album_id).await?;
     let next = slideshow::next_slide(
         &state.db,
         &device,
         query.position,
         slideshow::PREFETCH_LOOKAHEAD,
+        album.as_ref(),
     )
     .await?
     .ok_or(AppError::NotFound)?;
@@ -201,7 +269,8 @@ pub async fn get_slideshow_prev(
     let Query(query) = query.map_err(|e| AppError::BadRequest(e.body_text()))?;
     let bucket = parse_bucket(query.size.as_deref())?;
 
-    let (entry, total) = slideshow::prev_slide(&state.db, &device, query.position)
+    let album = resolve_album(&state, device.id, query.album_id).await?;
+    let (entry, total) = slideshow::prev_slide(&state.db, &device, query.position, album.as_ref())
         .await?
         .ok_or(AppError::NotFound)?;
 
@@ -225,7 +294,9 @@ pub async fn get_slideshow_peek(
         .unwrap_or(slideshow::DEFAULT_PEEK)
         .min(slideshow::MAX_PEEK);
 
-    let (entries, total) = slideshow::peek_slides(&state.db, &device, query.position, n).await?;
+    let album = resolve_album(&state, device.id, query.album_id).await?;
+    let (entries, total) =
+        slideshow::peek_slides(&state.db, &device, query.position, n, album.as_ref()).await?;
     let items = entries
         .iter()
         .map(|entry| slide_entry_to_peek(entry, bucket))
@@ -269,9 +340,7 @@ pub async fn get_media_image(
         .await
         .map_err(AppError::from)?;
 
-    let if_none_match = headers
-        .get(IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok());
+    let if_none_match = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok());
     if let Some(inm) = if_none_match
         && etag_matches(inm, &hit.etag)
     {
@@ -364,9 +433,7 @@ fn etag_matches(header_value: &str, expected_raw: &str) -> bool {
             return true;
         }
         let stripped = token.strip_prefix("W/").unwrap_or(token);
-        if let Some(inner) = stripped
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
+        if let Some(inner) = stripped.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
             && inner == expected_raw
         {
             return true;

@@ -211,6 +211,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/v1/me", get(tv::get_me))
+        .route("/v1/albums", get(tv::get_albums))
         .route("/v1/slideshow/next", get(tv::get_slideshow_next))
         .route("/v1/slideshow/prev", get(tv::get_slideshow_prev))
         .route("/v1/slideshow/peek", get(tv::get_slideshow_peek))
@@ -384,8 +385,14 @@ mod tests {
 
     #[test]
     fn bearer_parser_accepts_valid_and_classifies_missing_vs_invalid() {
-        assert_eq!(parse_bearer_header("Bearer abc123"), BearerHeader::Token("abc123"));
-        assert_eq!(parse_bearer_header("bearer abc123"), BearerHeader::Token("abc123"));
+        assert_eq!(
+            parse_bearer_header("Bearer abc123"),
+            BearerHeader::Token("abc123")
+        );
+        assert_eq!(
+            parse_bearer_header("bearer abc123"),
+            BearerHeader::Token("abc123")
+        );
         assert_eq!(
             parse_bearer_header("Basic abc123"),
             BearerHeader::MissingOrUnsupported
@@ -395,7 +402,10 @@ mod tests {
             BearerHeader::MissingOrUnsupported
         );
         assert_eq!(parse_bearer_header(""), BearerHeader::MissingOrUnsupported);
-        assert_eq!(parse_bearer_header("Bearer a b"), BearerHeader::InvalidToken);
+        assert_eq!(
+            parse_bearer_header("Bearer a b"),
+            BearerHeader::InvalidToken
+        );
         let oversize = format!("Bearer {}", "x".repeat(MAX_BEARER_TOKEN_LEN + 1));
         assert_eq!(parse_bearer_header(&oversize), BearerHeader::InvalidToken);
     }

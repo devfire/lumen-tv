@@ -81,6 +81,8 @@ impl AccountSyncer for GatedSyncer {
             pages: 1,
             items: 2,
             items_skipped: 0,
+            collections: 0,
+            collections_skipped: 0,
             deletions: 0,
             state: "ready".to_string(),
         })

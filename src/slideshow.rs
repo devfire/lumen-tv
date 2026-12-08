@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use crate::db::Db;
+use crate::db::albums::AlbumRecord;
 use crate::db::devices::Device;
 use crate::db::media::MediaRecord;
 use crate::error::AppResult;
@@ -128,8 +129,7 @@ pub fn select_at_positions(ids: &mut [i64], seed: u64, positions: &[usize]) -> V
         if rel >= cursor.len() {
             break;
         }
-        let (_, chosen, right) =
-            cursor.select_nth_unstable_by_key(rel, |&id| order_key(seed, id));
+        let (_, chosen, right) = cursor.select_nth_unstable_by_key(rel, |&id| order_key(seed, id));
         by_pos.insert(target, *chosen);
         cursor = right;
         base = target.saturating_add(1);
@@ -149,8 +149,15 @@ pub async fn next_slide(
     device: &Device,
     position: Option<u64>,
     prefetch_count: usize,
+    album: Option<&AlbumRecord>,
 ) -> AppResult<Option<NextSlide>> {
-    let mut ids = db.list_eligible_photo_ids(device.id).await?;
+    let mut ids = match album {
+        Some(album) => {
+            db.list_eligible_photo_ids_in_album(device.id, album)
+                .await?
+        }
+        None => db.list_eligible_photo_ids(device.id).await?,
+    };
     let count = ids.len();
     let Some(pos) = next_position(position, count) else {
         return Ok(None);
@@ -204,8 +211,15 @@ pub async fn prev_slide(
     db: &Db,
     device: &Device,
     position: Option<u64>,
+    album: Option<&AlbumRecord>,
 ) -> AppResult<Option<(SlideEntry, u64)>> {
-    let mut ids = db.list_eligible_photo_ids(device.id).await?;
+    let mut ids = match album {
+        Some(album) => {
+            db.list_eligible_photo_ids_in_album(device.id, album)
+                .await?
+        }
+        None => db.list_eligible_photo_ids(device.id).await?,
+    };
     let count = ids.len();
     let Some(pos) = prev_position(position, count) else {
         return Ok(None);
@@ -239,8 +253,15 @@ pub async fn peek_slides(
     device: &Device,
     position: Option<u64>,
     n: usize,
+    album: Option<&AlbumRecord>,
 ) -> AppResult<(Vec<SlideEntry>, u64)> {
-    let mut ids = db.list_eligible_photo_ids(device.id).await?;
+    let mut ids = match album {
+        Some(album) => {
+            db.list_eligible_photo_ids_in_album(device.id, album)
+                .await?
+        }
+        None => db.list_eligible_photo_ids(device.id).await?,
+    };
     let count = ids.len();
     let total = u64::try_from(count).unwrap_or(u64::MAX);
     let positions = peek_positions(position, n, count);

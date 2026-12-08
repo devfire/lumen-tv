@@ -138,8 +138,8 @@ impl SizeBucket {
         }
         // Scale by the tighter ratio, integer math (values are photo
         // dimensions; the u128 intermediate cannot overflow).
-        let scaled_w = u64::try_from(u128::from(w) * u128::from(max_h) / u128::from(h))
-            .unwrap_or(u64::MAX);
+        let scaled_w =
+            u64::try_from(u128::from(w) * u128::from(max_h) / u128::from(h)).unwrap_or(u64::MAX);
         if scaled_w <= max_w {
             (scaled_w.max(1), max_h)
         } else {

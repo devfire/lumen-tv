@@ -2,10 +2,12 @@
 //! items. Field paths transcribed from gpmc `db_update_parser.py` and
 //! verified live by the spike.
 //!
-//! Item field map (details = field 2): `4` name, `7` utc_ts (ms),
-//! `8` tz_offset (ms), `10` size, `13.1` dedup hash, `16.3` trash,
-//! `26` content_version, `29.1` archived, `31.1` favorite, `39.1` locked.
-//! Type/dimensions at field 5; location name at `17.5.2.1`.
+//! Item field map (details = field 2): `1.1` collection (album) key,
+//! `4` name, `7` utc_ts (ms), `8` tz_offset (ms), `10` size, `13.1` dedup
+//! hash, `16.3` trash, `26` content_version, `29.1` archived, `31.1`
+//! favorite, `39.1` locked. Type/dimensions at field 5; location name at
+//! `17.5.2.1`. Collections (albums) arrive at page field `3`: `1` key,
+//! `2.5` title, `2.7` provider item count, `2.8` collection type.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -42,6 +44,18 @@ pub struct MediaItem {
     pub is_favorite: bool,
     pub is_locked: bool,
     pub location_name: Option<String>,
+    /// Collection (album) this item copy belongs to (`details.1.1`); every
+    /// item copy points at exactly one collection.
+    pub collection_key: Option<String>,
+}
+
+/// One collection (album) entry from page field `3`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectionItem {
+    pub collection_key: String,
+    pub title: Option<String>,
+    pub item_count: u64,
+    pub collection_type: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -52,6 +66,8 @@ pub struct LibraryPage {
     pub trigger_next: bool,
     pub items: Vec<MediaItem>,
     pub items_skipped: usize,
+    pub collections: Vec<CollectionItem>,
+    pub collections_skipped: usize,
     pub deletions: Vec<String>,
 }
 
@@ -127,6 +143,7 @@ pub fn parse_media_item(raw: &[u8]) -> WireResult<MediaItem> {
         is_favorite: false,
         is_locked: false,
         location_name: None,
+        collection_key: None,
     };
     if let Some(d2) = opt_sub_fields(&item, 2, 1, &out.media_key) {
         out.file_name = get_string(&d2, 4).unwrap_or_default();
@@ -141,6 +158,8 @@ pub fn parse_media_item(raw: &[u8]) -> WireResult<MediaItem> {
         out.is_locked = opt_nested_varint(&d2, &[39, 1], &out.media_key).unwrap_or(0) == 1;
         out.dedup_key =
             extract_dedup_key(&d2, &out.media_key).unwrap_or_else(|| out.media_key.clone());
+        out.collection_key =
+            opt_nested_string(&d2, &[1, 1], &out.media_key).filter(|k| !k.is_empty());
     }
     if let Some(d5) = opt_sub_fields(&item, 5, 1, &out.media_key) {
         out.kind = media_kind_from_google_type(get_varint(&d5, 1).unwrap_or(0));
@@ -187,6 +206,31 @@ fn extract_dedup_key(details: &Fields, media_key: &str) -> Option<String> {
     None
 }
 
+/// Collection (album) entry: `1` key, `2.5` title, `2.7` provider item
+/// count, `2.8` collection type. Missing/empty key yields `None` (the caller
+/// counts it as skipped rather than failing the page).
+fn parse_collection_item(raw: &[u8]) -> WireResult<Option<CollectionItem>> {
+    let coll = parse_fields(raw)?;
+    let Some(key) = get_string(&coll, 1).filter(|k| !k.is_empty()) else {
+        return Ok(None);
+    };
+    let details = opt_sub_fields(&coll, 2, 0, &key);
+    let (title, item_count, collection_type) = match details.as_ref() {
+        Some(d) => (
+            get_string(d, 5).filter(|t| !t.is_empty()),
+            get_varint(d, 7).unwrap_or(0),
+            get_varint(d, 8).unwrap_or(0),
+        ),
+        None => (None, 0, 0),
+    };
+    Ok(Some(CollectionItem {
+        collection_key: key,
+        title,
+        item_count,
+        collection_type,
+    }))
+}
+
 fn parse_deletion_key(raw: &[u8]) -> WireResult<Option<String>> {
     let d = parse_fields(raw).map_err(|e| WireError::MalformedDeletion(Box::new(e)))?;
     let kind = nested_varint(&d, &[1, 1])
@@ -202,8 +246,9 @@ fn parse_deletion_key(raw: &[u8]) -> WireResult<Option<String>> {
     Ok(None)
 }
 
-/// `parse_db_update` equivalent: root `1.1` resume, `1.2` items, `1.6`
-/// sync, `1.7` trigger (==2), `1.9` deletions (`1.1` type==1 -> `1.2.1` key).
+/// `parse_db_update` equivalent: root `1.1` resume, `1.2` items, `1.3`
+/// collections, `1.6` sync, `1.7` trigger (==2), `1.9` deletions (`1.1`
+/// type==1 -> `1.2.1` key).
 ///
 /// Any unparsable deletion entry fails the entire page so the caller does not
 /// advance the sync token past a deletion that was never applied.
@@ -216,8 +261,20 @@ pub fn parse_library_page(body: &[u8]) -> WireResult<LibraryPage> {
         trigger_next: get_varint(&inner, 7) == Some(2),
         items: Vec::new(),
         items_skipped: 0,
+        collections: Vec::new(),
+        collections_skipped: 0,
         deletions: Vec::new(),
     };
+    for raw in get_all_len(&inner, 3) {
+        match parse_collection_item(raw) {
+            Ok(Some(coll)) => page.collections.push(coll),
+            Ok(None) => page.collections_skipped += 1,
+            Err(e) => {
+                tracing::warn!(error = %e, "skipping unparsable collection entry");
+                page.collections_skipped += 1;
+            }
+        }
+    }
     for raw in get_all_len(&inner, 2) {
         match parse_media_item(raw) {
             Ok(item) => page.items.push(item),
@@ -308,6 +365,44 @@ mod tests {
         assert_eq!(page.sync_token, "SYNC");
         assert!(page.trigger_next);
         assert_eq!(page.deletions, vec!["DEADKEY".to_string()]);
+    }
+
+    #[test]
+    fn page_extracts_collections_and_item_collection_keys() {
+        let coll_details = msg(vec![
+            len_field(5, b"Tokyo".to_vec()),
+            var_field(7, 86),
+            var_field(8, 1),
+        ]);
+        let collection = msg(vec![
+            len_field(1, b"ALB1".to_vec()),
+            len_field(2, coll_details),
+        ]);
+        let item_details = msg(vec![
+            len_field(1, msg(vec![len_field(1, b"ALB1".to_vec())])),
+            len_field(4, b"A.jpg".to_vec()),
+        ]);
+        let item = msg(vec![
+            len_field(1, b"ITEM1".to_vec()),
+            len_field(2, item_details),
+        ]);
+        let keyless = msg(vec![len_field(2, msg(vec![len_field(5, b"X".to_vec())]))]);
+        let inner = msg(vec![
+            len_field(1, b"RESUME".to_vec()),
+            len_field(2, item),
+            len_field(3, collection),
+            len_field(3, keyless),
+        ]);
+        let body = msg(vec![len_field(1, inner)]);
+        let page = parse_library_page(&body).expect("page");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].collection_key.as_deref(), Some("ALB1"));
+        assert_eq!(page.collections.len(), 1);
+        assert_eq!(page.collections[0].collection_key, "ALB1");
+        assert_eq!(page.collections[0].title.as_deref(), Some("Tokyo"));
+        assert_eq!(page.collections[0].item_count, 86);
+        assert_eq!(page.collections[0].collection_type, 1);
+        assert_eq!(page.collections_skipped, 1);
     }
 
     #[test]

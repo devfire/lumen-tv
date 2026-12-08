@@ -5,11 +5,11 @@ Self-hosted, single-household Rust backend proxy for an Android TV photo slidesh
 Lumen TV:
 - Holds your Google credentials encrypted at rest (ChaCha20-Poly1305) — TVs never see Google tokens or Google URLs.
 - Syncs your Google Photos library via the unofficial Google Photos mobile API (resumable initial sync + periodic delta sync).
-- Serves a deterministic, deduplicated, stateless whole-library photo slideshow over a provider-neutral HTTP API.
+- Serves a deterministic, deduplicated, stateless whole-library or per-album photo slideshow over a provider-neutral HTTP API.
 - Proxies image bytes through a local disk cache with TTL, stale-if-error grace, negative caching, LRU eviction, and bounded prefetch.
 - Includes a lightweight household admin web UI for linking Google accounts, approving TV pairings, and monitoring/triggering syncs.
 
-> **v1 scope**: whole-library photo slideshow (photos only, excluding trashed, archived, and locked items, deduplicated by Google's `dedup_key`). No albums, video, or favorites filters.
+> **Scope**: whole-library and per-album photo slideshows (photos only, excluding trashed, archived, and locked items, deduplicated by Google's `dedup_key`). No video or favorites filters.
 
 ---
 
@@ -227,6 +227,8 @@ lumen [--config <PATH>] <COMMAND>
 - `GET /v1/slideshow/next?position=N&size=1080p` — next slide in deterministic per-device order (triggers bounded background prefetch).
 - `GET /v1/slideshow/prev?position=N&size=1080p` — previous slide.
 - `GET /v1/slideshow/peek?position=N&n=3&size=1080p` — upcoming slides (`n` capped at 8 server-side).
+- `GET /v1/albums` — albums (Google collections) visible to the device: `{id, account_id, title, item_count, provider_item_count, cover_image_url}`. `item_count` is the slideshow-visible (eligible, deduplicated) photo count; `provider_item_count` is Google's raw count (includes videos and duplicate copies). Includes auto-generated collections (e.g. trips) alongside user albums.
+- Slideshow endpoints accept `album_id=<id>` (from `GET /v1/albums`) to restrict playback to that album; unknown or unlinked albums return `404`. Album membership syncs automatically with the library (an album photo is a media copy pointing at the collection); albums deleted upstream disappear on the next full resync.
 - `GET /v1/media/{id}/image?size=720p|1080p|4k` — cached image bytes with `ETag`, `Cache-Control`, `Age`, `X-Cache: HIT|MISS|STALE`, and `If-None-Match` → `304`.
 
 Errors use the stable JSON envelope `{"error": {"code": "...", "message": "..."}}`.

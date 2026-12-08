@@ -131,7 +131,27 @@ impl Db {
     /// Return the row ids of all eligible deduplicated photos visible to
     /// `device_id` (one representative per `(account_id, dedup_key)` group).
     pub async fn list_eligible_photo_ids(&self, device_id: i64) -> AppResult<Vec<i64>> {
-        let ids: Vec<i64> = sqlx::query_scalar(concat!(
+        self.list_eligible_photo_ids_scoped(device_id, None).await
+    }
+
+    /// Like [`Self::list_eligible_photo_ids`], optionally restricted to the
+    /// copies belonging to one album (membership = `collection_key` match
+    /// within the album's account).
+    pub async fn list_eligible_photo_ids_in_album(
+        &self,
+        device_id: i64,
+        album: &super::albums::AlbumRecord,
+    ) -> AppResult<Vec<i64>> {
+        self.list_eligible_photo_ids_scoped(device_id, Some(album))
+            .await
+    }
+
+    async fn list_eligible_photo_ids_scoped(
+        &self,
+        device_id: i64,
+        album: Option<&super::albums::AlbumRecord>,
+    ) -> AppResult<Vec<i64>> {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "WITH ranked AS ( \
                  SELECT \
                      m.id, \
@@ -145,15 +165,19 @@ impl Db {
                      ) AS rn \
                  FROM media_items m \
                  INNER JOIN device_accounts da \
-                     ON da.account_id = m.account_id AND da.device_id = ? \
-                 WHERE ",
-            slideshow_eligible_sql!(),
-            " ) \
-             SELECT id FROM ranked WHERE rn = 1",
-        ))
-        .bind(device_id)
-        .fetch_all(&self.pool)
-        .await?;
+                     ON da.account_id = m.account_id AND da.device_id = ",
+        );
+        qb.push_bind(device_id);
+        qb.push(" WHERE ");
+        qb.push(slideshow_eligible_sql!());
+        if let Some(album) = album {
+            qb.push(" AND m.account_id = ");
+            qb.push_bind(album.account_id);
+            qb.push(" AND m.collection_key = ");
+            qb.push_bind(album.provider_key.as_str());
+        }
+        qb.push(" ) SELECT id FROM ranked WHERE rn = 1");
+        let ids: Vec<i64> = qb.build_query_scalar().fetch_all(&self.pool).await?;
         Ok(ids)
     }
 
@@ -407,10 +431,7 @@ mod tests {
         let mut expected = vec![d1_winner, d2_winner, d3_winner];
         expected.sort();
         assert_eq!(ids, expected);
-        assert_eq!(
-            db.count_eligible_photos(device.id).await.expect("count"),
-            3
-        );
+        assert_eq!(db.count_eligible_photos(device.id).await.expect("count"), 3);
     }
 
     #[tokio::test]
@@ -434,17 +455,7 @@ mod tests {
         )
         .await;
         let video_id = insert_media(
-            &db,
-            a1,
-            "mk-video",
-            "d-video",
-            "video",
-            None,
-            None,
-            1,
-            false,
-            false,
-            false,
+            &db, a1, "mk-video", "d-video", "video", None, None, 1, false, false, false,
         )
         .await;
 
@@ -546,10 +557,8 @@ mod tests {
                             .await
                             .expect("get media")
                             .expect("media exists");
-                        let should_be_eligible = kind == MediaKind::Photo
-                            && !is_trashed
-                            && !is_archived
-                            && !is_locked;
+                        let should_be_eligible =
+                            kind == MediaKind::Photo && !is_trashed && !is_archived && !is_locked;
                         assert_eq!(
                             rec.is_slideshow_eligible(),
                             should_be_eligible,

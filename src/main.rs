@@ -199,12 +199,8 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             ));
             let cache_dir = cfg.cache_dir();
             let _cache_lock = CacheLock::try_shared(&cache_dir)?;
-            let cache = PassThroughCache::new(
-                db.clone(),
-                origin.clone(),
-                cache_dir,
-                cfg.cache.clone(),
-            );
+            let cache =
+                PassThroughCache::new(db.clone(), origin.clone(), cache_dir, cfg.cache.clone());
             let syncer = Arc::new(GoogleAccountSyncer::new(
                 db.clone(),
                 Arc::clone(&key),

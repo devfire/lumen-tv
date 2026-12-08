@@ -474,8 +474,14 @@ async fn content_addressed_refresh_uses_distinct_path_and_cleans_up_superseded_f
         .get_or_fetch(&item, SizeBucket::P1080)
         .await
         .expect("v2");
-    assert_ne!(h2.path, h1.path, "different representation must use a new path");
-    assert!(!h1.path.exists(), "superseded v1 path is cleaned up on commit");
+    assert_ne!(
+        h2.path, h1.path,
+        "different representation must use a new path"
+    );
+    assert!(
+        !h1.path.exists(),
+        "superseded v1 path is cleaned up on commit"
+    );
     assert_eq!(std::fs::read(&h2.path).expect("read v2"), b"v2-webp-bytes");
 
     // Already-opened v1 file handle still reads exact v1 bytes untouched.

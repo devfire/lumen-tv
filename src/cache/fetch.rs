@@ -224,8 +224,8 @@ async fn stream_and_commit_tmp(
     drop(file);
 
     let etag = representation_etag(&content_type, &content_sha256);
-    let rel_path = rel_path_for_object(key, &etag)
-        .map_err(|e| SharedFetchError::Internal(e.to_string()))?;
+    let rel_path =
+        rel_path_for_object(key, &etag).map_err(|e| SharedFetchError::Internal(e.to_string()))?;
     let final_path = resolve_entry_path(&inner.cache_dir, &rel_path)
         .map_err(|e| SharedFetchError::Internal(e.to_string()))?;
 

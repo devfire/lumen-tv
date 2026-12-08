@@ -133,13 +133,12 @@ impl Db {
         let normalized_email = normalize_email(email);
         let mut tx = self.pool.begin().await?;
 
-        let existing = sqlx::query(
-            "SELECT id FROM accounts WHERE provider = ? AND email = ? COLLATE NOCASE",
-        )
-        .bind(provider.as_str())
-        .bind(&normalized_email)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let existing =
+            sqlx::query("SELECT id FROM accounts WHERE provider = ? AND email = ? COLLATE NOCASE")
+                .bind(provider.as_str())
+                .bind(&normalized_email)
+                .fetch_optional(&mut *tx)
+                .await?;
 
         let account_id = match existing {
             Some(row) => row.try_get("id")?,
@@ -247,14 +246,13 @@ impl Db {
         expected_generation: i64,
         status: AccountStatus,
     ) -> AppResult<bool> {
-        let res = sqlx::query(
-            "UPDATE accounts SET status = ? WHERE id = ? AND secret_generation = ?",
-        )
-        .bind(status.as_str())
-        .bind(account_id)
-        .bind(expected_generation)
-        .execute(&self.pool)
-        .await?;
+        let res =
+            sqlx::query("UPDATE accounts SET status = ? WHERE id = ? AND secret_generation = ?")
+                .bind(status.as_str())
+                .bind(account_id)
+                .bind(expected_generation)
+                .execute(&self.pool)
+                .await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -350,7 +348,12 @@ mod tests {
             .await
             .expect("mark relink");
         let second = db
-            .upsert_google_account(&key, "a@b.c", &SecretText::new("master-2"), "android-second")
+            .upsert_google_account(
+                &key,
+                "a@b.c",
+                &SecretText::new("master-2"),
+                "android-second",
+            )
             .await
             .expect("relink");
         assert_eq!(second.id, first.id);
@@ -519,7 +522,9 @@ mod tests {
             let parsed: AccountStatus = status.as_str().parse().expect("parse");
             assert_eq!(parsed, status);
         }
-        let err = "bogus".parse::<AccountStatus>().expect_err("unknown status");
+        let err = "bogus"
+            .parse::<AccountStatus>()
+            .expect_err("unknown status");
         assert!(matches!(err, AppError::Internal(_)));
     }
 

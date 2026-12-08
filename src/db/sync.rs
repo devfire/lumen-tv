@@ -9,7 +9,7 @@
 use sqlx::Row;
 
 use crate::error::{AppError, AppResult};
-use crate::providers::google::parse::MediaItem;
+use crate::providers::google::parse::{CollectionItem, MediaItem};
 
 use super::{Db, now_ms};
 
@@ -128,6 +128,7 @@ pub enum SyncGenerationOp {
 pub struct SyncPageCommit {
     pub cursor: SyncCursor,
     pub swept_items: u64,
+    pub swept_albums: u64,
 }
 
 /// Saturating u64 -> i64 for SQLite storage (wire values are realistic
@@ -250,6 +251,7 @@ impl Db {
     /// compare-and-swap against `expected`. Returns the updated [`SyncPageCommit`]
     /// on success, or [`AppError::SyncConflict`] (with the entire transaction
     /// rolled back) if another sync process concurrently modified `sync_state`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn apply_sync_page(
         &self,
         account_id: i64,
@@ -258,6 +260,7 @@ impl Db {
         deletions: &[String],
         next: &SyncState,
         gen_op: SyncGenerationOp,
+        collections: &[CollectionItem],
     ) -> AppResult<SyncPageCommit> {
         match next {
             SyncState::Ready { sync_token, .. } if sync_token.is_empty() => {
@@ -405,8 +408,8 @@ impl Db {
                      account_id, provider, provider_key, dedup_key, kind, file_name, \
                      width, height, size_bytes, taken_at, tz_offset, content_version, \
                      location_name, is_trashed, is_archived, is_favorite, is_locked, \
-                     sync_generation, updated_at \
-                 ) VALUES (?, 'google', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     collection_key, sync_generation, updated_at \
+                 ) VALUES (?, 'google', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (account_id, provider_key) DO UPDATE SET \
                      dedup_key = excluded.dedup_key, kind = excluded.kind, \
                      file_name = excluded.file_name, width = excluded.width, \
@@ -416,6 +419,7 @@ impl Db {
                      location_name = excluded.location_name, \
                      is_trashed = excluded.is_trashed, is_archived = excluded.is_archived, \
                      is_favorite = excluded.is_favorite, is_locked = excluded.is_locked, \
+                     collection_key = excluded.collection_key, \
                      sync_generation = excluded.sync_generation, \
                      updated_at = excluded.updated_at",
             )
@@ -435,6 +439,7 @@ impl Db {
             .bind(i64::from(item.is_archived))
             .bind(i64::from(item.is_favorite))
             .bind(i64::from(item.is_locked))
+            .bind(&item.collection_key)
             .bind(next_generation)
             .bind(now_ms())
             .execute(&mut *tx)
@@ -449,15 +454,48 @@ impl Db {
                 .await?;
         }
 
-        let swept_items = if sweep {
-            sqlx::query("DELETE FROM media_items WHERE account_id = ? AND sync_generation < ?")
-                .bind(account_id)
-                .bind(next_generation)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected()
+        for coll in collections {
+            sqlx::query(
+                "INSERT INTO albums ( \
+                     account_id, provider_key, title, item_count, collection_type, \
+                     sync_generation, created_at, updated_at \
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (account_id, provider_key) DO UPDATE SET \
+                     title = excluded.title, item_count = excluded.item_count, \
+                     collection_type = excluded.collection_type, \
+                     sync_generation = excluded.sync_generation, \
+                     updated_at = excluded.updated_at",
+            )
+            .bind(account_id)
+            .bind(&coll.collection_key)
+            .bind(&coll.title)
+            .bind(clamp_i64(coll.item_count))
+            .bind(clamp_i64(coll.collection_type))
+            .bind(next_generation)
+            .bind(now_ms())
+            .bind(now_ms())
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let (swept_items, swept_albums) = if sweep {
+            let items =
+                sqlx::query("DELETE FROM media_items WHERE account_id = ? AND sync_generation < ?")
+                    .bind(account_id)
+                    .bind(next_generation)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            let albums =
+                sqlx::query("DELETE FROM albums WHERE account_id = ? AND sync_generation < ?")
+                    .bind(account_id)
+                    .bind(next_generation)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            (items, albums)
         } else {
-            0
+            (0, 0)
         };
 
         tx.commit().await?;
@@ -468,6 +506,7 @@ impl Db {
                 sync_generation: next_generation,
             },
             swept_items,
+            swept_albums,
         })
     }
 
@@ -543,6 +582,7 @@ mod tests {
             is_favorite: false,
             is_locked: false,
             location_name: None,
+            collection_key: None,
         }
     }
 
@@ -576,6 +616,7 @@ mod tests {
                 &[],
                 &next,
                 SyncGenerationOp::Stamp { generation: 1 },
+                &[],
             )
             .await
             .expect("apply");
@@ -604,6 +645,7 @@ mod tests {
                     cycle: None,
                 },
                 SyncGenerationOp::StampAndSweep { generation: 1 },
+                &[],
             )
             .await
             .expect("reapply");
@@ -821,6 +863,7 @@ mod tests {
                     cycle: None,
                 },
                 SyncGenerationOp::Preserve,
+                &[],
             )
             .await
             .expect_err("empty ready sync_token must fail");
@@ -841,6 +884,7 @@ mod tests {
                     }),
                 },
                 SyncGenerationOp::Preserve,
+                &[],
             )
             .await
             .expect_err("empty delta resume_token must fail");
@@ -861,6 +905,7 @@ mod tests {
                     }),
                 },
                 SyncGenerationOp::Preserve,
+                &[],
             )
             .await
             .expect_err("empty delta pending_sync_token must fail");
@@ -880,6 +925,7 @@ mod tests {
                     pending_sync_token: Some("S1".to_string()),
                 },
                 SyncGenerationOp::Stamp { generation: 1 },
+                &[],
             )
             .await
             .expect_err("empty initializing resume_token must fail");
@@ -896,6 +942,7 @@ mod tests {
                     pending_sync_token: Some("S1".to_string()),
                 },
                 SyncGenerationOp::StampAndSweep { generation: 1 },
+                &[],
             )
             .await
             .expect_err("sweep during initializing must fail");
@@ -916,6 +963,7 @@ mod tests {
                     }),
                 },
                 SyncGenerationOp::StampAndSweep { generation: 1 },
+                &[],
             )
             .await
             .expect_err("sweep with active delta cycle must fail");
@@ -933,6 +981,7 @@ mod tests {
                     cycle: None,
                 },
                 SyncGenerationOp::StampAndSweep { generation: 2 },
+                &[],
             )
             .await
             .expect("gen 2")
@@ -948,6 +997,7 @@ mod tests {
                     cycle: None,
                 },
                 SyncGenerationOp::Stamp { generation: 1 },
+                &[],
             )
             .await
             .expect_err("decreasing sync_generation must fail");
@@ -974,6 +1024,7 @@ mod tests {
                     cycle: None,
                 },
                 SyncGenerationOp::StampAndSweep { generation: 1 },
+                &[],
             )
             .await
             .expect("process B wins initial insert")
@@ -990,6 +1041,7 @@ mod tests {
                     cycle: None,
                 },
                 SyncGenerationOp::StampAndSweep { generation: 1 },
+                &[],
             )
             .await
             .expect_err("process A must fail CAS on initial insert");
@@ -1016,6 +1068,7 @@ mod tests {
                 &[],
                 &mid_state,
                 SyncGenerationOp::Preserve,
+                &[],
             )
             .await
             .expect("mid-cycle commit succeeds")
@@ -1035,6 +1088,7 @@ mod tests {
                     cycle: None,
                 },
                 SyncGenerationOp::Preserve,
+                &[],
             )
             .await
             .expect_err("stale mid-cycle snapshot must fail CAS");
@@ -1077,6 +1131,7 @@ mod tests {
                     cycle: None,
                 },
                 SyncGenerationOp::StampAndSweep { generation: 1 },
+                &[],
             )
             .await
             .expect("seed a1")
@@ -1092,6 +1147,7 @@ mod tests {
                 cycle: None,
             },
             SyncGenerationOp::Preserve,
+            &[],
         )
         .await
         .expect("seed a2");
@@ -1118,6 +1174,7 @@ mod tests {
                     }),
                 },
                 SyncGenerationOp::Preserve,
+                &[],
             )
             .await
             .expect("mid-cycle")
@@ -1142,6 +1199,7 @@ mod tests {
                     pending_sync_token: Some("S3".to_string()),
                 },
                 SyncGenerationOp::Stamp { generation: 2 },
+                &[],
             )
             .await
             .expect("stamp gen 2")
@@ -1167,6 +1225,7 @@ mod tests {
                     cycle: None,
                 },
                 SyncGenerationOp::StampAndSweep { generation: 2 },
+                &[],
             )
             .await
             .expect("sweep gen 2");
