@@ -1,0 +1,51 @@
+//! Shared value types and task bookkeeping for the sync worker.
+
+use std::time::Duration;
+
+/// Default periodic cache janitor interval (PLAN.md §Image cache: every 10 min).
+pub const DEFAULT_CACHE_GC_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Result of requesting an on-demand sync for a single account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerOutcome {
+    Started,
+    AlreadyRunning,
+    Busy,
+    ShuttingDown,
+}
+
+/// Aggregate result of requesting an on-demand sync across all linked accounts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TriggerAllSummary {
+    pub started: usize,
+    pub already_running: usize,
+    pub skipped_needs_relink: usize,
+    pub busy: usize,
+    pub shutting_down: bool,
+}
+
+/// Summary of tracked background worker tasks observed during graceful shutdown.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SyncDrainReport {
+    pub completed: usize,
+    pub panicked: usize,
+    pub aborted: usize,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorkerTaskKind {
+    Scheduler,
+    CacheJanitor,
+    AccountSync { account_id: i64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PermitAcquisition {
+    /// Fail fast with [`TriggerOutcome::Busy`] when all permits are in use.
+    Immediate,
+    /// Acquire immediately if a permit is free; otherwise keep the per-account
+    /// lock and wait cancellably inside the task so batch/periodic syncs never
+    /// starve accounts beyond `MAX_CONCURRENT_SYNCS`.
+    Wait,
+}

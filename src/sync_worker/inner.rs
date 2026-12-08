@@ -1,0 +1,288 @@
+//! Worker shared state: per-account locks, concurrency bound, task tracking,
+//! dispatch, and the per-account sync task body.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::task::{JoinError, JoinSet};
+use tokio_util::sync::CancellationToken;
+
+use crate::db::Db;
+use crate::db::accounts::{Account, AccountStatus};
+use crate::error::{AppError, AppResult};
+
+use super::MAX_JITTER;
+use super::syncer::{AccountSyncer, JitterSource};
+use super::types::{
+    PermitAcquisition, SyncDrainReport, TriggerAllSummary, TriggerOutcome, WorkerTaskKind,
+};
+
+pub(super) struct Inner {
+    pub(super) db: Db,
+    pub(super) syncer: Arc<dyn AccountSyncer>,
+    pub(super) interval: Duration,
+    pub(super) jitter: Arc<dyn JitterSource>,
+    pub(super) shutdown: CancellationToken,
+    /// Per-account locks; outer std::sync::Mutex is only held to look up or
+    /// insert the `Arc<tokio::sync::Mutex<()>>` and is never held across `.await`.
+    pub(super) account_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    pub(super) concurrency_sem: Arc<Semaphore>,
+    /// Tracked background tasks; std::sync::Mutex is never held across `.await`.
+    pub(super) tasks: Mutex<JoinSet<WorkerTaskKind>>,
+    pub(super) scheduler_started: AtomicBool,
+    pub(super) janitor_started: AtomicBool,
+    pub(super) panicked_tasks: AtomicUsize,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+impl Inner {
+    fn lock_for_account(&self, account_id: i64) -> AppResult<Arc<tokio::sync::Mutex<()>>> {
+        let mut map = self
+            .account_locks
+            .lock()
+            .map_err(|_| AppError::Internal("sync worker lock map poisoned".to_string()))?;
+        Ok(Arc::clone(
+            map.entry(account_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        ))
+    }
+
+    /// Remove idle lock entries for accounts no longer present in `existing_ids`.
+    /// Entries with another live `Arc` handle (or currently locked) are retained
+    /// until their active task finishes so lock identity is never split.
+    fn prune_account_locks(&self, existing_ids: &HashSet<i64>) {
+        let Ok(mut map) = self.account_locks.lock() else {
+            return;
+        };
+        map.retain(|id, lock| {
+            existing_ids.contains(id) || Arc::strong_count(lock) > 1 || lock.try_lock().is_err()
+        });
+    }
+
+    pub(super) fn remove_idle_account_lock(&self, account_id: i64) {
+        let Ok(mut map) = self.account_locks.lock() else {
+            return;
+        };
+        if map
+            .get(&account_id)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1 && lock.try_lock().is_ok())
+        {
+            map.remove(&account_id);
+        }
+    }
+
+    pub(super) fn in_flight_account_ids(&self) -> Vec<i64> {
+        let Ok(map) = self.account_locks.lock() else {
+            return Vec::new();
+        };
+        map.iter()
+            .filter_map(|(&id, lock)| lock.try_lock().is_err().then_some(id))
+            .collect()
+    }
+
+    pub(super) fn observe_join_result(
+        &self,
+        res: Result<WorkerTaskKind, JoinError>,
+        report: Option<&mut SyncDrainReport>,
+    ) {
+        match res {
+            Ok(_kind) => {
+                if let Some(r) = report {
+                    r.completed += 1;
+                }
+            }
+            Err(err) if err.is_panic() => {
+                self.panicked_tasks.fetch_add(1, Ordering::SeqCst);
+                tracing::error!(
+                    task_id = %err.id(),
+                    error = %err,
+                    "background sync worker task panicked"
+                );
+                if let Some(r) = report {
+                    r.panicked += 1;
+                }
+            }
+            Err(err) => {
+                if err.is_cancelled() {
+                    if let Some(r) = report {
+                        r.aborted += 1;
+                    }
+                } else {
+                    tracing::warn!(
+                        task_id = %err.id(),
+                        error = %err,
+                        "background sync worker task terminated abnormally"
+                    );
+                }
+            }
+        }
+    }
+
+    fn reap_finished_locked(&self, set: &mut JoinSet<WorkerTaskKind>) {
+        while let Some(res) = set.try_join_next() {
+            self.observe_join_result(res, None);
+        }
+    }
+
+    pub(super) fn spawn_tracked<F>(&self, fut: F) -> bool
+    where
+        F: std::future::Future<Output = WorkerTaskKind> + Send + 'static,
+    {
+        if self.shutdown.is_cancelled() {
+            return false;
+        }
+        let Ok(mut set) = self.tasks.lock() else {
+            tracing::error!("sync worker JoinSet mutex poisoned; refusing to spawn task");
+            return false;
+        };
+        if self.shutdown.is_cancelled() {
+            return false;
+        }
+        self.reap_finished_locked(&mut set);
+        set.spawn(fut);
+        true
+    }
+
+    pub(super) fn next_sleep_duration(&self) -> Duration {
+        let max_jitter = (self.interval / 4).min(MAX_JITTER);
+        self.interval.saturating_add(self.jitter.jitter(max_jitter))
+    }
+
+    pub(super) fn spawn_account_sync(
+        &self,
+        account_id: i64,
+        mode: PermitAcquisition,
+    ) -> AppResult<TriggerOutcome> {
+        if self.shutdown.is_cancelled() {
+            return Ok(TriggerOutcome::ShuttingDown);
+        }
+        let acct_lock = self.lock_for_account(account_id)?;
+        let Ok(acct_guard) = acct_lock.try_lock_owned() else {
+            return Ok(TriggerOutcome::AlreadyRunning);
+        };
+        let initial_permit = match Arc::clone(&self.concurrency_sem).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => match mode {
+                PermitAcquisition::Immediate => {
+                    drop(acct_guard);
+                    return Ok(TriggerOutcome::Busy);
+                }
+                PermitAcquisition::Wait => None,
+            },
+        };
+
+        let syncer = Arc::clone(&self.syncer);
+        let concurrency_sem = Arc::clone(&self.concurrency_sem);
+        let cancel = self.shutdown.child_token();
+        let spawned = self.spawn_tracked(async move {
+            run_account_sync_task(
+                syncer,
+                concurrency_sem,
+                account_id,
+                acct_guard,
+                initial_permit,
+                cancel,
+            )
+            .await
+        });
+        if spawned {
+            Ok(TriggerOutcome::Started)
+        } else {
+            Ok(TriggerOutcome::ShuttingDown)
+        }
+    }
+
+    pub(super) fn dispatch_eligible_accounts(
+        &self,
+        accounts: &[Account],
+    ) -> AppResult<TriggerAllSummary> {
+        let mut summary = TriggerAllSummary::default();
+        if self.shutdown.is_cancelled() {
+            summary.shutting_down = true;
+            return Ok(summary);
+        }
+        let existing_ids: HashSet<i64> = accounts.iter().map(|a| a.id).collect();
+        self.prune_account_locks(&existing_ids);
+
+        for account in accounts {
+            if account.status == AccountStatus::NeedsRelink {
+                summary.skipped_needs_relink += 1;
+                continue;
+            }
+            match self.spawn_account_sync(account.id, PermitAcquisition::Wait)? {
+                TriggerOutcome::Started => summary.started += 1,
+                TriggerOutcome::AlreadyRunning => summary.already_running += 1,
+                TriggerOutcome::Busy => summary.busy += 1,
+                TriggerOutcome::ShuttingDown => {
+                    summary.shutting_down = true;
+                    break;
+                }
+            }
+        }
+        Ok(summary)
+    }
+}
+
+async fn run_account_sync_task(
+    syncer: Arc<dyn AccountSyncer>,
+    concurrency_sem: Arc<Semaphore>,
+    account_id: i64,
+    _acct_guard: OwnedMutexGuard<()>,
+    initial_permit: Option<OwnedSemaphorePermit>,
+    cancel: CancellationToken,
+) -> WorkerTaskKind {
+    let _permit = match initial_permit {
+        Some(permit) => permit,
+        None => {
+            tracing::debug!(
+                account_id,
+                "background library sync waiting for concurrency permit"
+            );
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    tracing::debug!(
+                        account_id,
+                        "queued background library sync cancelled before start"
+                    );
+                    return WorkerTaskKind::AccountSync { account_id };
+                }
+                res = concurrency_sem.acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => return WorkerTaskKind::AccountSync { account_id },
+                }
+            }
+        }
+    };
+    tracing::info!(account_id, "starting background library sync");
+    match syncer.sync_account(account_id, cancel).await {
+        Ok(report) => {
+            tracing::info!(
+                account_id,
+                pages = report.pages,
+                items = report.items,
+                items_skipped = report.items_skipped,
+                deletions = report.deletions,
+                state = %report.state,
+                "background library sync finished"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                account_id,
+                error_code = err.code(),
+                error = %err,
+                "background library sync failed"
+            );
+        }
+    }
+    WorkerTaskKind::AccountSync { account_id }
+}
