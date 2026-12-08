@@ -68,6 +68,7 @@ impl LibrarySource for GoogleLibrary<'_> {
 pub struct SyncReport {
     pub pages: usize,
     pub items: usize,
+    pub items_skipped: usize,
     pub deletions: usize,
     pub state: String,
 }
@@ -238,7 +239,19 @@ pub async fn sync_account_with_cancel(
     };
     let result = ctx.run().await;
     match result {
-        Ok(()) => Ok(ctx.report),
+        Ok(()) => {
+            if ctx.report.items_skipped > 0 {
+                tracing::warn!(
+                    account_id,
+                    pages = ctx.report.pages,
+                    items = ctx.report.items,
+                    items_skipped = ctx.report.items_skipped,
+                    deletions = ctx.report.deletions,
+                    "sync completed with skipped media items"
+                );
+            }
+            Ok(ctx.report)
+        }
         Err(e) => {
             // Recording the error is best-effort; the original error wins.
             if let Err(db_err) = db.set_sync_error(account_id, &e.to_string()).await {
@@ -291,7 +304,16 @@ impl Ctx<'_> {
             .await?;
         self.report.pages += 1;
         self.report.items += page.items.len();
+        self.report.items_skipped += page.items_skipped;
         self.report.deletions += page.deletions.len();
+        if page.items_skipped > 0 {
+            tracing::warn!(
+                account_id = self.account_id,
+                page = self.report.pages,
+                items_skipped = page.items_skipped,
+                "sync page skipped unparsable media items"
+            );
+        }
         Ok(())
     }
 
@@ -1193,6 +1215,86 @@ mod tests {
             SyncState::Ready {
                 sync_token: "S1".to_string(),
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_report_aggregates_items_skipped_across_pages() {
+        let (db, id) = test_db().await;
+        let fake = FakeSource::default();
+        let mut p1 = page(vec![item("K1")], "R1", "S1");
+        p1.items_skipped = 2;
+        let mut p2 = page(vec![item("K2")], "", "");
+        p2.items_skipped = 1;
+        fake.states.lock().expect("l").push_back(Ok(p1));
+        fake.inits.lock().expect("l").push_back(Ok(p2));
+
+        let report = sync_account(&db, &fake, id).await.expect("sync");
+        assert_eq!(report.pages, 2);
+        assert_eq!(report.items, 2);
+        assert_eq!(report.items_skipped, 3);
+    }
+
+    #[tokio::test]
+    async fn malformed_deletion_fails_page_without_advancing_sync_token() {
+        use crate::providers::google::parse::parse_library_page;
+        use crate::providers::google::wire::{Wire, encode_fields};
+
+        let (db, id) = test_db().await;
+        db.apply_sync_page(
+            id,
+            &[item("TO_DELETE")],
+            &[],
+            &SyncState::Ready {
+                sync_token: "S1".to_string(),
+            },
+        )
+        .await
+        .expect("seed ready");
+
+        // Build a raw library page carrying sync token S2 and a malformed deletion entry.
+        let bad_deletion = encode_fields(&vec![(
+            1,
+            Wire::Len(encode_fields(&vec![
+                (1, Wire::Varint(1)),
+                (2, Wire::Len(b"hello".to_vec())),
+            ])),
+        )]);
+        let inner = encode_fields(&vec![
+            (6, Wire::Len(b"S2".to_vec())),
+            (9, Wire::Len(bad_deletion)),
+        ]);
+        let raw_page = encode_fields(&vec![(1, Wire::Len(inner))]);
+        let parsed_err = parse_library_page(&raw_page).map_err(AppError::from);
+
+        let fake = FakeSource::default();
+        fake.states.lock().expect("l").push_back(parsed_err);
+        let err = sync_account(&db, &fake, id)
+            .await
+            .expect_err("malformed deletion must fail sync");
+        assert!(
+            err.to_string().contains("malformed deletion"),
+            "unexpected error: {err}"
+        );
+
+        // Sync token must remain at S1 and the failure must be surfaced in last_error.
+        assert_eq!(
+            db.load_sync_state(id).await.expect("state"),
+            SyncState::Ready {
+                sync_token: "S1".to_string(),
+            }
+        );
+        let last_error: Option<String> =
+            sqlx::query_scalar("SELECT last_error FROM sync_state WHERE account_id = ?")
+                .bind(id)
+                .fetch_one(db.pool())
+                .await
+                .expect("last_error");
+        assert!(
+            last_error
+                .as_deref()
+                .is_some_and(|m| m.contains("malformed deletion")),
+            "expected last_error to record deletion parse failure, got {last_error:?}"
         );
     }
 }

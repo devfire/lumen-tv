@@ -426,6 +426,7 @@ async fn run_account_sync_task(
                 account_id,
                 pages = report.pages,
                 items = report.items,
+                items_skipped = report.items_skipped,
                 deletions = report.deletions,
                 state = %report.state,
                 "background library sync finished"
@@ -782,6 +783,7 @@ mod tests {
             Ok(SyncReport {
                 pages: 1,
                 items: 2,
+                items_skipped: 0,
                 deletions: 0,
                 state: "ready".to_string(),
             })

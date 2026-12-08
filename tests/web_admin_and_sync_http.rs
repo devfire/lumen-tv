@@ -194,6 +194,7 @@ impl AccountSyncer for RecordingSyncer {
         Ok(SyncReport {
             pages: 1,
             items: 1,
+            items_skipped: 0,
             deletions: 0,
             state: "ready".to_string(),
         })

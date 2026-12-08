@@ -346,8 +346,12 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     match result {
                         Ok(report) => {
                             println!(
-                                "synced {email}: pages={} items={} deletions={} state={}",
-                                report.pages, report.items, report.deletions, report.state
+                                "synced {email}: pages={} items={} items_skipped={} deletions={} state={}",
+                                report.pages,
+                                report.items,
+                                report.items_skipped,
+                                report.deletions,
+                                report.state
                             );
                         }
                         Err(e) => {

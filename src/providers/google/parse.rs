@@ -11,8 +11,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use super::wire::{
-    WireResult, get_all_len, get_len, get_string, get_varint, nested_string, nested_varint,
-    parse_fields, sub_fields,
+    Fields, Wire, WireError, WireResult, get_all_len, get_len, get_string, get_varint,
+    nested_string, nested_varint, parse_fields, sub_fields,
 };
 
 pub use crate::providers::MediaKind;
@@ -55,9 +55,62 @@ pub struct LibraryPage {
     pub deletions: Vec<String>,
 }
 
+fn opt_sub_fields(fields: &Fields, num: u32, depth: usize, media_key: &str) -> Option<Fields> {
+    match sub_fields(fields, num, depth) {
+        Ok(sub) => sub,
+        Err(e) => {
+            // Optional sub-message has an unexpected wire shape; fall back to
+            // defaults rather than dropping the entire media item.
+            tracing::debug!(
+                media_key,
+                field = num,
+                error = %e,
+                "ignoring malformed optional media sub-message"
+            );
+            None
+        }
+    }
+}
+
+fn opt_nested_varint(fields: &Fields, path: &[u32], media_key: &str) -> Option<u64> {
+    match nested_varint(fields, path) {
+        Ok(val) => val,
+        Err(e) => {
+            // Optional metadata path has an unexpected wire shape; ignore it
+            // rather than dropping the entire media item.
+            tracing::debug!(
+                media_key,
+                ?path,
+                error = %e,
+                "ignoring malformed optional media varint path"
+            );
+            None
+        }
+    }
+}
+
+fn opt_nested_string(fields: &Fields, path: &[u32], media_key: &str) -> Option<String> {
+    match nested_string(fields, path) {
+        Ok(val) => val,
+        Err(e) => {
+            // Optional metadata path has an unexpected wire shape; ignore it
+            // rather than dropping the entire media item.
+            tracing::debug!(
+                media_key,
+                ?path,
+                error = %e,
+                "ignoring malformed optional media string path"
+            );
+            None
+        }
+    }
+}
+
 pub fn parse_media_item(raw: &[u8]) -> WireResult<MediaItem> {
     let item = parse_fields(raw)?;
-    let media_key = get_string(&item, 1).ok_or(super::wire::WireError::MalformedItem)?;
+    let media_key = get_string(&item, 1)
+        .filter(|k| !k.is_empty())
+        .ok_or(WireError::MalformedItem)?;
     let mut out = MediaItem {
         media_key: media_key.clone(),
         dedup_key: media_key,
@@ -75,77 +128,88 @@ pub fn parse_media_item(raw: &[u8]) -> WireResult<MediaItem> {
         is_locked: false,
         location_name: None,
     };
-    if let Some(d2) = sub_fields(&item, 2, 1)? {
+    if let Some(d2) = opt_sub_fields(&item, 2, 1, &out.media_key) {
         out.file_name = get_string(&d2, 4).unwrap_or_default();
         out.utc_timestamp = get_varint(&d2, 7).unwrap_or(0);
         // Varint encodes the signed offset as two's-complement bits.
         out.tz_offset = get_varint(&d2, 8).unwrap_or(0).cast_signed();
         out.size_bytes = get_varint(&d2, 10).unwrap_or(0);
         out.content_version = get_varint(&d2, 26).unwrap_or(0);
-        out.is_trashed = nested_varint(&d2, &[16, 3])?.unwrap_or(0) != 0;
-        out.is_archived = nested_varint(&d2, &[29, 1])?.unwrap_or(0) == 1;
-        out.is_favorite = nested_varint(&d2, &[31, 1])?.unwrap_or(0) == 1;
-        out.is_locked = nested_varint(&d2, &[39, 1])?.unwrap_or(0) == 1;
-        out.dedup_key = extract_dedup_key(&d2)?.unwrap_or_else(|| out.media_key.clone());
+        out.is_trashed = opt_nested_varint(&d2, &[16, 3], &out.media_key).unwrap_or(0) != 0;
+        out.is_archived = opt_nested_varint(&d2, &[29, 1], &out.media_key).unwrap_or(0) == 1;
+        out.is_favorite = opt_nested_varint(&d2, &[31, 1], &out.media_key).unwrap_or(0) == 1;
+        out.is_locked = opt_nested_varint(&d2, &[39, 1], &out.media_key).unwrap_or(0) == 1;
+        out.dedup_key =
+            extract_dedup_key(&d2, &out.media_key).unwrap_or_else(|| out.media_key.clone());
     }
-    if let Some(d5) = sub_fields(&item, 5, 1)? {
+    if let Some(d5) = opt_sub_fields(&item, 5, 1, &out.media_key) {
         out.kind = media_kind_from_google_type(get_varint(&d5, 1).unwrap_or(0));
         // photo: 5.2.1.9.{1,2}; video: 5.3.4.{4,5}
-        out.width = nested_varint(&d5, &[2, 1, 9, 1])?;
-        out.height = nested_varint(&d5, &[2, 1, 9, 2])?;
+        out.width = opt_nested_varint(&d5, &[2, 1, 9, 1], &out.media_key);
+        out.height = opt_nested_varint(&d5, &[2, 1, 9, 2], &out.media_key);
         if out.width.is_none() {
-            out.width = nested_varint(&d5, &[3, 4, 4])?;
-            out.height = nested_varint(&d5, &[3, 4, 5])?;
+            out.width = opt_nested_varint(&d5, &[3, 4, 4], &out.media_key);
+            out.height = out
+                .height
+                .or_else(|| opt_nested_varint(&d5, &[3, 4, 5], &out.media_key));
         }
     }
-    out.location_name = nested_string(&item, &[17, 5, 2, 1])?;
+    out.location_name = opt_nested_string(&item, &[17, 5, 2, 1], &out.media_key);
     Ok(out)
 }
 
 /// gpmc dedup logic: first string-ish value in `2.21` whose field number
 /// starts with '1', else URL-safe base64 of the hash bytes at `2.13.1`,
 /// else `None` (caller falls back to the media key).
-fn extract_dedup_key(details: &super::wire::Fields) -> WireResult<Option<String>> {
-    if let Some(container) = sub_fields(details, 21, 2)? {
+fn extract_dedup_key(details: &Fields, media_key: &str) -> Option<String> {
+    if let Some(container) = opt_sub_fields(details, 21, 2, media_key) {
         let mut candidates: Vec<(u32, String)> = container
             .iter()
             .filter(|(n, _)| n.to_string().starts_with('1'))
             .filter_map(|(n, v)| match v {
-                super::wire::Wire::Len(raw) => String::from_utf8(raw.clone()).ok().map(|s| (*n, s)),
-                super::wire::Wire::Varint(_)
-                | super::wire::Wire::Fixed64(_)
-                | super::wire::Wire::Fixed32(_) => None,
+                Wire::Len(raw) => String::from_utf8(raw.clone()).ok().map(|s| (*n, s)),
+                Wire::Varint(_) | Wire::Fixed64(_) | Wire::Fixed32(_) => None,
             })
             .collect();
         candidates.sort_by_key(|(n, _)| *n);
         if let Some((_, s)) = candidates.into_iter().next()
             && !s.is_empty()
         {
-            return Ok(Some(s));
+            return Some(s);
         }
     }
-    if let Some(hash_msg) = sub_fields(details, 13, 2)?
+    if let Some(hash_msg) = opt_sub_fields(details, 13, 2, media_key)
         && let Some(hash) = get_len(&hash_msg, 1)
         && !hash.is_empty()
     {
-        return Ok(Some(URL_SAFE_NO_PAD.encode(hash)));
+        return Some(URL_SAFE_NO_PAD.encode(hash));
     }
-    Ok(None)
+    None
 }
 
 fn parse_deletion_key(raw: &[u8]) -> WireResult<Option<String>> {
-    let d = parse_fields(raw)?;
-    if nested_varint(&d, &[1, 1])?.unwrap_or(0) == 1 {
-        return nested_string(&d, &[1, 2, 1]);
+    let d = parse_fields(raw).map_err(|e| WireError::MalformedDeletion(Box::new(e)))?;
+    let kind = nested_varint(&d, &[1, 1])
+        .map_err(|e| WireError::MalformedDeletion(Box::new(e)))?
+        .unwrap_or(0);
+    if kind == 1 {
+        let key = nested_string(&d, &[1, 2, 1])
+            .map_err(|e| WireError::MalformedDeletion(Box::new(e)))?
+            .filter(|k| !k.is_empty())
+            .ok_or(WireError::MissingDeletionKey)?;
+        return Ok(Some(key));
     }
     Ok(None)
 }
 
 /// `parse_db_update` equivalent: root `1.1` resume, `1.2` items, `1.6`
 /// sync, `1.7` trigger (==2), `1.9` deletions (`1.1` type==1 -> `1.2.1` key).
+///
+/// Any unparsable deletion entry fails the entire page so the caller does not
+/// advance the sync token past a deletion that was never applied.
 pub fn parse_library_page(body: &[u8]) -> WireResult<LibraryPage> {
     let root = parse_fields(body)?;
-    let inner = sub_fields(&root, 1, 0)?.ok_or(super::wire::WireError::MissingTemplateField)?;
+    let inner = sub_fields(&root, 1, 0)?.ok_or(WireError::MissingTemplateField)?;
     let mut page = LibraryPage {
         resume_token: get_string(&inner, 1).unwrap_or_default(),
         sync_token: get_string(&inner, 6).unwrap_or_default(),
@@ -164,12 +228,8 @@ pub fn parse_library_page(body: &[u8]) -> WireResult<LibraryPage> {
         }
     }
     for raw in get_all_len(&inner, 9) {
-        match parse_deletion_key(raw) {
-            Ok(Some(key)) => page.deletions.push(key),
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "skipping unparsable deletion entry");
-            }
+        if let Some(key) = parse_deletion_key(raw)? {
+            page.deletions.push(key);
         }
     }
     Ok(page)
@@ -260,7 +320,116 @@ mod tests {
     }
 
     #[test]
-    fn malformed_deletion_entries_are_skipped_consistently() {
+    fn malformed_optional_fields_do_not_drop_media_item() {
+        // b"hello" triggers UnsupportedWireType(4) because 'l' (0x6c) has wire type 4.
+        let bad_submsg = b"hello".to_vec();
+
+        // Item with malformed location (field 17), trash (2.16), archived (2.29),
+        // locked (2.39), and dedup container (2.21), plus a valid 2.13.1 hash.
+        let details = msg(vec![
+            len_field(4, b"VACATION.jpg".to_vec()),
+            var_field(7, 1_700_000_000_000),
+            len_field(13, msg(vec![len_field(1, b"\x01\x02\x03".to_vec())])),
+            len_field(16, bad_submsg.clone()),
+            len_field(21, bad_submsg.clone()),
+            len_field(29, bad_submsg.clone()),
+            len_field(31, msg(vec![var_field(1, 1)])),
+            len_field(39, bad_submsg.clone()),
+        ]);
+        let dims = msg(vec![var_field(1, 1920), var_field(2, 1080)]);
+        let type_block = msg(vec![
+            var_field(1, 1),
+            len_field(2, msg(vec![len_field(1, msg(vec![len_field(9, dims)]))])),
+        ]);
+        let raw = msg(vec![
+            len_field(1, b"KEY_LOC".to_vec()),
+            len_field(2, details),
+            len_field(5, type_block),
+            len_field(17, bad_submsg.clone()),
+        ]);
+        let item = parse_media_item(&raw).expect("malformed optional fields must not drop item");
+        assert_eq!(item.media_key, "KEY_LOC");
+        assert_eq!(item.dedup_key, URL_SAFE_NO_PAD.encode(b"\x01\x02\x03"));
+        assert_eq!(item.file_name, "VACATION.jpg");
+        assert_eq!(item.kind, MediaKind::Photo);
+        assert_eq!(item.width, Some(1920));
+        assert_eq!(item.height, Some(1080));
+        assert!(item.is_favorite);
+        assert!(!item.is_trashed);
+        assert!(!item.is_archived);
+        assert!(!item.is_locked);
+        assert_eq!(item.location_name, None);
+
+        // Video item where photo dims path (5.2) is malformed still extracts video dims (5.3.4).
+        let video_type = msg(vec![
+            var_field(1, 2),
+            len_field(2, bad_submsg.clone()),
+            len_field(
+                3,
+                msg(vec![len_field(
+                    4,
+                    msg(vec![var_field(4, 3840), var_field(5, 2160)]),
+                )]),
+            ),
+        ]);
+        let video_raw = msg(vec![
+            len_field(1, b"KEY_VID".to_vec()),
+            len_field(5, video_type),
+        ]);
+        let video = parse_media_item(&video_raw).expect("video item must parse");
+        assert_eq!(video.kind, MediaKind::Video);
+        assert_eq!(video.width, Some(3840));
+        assert_eq!(video.height, Some(2160));
+
+        // Even when details (field 2) and type (field 5) themselves are non-message bytes,
+        // a valid media_key keeps the item with defaults.
+        let minimal_bad = msg(vec![
+            len_field(1, b"KEY_MIN".to_vec()),
+            len_field(2, bad_submsg.clone()),
+            len_field(5, bad_submsg),
+        ]);
+        let min_item =
+            parse_media_item(&minimal_bad).expect("malformed details/type must not drop item");
+        assert_eq!(min_item.media_key, "KEY_MIN");
+        assert_eq!(min_item.dedup_key, "KEY_MIN");
+        assert_eq!(min_item.kind, MediaKind::Other);
+    }
+
+    #[test]
+    fn missing_empty_or_corrupt_media_item_is_skipped_and_counted() {
+        let valid = msg(vec![len_field(1, b"OK1".to_vec())]);
+        let missing_key = msg(vec![len_field(2, msg(vec![var_field(7, 42)]))]);
+        let empty_key = msg(vec![len_field(1, Vec::new())]);
+        let non_utf8_key = msg(vec![len_field(1, vec![0xff, 0xfe])]);
+        let corrupt_top = vec![0x80];
+
+        assert_eq!(
+            parse_media_item(&missing_key),
+            Err(WireError::MalformedItem)
+        );
+        assert_eq!(parse_media_item(&empty_key), Err(WireError::MalformedItem));
+        assert_eq!(
+            parse_media_item(&non_utf8_key),
+            Err(WireError::MalformedItem)
+        );
+        assert!(parse_media_item(&corrupt_top).is_err());
+
+        let inner = msg(vec![
+            len_field(2, valid),
+            len_field(2, missing_key),
+            len_field(2, empty_key),
+            len_field(2, non_utf8_key),
+            len_field(2, corrupt_top),
+        ]);
+        let body = msg(vec![len_field(1, inner)]);
+        let page = parse_library_page(&body).expect("page with bad items still parses valid items");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].media_key, "OK1");
+        assert_eq!(page.items_skipped, 4);
+    }
+
+    #[test]
+    fn malformed_deletion_entry_fails_entire_page() {
         let valid_deletion = msg(vec![len_field(
             1,
             msg(vec![
@@ -268,18 +437,61 @@ mod tests {
                 len_field(2, msg(vec![len_field(1, b"DEADKEY".to_vec())])),
             ]),
         )]);
-        // Outer deletion bytes are truncated varint (invalid at top level).
-        let bad_outer = vec![0x80];
-        // Outer deletion has valid field 1, whose nested bytes are truncated.
-        let bad_inner = msg(vec![len_field(1, vec![0x80])]);
+        let wrap = |deletions: Vec<Vec<u8>>| {
+            let mut fields = vec![
+                len_field(6, b"NEXT_SYNC".to_vec()),
+                len_field(9, valid_deletion.clone()),
+            ];
+            for d in deletions {
+                fields.push(len_field(9, d));
+            }
+            msg(vec![len_field(1, msg(fields))])
+        };
 
-        let inner = msg(vec![
-            len_field(9, bad_outer),
-            len_field(9, bad_inner),
-            len_field(9, valid_deletion),
-        ]);
-        let body = msg(vec![len_field(1, inner)]);
-        let page = parse_library_page(&body).expect("malformed deletions should not abort page");
+        // 1. Outer deletion bytes are truncated varint.
+        let err = parse_library_page(&wrap(vec![vec![0x80]]))
+            .expect_err("truncated outer deletion must fail page");
+        assert!(matches!(err, WireError::MalformedDeletion(_)), "{err:?}");
+
+        // 2. Nested field 1 is truncated.
+        let err = parse_library_page(&wrap(vec![msg(vec![len_field(1, vec![0x80])])]))
+            .expect_err("truncated inner deletion must fail page");
+        assert!(matches!(err, WireError::MalformedDeletion(_)), "{err:?}");
+
+        // 3. Type==1 deletion whose 1.2 key container is non-message bytes ("hello").
+        let bad_target = msg(vec![len_field(
+            1,
+            msg(vec![var_field(1, 1), len_field(2, b"hello".to_vec())]),
+        )]);
+        let err = parse_library_page(&wrap(vec![bad_target]))
+            .expect_err("malformed deletion target must fail page");
+        assert!(matches!(err, WireError::MalformedDeletion(_)), "{err:?}");
+
+        // 4. Type==1 deletion with missing or empty media_key.
+        let empty_key = msg(vec![len_field(
+            1,
+            msg(vec![
+                var_field(1, 1),
+                len_field(2, msg(vec![len_field(1, Vec::new())])),
+            ]),
+        )]);
+        assert_eq!(
+            parse_library_page(&wrap(vec![empty_key])),
+            Err(WireError::MissingDeletionKey)
+        );
+        let missing_key = msg(vec![len_field(1, msg(vec![var_field(1, 1)]))]);
+        assert_eq!(
+            parse_library_page(&wrap(vec![missing_key])),
+            Err(WireError::MissingDeletionKey)
+        );
+
+        // 5. Non-media deletion (type != 1) is ignored even if field 2 has unrelated bytes.
+        let non_media = msg(vec![len_field(
+            1,
+            msg(vec![var_field(1, 2), len_field(2, b"hello".to_vec())]),
+        )]);
+        let page =
+            parse_library_page(&wrap(vec![non_media])).expect("non-media deletion is ignored");
         assert_eq!(page.deletions, vec!["DEADKEY".to_string()]);
     }
 }
