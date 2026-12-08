@@ -63,7 +63,7 @@ impl Db {
         )
         .bind(device_id)
         .bind(album_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await?;
         row.as_ref().map(album_from_row).transpose()
     }
@@ -103,7 +103,7 @@ impl Db {
              ORDER BY (a.title IS NULL OR a.title = ''), a.title, a.id",
         )
         .bind(device_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await?;
         rows.iter()
             .map(|row| {

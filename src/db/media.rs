@@ -170,7 +170,22 @@ where
     Ok(ids)
 }
 
+async fn library_generation_exec<'e, E>(executor: E) -> AppResult<i64>
+where
+    E: SqliteExecutor<'e>,
+{
+    let generation: i64 =
+        sqlx::query_scalar("SELECT generation FROM library_generation WHERE id = 1")
+            .fetch_one(executor)
+            .await?;
+    Ok(generation)
+}
+
 impl ReadTx<'_> {
+    pub async fn library_generation(&mut self) -> AppResult<i64> {
+        library_generation_exec(&mut *self.tx).await
+    }
+
     pub async fn get_media_item(&mut self, media_id: i64) -> AppResult<Option<MediaRecord>> {
         get_media_item_exec(&mut *self.tx, media_id).await
     }
@@ -193,19 +208,25 @@ impl ReadTx<'_> {
 }
 
 impl Db {
+    /// Current monotonic library generation (incremented by SQLite triggers
+    /// whenever `media_items` eligibility/membership or `device_accounts` change).
+    pub async fn library_generation(&self) -> AppResult<i64> {
+        library_generation_exec(&self.read_pool).await
+    }
+
     pub async fn get_media_item(&self, media_id: i64) -> AppResult<Option<MediaRecord>> {
-        get_media_item_exec(&self.pool, media_id).await
+        get_media_item_exec(&self.read_pool, media_id).await
     }
 
     /// Fetch media records for a small set of row ids (bound parameters only).
     pub async fn get_media_items_by_ids(&self, ids: &[i64]) -> AppResult<Vec<MediaRecord>> {
-        get_media_items_by_ids_exec(&self.pool, ids).await
+        get_media_items_by_ids_exec(&self.read_pool, ids).await
     }
 
     /// Return the row ids of all eligible deduplicated photos visible to
     /// `device_id` (one representative per `(account_id, dedup_key)` group).
     pub async fn list_eligible_photo_ids(&self, device_id: i64) -> AppResult<Vec<i64>> {
-        list_eligible_photo_ids_scoped_exec(&self.pool, device_id, None).await
+        list_eligible_photo_ids_scoped_exec(&self.read_pool, device_id, None).await
     }
 
     /// Like [`Self::list_eligible_photo_ids`], optionally restricted to the
@@ -216,11 +237,15 @@ impl Db {
         device_id: i64,
         album: &super::albums::AlbumRecord,
     ) -> AppResult<Vec<i64>> {
-        list_eligible_photo_ids_scoped_exec(&self.pool, device_id, Some(album)).await
+        list_eligible_photo_ids_scoped_exec(&self.read_pool, device_id, Some(album)).await
     }
 
     /// Exact count of eligible deduplicated photos visible to `device_id`.
     pub async fn count_eligible_photos(&self, device_id: i64) -> AppResult<u64> {
+        let generation = self.library_generation().await?;
+        if let Some(cached) = self.slideshow_cache.get_count(device_id, generation) {
+            return Ok(u64::try_from(cached).unwrap_or(u64::MAX));
+        }
         let count: i64 = sqlx::query_scalar(concat!(
             "SELECT COUNT(*) FROM ( \
                  SELECT 1 \
@@ -234,7 +259,7 @@ impl Db {
              )",
         ))
         .bind(device_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.read_pool)
         .await?;
         Ok(u64::try_from(count.max(0)).unwrap_or(0))
     }

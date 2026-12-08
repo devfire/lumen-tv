@@ -148,7 +148,7 @@ impl Db {
              FROM sync_state WHERE account_id = ?",
         )
         .bind(account_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await?;
         let Some(row) = row else {
             return Ok(SyncCursor {

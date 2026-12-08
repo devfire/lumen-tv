@@ -1,13 +1,16 @@
 //! SQLite access. Runtime-checked sqlx queries (chosen over the offline
 //! `.sqlx` cache so `cargo build` never needs a live database or sqlx-cli).
 //!
-//! A single-connection pool serialises writers, which is the correct shape
-//! for a single-household service: sync page transactions and cache inserts
-//! can interleave at await points but never race a second writer. WAL mode
-//! still lets the OS page cache serve reads efficiently from that connection.
+//! A single-connection write pool serialises writers, which is the correct
+//! shape for a single-household service: sync page transactions and cache
+//! inserts can interleave at await points but never race a second writer.
+//! File-backed WAL databases also open a separate read-only pool so concurrent
+//! reads (`DeviceAuth`, image lookups, slideshow queries) do not queue behind
+//! writes or each other.
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sqlx::migrate::Migrator;
@@ -15,8 +18,13 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
 use crate::error::{AppError, AppResult};
+use crate::slideshow::SlideshowCache;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// Maximum concurrent read-only SQLite connections for file-backed WAL
+/// databases.
+const READ_POOL_MAX_CONNECTIONS: u32 = 4;
 
 pub mod accounts;
 pub mod albums;
@@ -36,6 +44,21 @@ pub fn now_ms() -> i64 {
 #[derive(Clone)]
 pub struct Db {
     pool: SqlitePool,
+    read_pool: SqlitePool,
+    pub(crate) slideshow_cache: Arc<SlideshowCache>,
+}
+
+async fn open_read_pool(path: &Path) -> AppResult<SqlitePool> {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .create_if_missing(false)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(READ_POOL_MAX_CONNECTIONS)
+        .connect_with(options)
+        .await?;
+    Ok(pool)
 }
 
 impl Db {
@@ -55,7 +78,18 @@ impl Db {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        Ok(Self { pool })
+        let read_pool = match open_read_pool(path).await {
+            Ok(rp) => rp,
+            Err(err) => {
+                pool.close().await;
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            pool,
+            read_pool,
+            slideshow_cache: Arc::new(SlideshowCache::new()),
+        })
     }
 
     /// Open an existing SQLite database in read-write mode without creating
@@ -81,7 +115,18 @@ impl Db {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        Ok(Self { pool })
+        let read_pool = match open_read_pool(path).await {
+            Ok(rp) => rp,
+            Err(err) => {
+                pool.close().await;
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            pool,
+            read_pool,
+            slideshow_cache: Arc::new(SlideshowCache::new()),
+        })
     }
 
     /// Open an existing SQLite database in read-only mode without creating
@@ -107,7 +152,12 @@ impl Db {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        Ok(Self { pool })
+        let read_pool = pool.clone();
+        Ok(Self {
+            pool,
+            read_pool,
+            slideshow_cache: Arc::new(SlideshowCache::new()),
+        })
     }
 
     /// In-memory database for tests.
@@ -120,7 +170,12 @@ impl Db {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        Ok(Self { pool })
+        let read_pool = pool.clone();
+        Ok(Self {
+            pool,
+            read_pool,
+            slideshow_cache: Arc::new(SlideshowCache::new()),
+        })
     }
 
     pub async fn migrate(&self) -> AppResult<()> {
@@ -135,7 +190,7 @@ impl Db {
         let has_table: Option<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await?;
         if has_table.is_none() {
             return Err(AppError::config(
@@ -145,7 +200,7 @@ impl Db {
 
         let rows =
             sqlx::query("SELECT version, success FROM _sqlx_migrations ORDER BY version ASC")
-                .fetch_all(&self.pool)
+                .fetch_all(&self.read_pool)
                 .await?;
 
         let mut applied = HashSet::with_capacity(rows.len());
@@ -182,11 +237,16 @@ impl Db {
     }
 
     pub async fn close(&self) {
+        self.read_pool.close().await;
         self.pool.close().await;
     }
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    pub fn read_pool(&self) -> &SqlitePool {
+        &self.read_pool
     }
 
     /// Begin a write transaction with `BEGIN IMMEDIATE` so SQLite acquires the
@@ -199,16 +259,16 @@ impl Db {
         Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
     }
 
-    /// Begin a read-only transaction (`BEGIN DEFERRED`) that pins a consistent
-    /// WAL MVCC snapshot on its first `SELECT`, preventing torn reads across
-    /// multi-query reads.
+    /// Begin a read-only transaction (`BEGIN DEFERRED`) on the concurrent read
+    /// pool that pins a consistent WAL MVCC snapshot on its first `SELECT`,
+    /// preventing torn reads across multi-query reads.
     pub async fn begin_read(&self) -> AppResult<ReadTx<'_>> {
-        let tx = self.pool.begin().await?;
+        let tx = self.read_pool.begin().await?;
         Ok(ReadTx { tx })
     }
 
     pub async fn ping(&self) -> AppResult<()> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        sqlx::query("SELECT 1").execute(&self.read_pool).await?;
         Ok(())
     }
 
@@ -222,7 +282,7 @@ impl Db {
                (SELECT COUNT(*) FROM devices WHERE token_hash NOT LIKE 'pending:%') AS devices, \
                (SELECT COUNT(*) FROM cache_entries) AS cache_entries",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&self.read_pool)
         .await?;
         Ok(DbCounts {
             accounts: row.try_get("accounts")?,
@@ -988,5 +1048,70 @@ mod tests {
 
         writer_db.close().await;
         reader_db.close().await;
+    }
+
+    #[tokio::test]
+    async fn file_db_read_pool_serves_reads_while_write_transaction_is_open() {
+        let dir = TestDir::new("wal-read-pool");
+        let db_path = dir.path().join("lumen.db");
+        let db = Db::open(&db_path).await.expect("open");
+        db.migrate().await.expect("migrate");
+
+        let acct_id = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'rp@example.com', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("account")
+        .last_insert_rowid();
+        let photo_id = sqlx::query(
+            "INSERT INTO media_items (account_id, provider, provider_key, dedup_key, kind) \
+             VALUES (?, 'google', 'k1', 'd1', 'photo')",
+        )
+        .bind(acct_id)
+        .execute(db.pool())
+        .await
+        .expect("photo")
+        .last_insert_rowid();
+
+        // Hold the sole write connection open in an uncommitted transaction.
+        // With a separate read pool, reads on the same `Db` must proceed without
+        // blocking or timing out.
+        let mut write_tx = db.begin_immediate().await.expect("begin_immediate");
+        sqlx::query(
+            "INSERT INTO media_items (account_id, provider, provider_key, dedup_key, kind) \
+             VALUES (?, 'google', 'k2', 'd2', 'photo')",
+        )
+        .bind(acct_id)
+        .execute(&mut *write_tx)
+        .await
+        .expect("insert in write tx");
+
+        db.ping().await.expect("ping while write tx is open");
+        let item = db
+            .get_media_item(photo_id)
+            .await
+            .expect("get_media_item while write tx is open")
+            .expect("committed photo visible");
+        assert_eq!(item.provider_key, "k1");
+        let counts_during = db.counts().await.expect("counts while write tx is open");
+        assert_eq!(counts_during.media_items, 1);
+
+        // Multiple concurrent ReadTx snapshots can also coexist while the writer is open.
+        let mut r1 = db.begin_read().await.expect("r1");
+        let mut r2 = db.begin_read().await.expect("r2");
+        assert_eq!(
+            r1.library_generation().await.expect("r1 gen"),
+            r2.library_generation().await.expect("r2 gen"),
+        );
+        r1.finish().await.expect("r1 finish");
+        r2.finish().await.expect("r2 finish");
+
+        // Commit the write and confirm the read pool immediately sees the new row.
+        write_tx.commit().await.expect("commit write tx");
+        let counts_after = db.counts().await.expect("counts after commit");
+        assert_eq!(counts_after.media_items, 2);
+
+        db.close().await;
     }
 }

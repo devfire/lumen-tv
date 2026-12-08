@@ -83,7 +83,7 @@ impl Db {
              FROM cache_entries WHERE key = ?",
         )
         .bind(key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await?;
         row.as_ref().map(cache_entry_from_row).transpose()
     }
@@ -186,7 +186,7 @@ impl Db {
             "SELECT key, account_id, path, bytes, content_type, etag, negative_kind, fetched_at, last_access \
              FROM cache_entries ORDER BY last_access ASC, key ASC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await?;
         rows.iter().map(cache_entry_from_row).collect()
     }
@@ -200,7 +200,7 @@ impl Db {
                  COALESCE(SUM(CASE WHEN path IS NOT NULL THEN bytes ELSE 0 END), 0) AS total_bytes \
              FROM cache_entries",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&self.read_pool)
         .await?;
         Ok(CacheSummary {
             positive_entries: row.try_get("positive_entries")?,

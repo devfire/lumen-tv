@@ -511,7 +511,7 @@ impl Db {
              FROM devices WHERE token_hash = ?",
         )
         .bind(token_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await?;
 
         let Some(row) = row else {
@@ -548,7 +548,7 @@ impl Db {
              ORDER BY a.id ASC",
         )
         .bind(device_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await?;
 
         let mut out = Vec::with_capacity(rows.len());
@@ -578,7 +578,7 @@ impl Db {
         )
         .bind(device_id)
         .bind(account_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await?;
         Ok(exists.is_some())
     }
@@ -600,7 +600,7 @@ impl Db {
              WHERE token_hash NOT LIKE 'pending:%' \
              ORDER BY id ASC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await?;
         rows.iter().map(device_from_row).collect()
     }
@@ -615,7 +615,7 @@ impl Db {
              WHERE d.token_hash NOT LIKE 'pending:%' \
              ORDER BY d.id ASC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {

@@ -204,7 +204,7 @@ impl Db {
              FROM accounts WHERE id = ?",
         )
         .bind(account_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await?;
         row.as_ref().map(account_from_row).transpose()
     }
@@ -214,7 +214,7 @@ impl Db {
             "SELECT id, provider, email, secret_enc, android_id, status, secret_generation, created_at \
              FROM accounts ORDER BY id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await?;
         rows.iter().map(account_from_row).collect()
     }
@@ -303,7 +303,7 @@ impl Db {
              LEFT JOIN sync_state s ON s.account_id = a.id \
              ORDER BY a.id ASC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await?;
 
         let mut out = Vec::with_capacity(rows.len());
