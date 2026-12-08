@@ -1,0 +1,126 @@
+//! Public value types, clock, and error types for the image cache.
+
+use std::io;
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+use crate::db::now_ms;
+use crate::error::AppError;
+
+/// Wall-clock source for cache freshness, grace, negative TTL and LRU touch
+/// throttling. Injected so tests never rely on real sleeps.
+pub trait Clock: Send + Sync {
+    fn now_ms(&self) -> i64;
+}
+
+/// Production clock backed by `SystemTime::now()`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        now_ms()
+    }
+}
+
+/// Cache outcome header value (`X-Cache`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheStatus {
+    Hit,
+    Miss,
+    Stale,
+}
+
+impl CacheStatus {
+    pub fn as_header_value(self) -> &'static str {
+        match self {
+            Self::Hit => "HIT",
+            Self::Miss => "MISS",
+            Self::Stale => "STALE",
+        }
+    }
+}
+
+/// A committed cached image ready to be served by the HTTP handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheHit {
+    pub key: String,
+    pub path: PathBuf,
+    pub content_type: String,
+    pub bytes: u64,
+    pub etag: String,
+    pub age_secs: u64,
+    pub ttl_secs: u64,
+    pub status: CacheStatus,
+}
+
+/// Summary of tracked background cache tasks observed during graceful shutdown.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CacheDrainReport {
+    pub completed: usize,
+    pub panicked: usize,
+    pub aborted: usize,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Error)]
+pub enum CacheError {
+    #[error("cached item not found at origin")]
+    NotFound,
+    #[error("account needs relink")]
+    NeedsRelink,
+    #[error("origin error: {0}")]
+    Upstream(String),
+    #[error("database error: {0}")]
+    Db(#[from] AppError),
+    #[error("cache i/o error: {0}")]
+    Io(#[from] io::Error),
+    #[error("cache internal error: {0}")]
+    Internal(String),
+}
+
+impl From<CacheError> for AppError {
+    fn from(err: CacheError) -> Self {
+        match err {
+            CacheError::NotFound => Self::NotFound,
+            CacheError::NeedsRelink => Self::NeedsRelink,
+            CacheError::Upstream(msg) => Self::Upstream(msg),
+            CacheError::Db(e) => e,
+            CacheError::Io(e) => Self::Io(e),
+            CacheError::Internal(msg) => Self::Internal(msg),
+        }
+    }
+}
+
+/// Cloneable error shared across coalesced waiters via `watch`.
+#[derive(Debug, Clone)]
+pub(super) enum SharedFetchError {
+    NotFound,
+    NeedsRelink,
+    OriginTransient(String),
+    Internal(String),
+}
+
+impl SharedFetchError {
+    pub(super) fn allows_stale_fallback(&self) -> bool {
+        matches!(self, Self::OriginTransient(_))
+    }
+
+    pub(super) fn into_cache_error(self) -> CacheError {
+        match self {
+            Self::NotFound => CacheError::NotFound,
+            Self::NeedsRelink => CacheError::NeedsRelink,
+            Self::OriginTransient(msg) => CacheError::Upstream(msg),
+            Self::Internal(msg) => CacheError::Internal(msg),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CommittedObject {
+    pub(super) path: PathBuf,
+    pub(super) content_type: String,
+    pub(super) bytes: u64,
+    pub(super) etag: String,
+}
