@@ -11,6 +11,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
 
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +19,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION, RETRY_AFTER,
     SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
@@ -881,4 +883,469 @@ async fn serve_graceful_shutdown_flips_readiness_and_drains_sync_worker() {
     assert!(!report.is_truncated());
     assert!(report.sync.completed >= 2, "scheduler + account sync drained");
     assert_eq!(report.sync.panicked, 0);
+}
+
+fn form_post_from(
+    uri: &str,
+    cookie: Option<&str>,
+    body: &str,
+    peer: SocketAddr,
+    spoofed_xff: Option<&str>,
+) -> Request<Body> {
+    let mut builder = Request::post(uri).header(CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(c) = cookie {
+        builder = builder.header(COOKIE, c);
+    }
+    if let Some(xff) = spoofed_xff {
+        builder = builder.header("x-forwarded-for", xff);
+    }
+    let mut req = builder.body(Body::from(body.to_string())).expect("req");
+    req.extensions_mut().insert(ConnectInfo(peer));
+    req
+}
+
+#[tokio::test]
+async fn logout_revokes_session_server_side_and_expired_logout_clears_cookie() {
+    let (state, clock, _key, _dir) = make_state("logout-revoke", Some("pw-logout")).await;
+    let (cookie_a, csrf_a) = login_and_get_cookie_and_csrf(&state, "pw-logout").await;
+    let (cookie_b, csrf_b) = login_and_get_cookie_and_csrf(&state, "pw-logout").await;
+
+    // Wrong CSRF on POST /logout returns 403 and does NOT revoke the session.
+    let r_bad_csrf = router(state.clone())
+        .oneshot(form_post("/logout", Some(&cookie_a), "csrf_token=wrong"))
+        .await
+        .expect("bad csrf");
+    assert_eq!(r_bad_csrf.status(), StatusCode::FORBIDDEN);
+    let r_still_valid = router(state.clone())
+        .oneshot(
+            Request::get("/")
+                .header(COOKIE, &cookie_a)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("still valid");
+    assert_eq!(r_still_valid.status(), StatusCode::OK);
+
+    // Valid logout clears cookie and immediately revokes cookie_a server-side.
+    let r_logout = router(state.clone())
+        .oneshot(form_post(
+            "/logout",
+            Some(&cookie_a),
+            &format!("csrf_token={csrf_a}"),
+        ))
+        .await
+        .expect("logout a");
+    assert_eq!(r_logout.status(), StatusCode::SEE_OTHER);
+    assert_eq!(r_logout.headers()[LOCATION], "/login?msg=logged_out");
+    let set_cookie = r_logout.headers()[SET_COOKIE].to_str().unwrap();
+    assert!(set_cookie.contains(&format!("{SESSION_COOKIE_NAME}=;")));
+    assert!(set_cookie.contains("Max-Age=0"));
+
+    // Replaying the stolen/copied cookie_a BEFORE TTL expiry is rejected everywhere.
+    let r_replay_get = router(state.clone())
+        .oneshot(
+            Request::get("/")
+                .header(COOKIE, &cookie_a)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("replay get");
+    assert_eq!(r_replay_get.status(), StatusCode::SEE_OTHER);
+    assert_eq!(r_replay_get.headers()[LOCATION], "/login");
+
+    let r_replay_post = router(state.clone())
+        .oneshot(form_post(
+            "/sync",
+            Some(&cookie_a),
+            &format!("csrf_token={csrf_a}"),
+        ))
+        .await
+        .expect("replay post");
+    assert_eq!(r_replay_post.status(), StatusCode::UNAUTHORIZED);
+
+    // Sibling session cookie_b remains active.
+    let r_sibling = router(state.clone())
+        .oneshot(
+            Request::get("/")
+                .header(COOKIE, &cookie_b)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("sibling ok");
+    assert_eq!(r_sibling.status(), StatusCode::OK);
+
+    // Double-clicking logout with already-revoked cookie_a clears cookie cleanly instead of 401.
+    let r_double_logout = router(state.clone())
+        .oneshot(form_post(
+            "/logout",
+            Some(&cookie_a),
+            &format!("csrf_token={csrf_a}"),
+        ))
+        .await
+        .expect("double logout");
+    assert_eq!(r_double_logout.status(), StatusCode::SEE_OTHER);
+    assert_eq!(r_double_logout.headers()[LOCATION], "/login?msg=logged_out");
+    assert!(
+        r_double_logout.headers()[SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+
+    // Expire cookie_b, then POST /logout: must clear the stale cookie and redirect (not 401).
+    clock.advance_secs(3601);
+    let r_expired_logout = router(state.clone())
+        .oneshot(form_post(
+            "/logout",
+            Some(&cookie_b),
+            &format!("csrf_token={csrf_b}"),
+        ))
+        .await
+        .expect("expired logout");
+    assert_eq!(r_expired_logout.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        r_expired_logout.headers()[LOCATION],
+        "/login?msg=logged_out"
+    );
+    let expired_clear = r_expired_logout.headers()[SET_COOKIE].to_str().unwrap();
+    assert!(expired_clear.contains(&format!("{SESSION_COOKIE_NAME}=;")));
+    assert!(expired_clear.contains("Max-Age=0"));
+
+    // Tampered cookie or missing cookie on POST /logout still returns 401.
+    let tampered = format!("{cookie_b}X");
+    let r_tampered = router(state)
+        .oneshot(form_post(
+            "/logout",
+            Some(&tampered),
+            &format!("csrf_token={csrf_b}"),
+        ))
+        .await
+        .expect("tampered logout");
+    assert_eq!(r_tampered.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn login_rate_limiter_isolates_peer_ips_enforces_global_backstop_and_blocks_xff_spoofing() {
+    let (state, clock, _key, _dir) = make_state("login-ip-limit", Some("pw-ok")).await;
+    let attacker = SocketAddr::from(([192, 168, 1, 99], 51000));
+    let admin = SocketAddr::from(([192, 168, 1, 10], 52000));
+
+    // Attacker sends bad passwords with rotating X-Forwarded-For headers.
+    for i in 0..DEFAULT_MAX_LOGIN_FAILURES {
+        let r = router(state.clone())
+            .oneshot(form_post_from(
+                "/login",
+                None,
+                "password=nope",
+                attacker,
+                Some(&format!("10.88.0.{i}")),
+            ))
+            .await
+            .expect("attacker fail");
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "fail #{i}");
+    }
+
+    // Attacker is locked out even with a new X-Forwarded-For and the real password.
+    let r_locked = router(state.clone())
+        .oneshot(form_post_from(
+            "/login",
+            None,
+            "password=pw-ok",
+            attacker,
+            Some("10.88.0.250"),
+        ))
+        .await
+        .expect("attacker locked");
+    assert_eq!(r_locked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(r_locked.headers().get(RETRY_AFTER).is_some());
+    assert!(r_locked.headers().get(SET_COOKIE).is_none());
+
+    // IPv4-mapped IPv6 for the attacker's IP shares the canonical IPv4 bucket.
+    let attacker_v6 = SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::from([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 99,
+        ])),
+        51001,
+    );
+    let r_v6_locked = router(state.clone())
+        .oneshot(form_post_from(
+            "/login",
+            None,
+            "password=pw-ok",
+            attacker_v6,
+            None,
+        ))
+        .await
+        .expect("attacker v6 locked");
+    assert_eq!(r_v6_locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Real admin on a distinct peer IP is NOT locked out and signs in cleanly.
+    let r_admin = router(state.clone())
+        .oneshot(form_post_from("/login", None, "password=pw-ok", admin, None))
+        .await
+        .expect("admin login");
+    assert_eq!(r_admin.status(), StatusCode::SEE_OTHER);
+    assert!(r_admin.headers().get(SET_COOKIE).is_some());
+
+    // Global backstop kicks in when multiple distinct hosts combine to exceed it.
+    let global_state = state.with_admin_login_limiter(AdminLoginRateLimiter::with_limits(
+        2, 4, 60_000,
+    ));
+    for host in [20u8, 21u8] {
+        let peer = SocketAddr::from(([192, 168, 1, host], 53000));
+        for _ in 0..2 {
+            let r = router(global_state.clone())
+                .oneshot(form_post_from("/login", None, "password=bad", peer, None))
+                .await
+                .expect("global fail");
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+    let third = SocketAddr::from(([192, 168, 1, 22], 53000));
+    let r_global = router(global_state.clone())
+        .oneshot(form_post_from("/login", None, "password=pw-ok", third, None))
+        .await
+        .expect("global locked");
+    assert_eq!(r_global.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(r_global.headers().get(RETRY_AFTER).is_some());
+
+    clock.advance_secs(61);
+    let r_recovered = router(global_state)
+        .oneshot(form_post_from("/login", None, "password=pw-ok", third, None))
+        .await
+        .expect("recovered");
+    assert_eq!(r_recovered.status(), StatusCode::SEE_OTHER);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_login_attempts_cannot_bypass_rate_limit() {
+    let (state, _clock, _key, _dir) = make_state("login-concurrent", Some("pw-ok")).await;
+    let state = state.with_admin_login_limiter(AdminLoginRateLimiter::with_limits(5, 30, 60_000));
+    let attacker = SocketAddr::from(([192, 168, 1, 77], 55000));
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(20));
+    let mut handles = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let state = state.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            router(state)
+                .oneshot(form_post_from(
+                    "/login",
+                    None,
+                    "password=wrong",
+                    attacker,
+                    None,
+                ))
+                .await
+                .expect("login")
+                .status()
+        }));
+    }
+
+    let mut unauthorized = 0usize;
+    let mut rate_limited = 0usize;
+    let mut other = Vec::new();
+    for h in handles {
+        match h.await.expect("join") {
+            StatusCode::UNAUTHORIZED => unauthorized += 1,
+            StatusCode::TOO_MANY_REQUESTS => rate_limited += 1,
+            status => other.push(status),
+        }
+    }
+    assert!(other.is_empty(), "unexpected statuses: {other:?}");
+    assert_eq!(
+        unauthorized, 5,
+        "atomic check-and-reserve must admit at most max_failures_per_ip concurrent guesses"
+    );
+    assert_eq!(rate_limited, 15);
+}
+
+#[tokio::test]
+async fn serve_populates_connect_info_for_per_ip_rate_limiting() {
+    let (state, _clock, _key, _dir) = make_state("serve-connect-info", Some("pw-tcp")).await;
+    let state = state.with_admin_login_limiter(AdminLoginRateLimiter::with_limits(2, 10, 60_000));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let shutdown = Arc::new(Notify::new());
+    let shutdown_wait = Arc::clone(&shutdown);
+
+    let server_handle = tokio::spawn(async move {
+        serve(
+            listener,
+            state,
+            async move { shutdown_wait.notified().await },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let login_url = format!("http://{addr}/login");
+    for _ in 0..2 {
+        let resp = client
+            .post(&login_url)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body("password=wrong")
+            .send()
+            .await
+            .expect("send bad login");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let locked = client
+        .post(&login_url)
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body("password=pw-tcp")
+        .send()
+        .await
+        .expect("send locked login");
+    assert_eq!(locked.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    let pair_resp = client
+        .post(format!("http://{addr}/v1/pair"))
+        .send()
+        .await
+        .expect("send pair");
+    assert_eq!(pair_resp.status(), reqwest::StatusCode::OK);
+
+    shutdown.notify_one();
+    let report = server_handle
+        .await
+        .expect("join server")
+        .expect("serve ok");
+    assert!(!report.is_truncated());
+}
+
+#[tokio::test]
+async fn web_google_link_maps_sync_outcomes_to_accurate_flash() {
+    // 1. No sync_worker configured -> redirects to account_linked_no_sync (warning banner).
+    let (base_state, _clock, key, _dir) = make_state("link-flash", Some("pw-flash")).await;
+    let linker = Arc::new(FakeLinker::ok(base_state.db.clone(), Arc::clone(&key)));
+    let no_worker_state = base_state.clone().with_account_linker(linker.clone());
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&no_worker_state, "pw-flash").await;
+
+    let r_no_worker = router(no_worker_state.clone())
+        .oneshot(form_post(
+            "/link",
+            Some(&cookie),
+            &format!("csrf_token={csrf}&oauth_token=tok-1"),
+        ))
+        .await
+        .expect("link without worker");
+    assert_eq!(r_no_worker.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        r_no_worker.headers()[LOCATION],
+        "/?msg=account_linked_no_sync"
+    );
+    let html_no_worker = body_string(
+        router(no_worker_state)
+            .oneshot(
+                Request::get("/?msg=account_linked_no_sync")
+                    .header(COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("status"),
+    )
+    .await;
+    assert!(html_no_worker.contains("banner-warn"));
+    assert!(!html_no_worker.contains("background sync triggered"));
+
+    // 2. Sync already running for this account -> trigger_account_after_relink returns Queued.
+    let gate = Arc::new(Notify::new());
+    let syncer = Arc::new(RecordingSyncer::gated(Arc::clone(&gate)));
+    let worker = SyncWorker::with_jitter(
+        base_state.db.clone(),
+        syncer.clone(),
+        Duration::from_secs(600),
+        Arc::new(FixedJitter(Duration::ZERO)),
+    );
+    let acct = base_state
+        .db
+        .list_accounts()
+        .await
+        .expect("accounts")
+        .into_iter()
+        .next()
+        .expect("linked account");
+    let started = syncer.started.notified();
+    worker.trigger_account(acct.id).await.expect("start sync");
+    started.await;
+
+    let queued_state = base_state
+        .clone()
+        .with_sync_worker(worker.clone())
+        .with_account_linker(linker.clone());
+    let r_queued = router(queued_state.clone())
+        .oneshot(form_post(
+            "/link",
+            Some(&cookie),
+            &format!("csrf_token={csrf}&oauth_token=tok-2"),
+        ))
+        .await
+        .expect("link while syncing");
+    assert_eq!(r_queued.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        r_queued.headers()[LOCATION],
+        "/?msg=account_linked_sync_queued"
+    );
+    let html_queued = body_string(
+        router(queued_state.clone())
+            .oneshot(
+                Request::get("/?msg=account_linked_sync_queued")
+                    .header(COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("status queued"),
+    )
+    .await;
+    assert!(html_queued.contains("queued behind the current run"));
+
+    // 3. Worker shutting down -> trigger_account_after_relink returns ShuttingDown.
+    worker.begin_shutdown();
+    gate.notify_waiters();
+    let r_shutdown = router(queued_state.clone())
+        .oneshot(form_post(
+            "/link",
+            Some(&cookie),
+            &format!("csrf_token={csrf}&oauth_token=tok-3"),
+        ))
+        .await
+        .expect("link while shutting down");
+    assert_eq!(r_shutdown.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        r_shutdown.headers()[LOCATION],
+        "/?msg=account_linked_shutting_down"
+    );
+    let html_shutdown = body_string(
+        router(queued_state)
+            .oneshot(
+                Request::get("/?msg=account_linked_shutting_down")
+                    .header(COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("status shutdown"),
+    )
+    .await;
+    assert!(html_shutdown.contains("banner-warn"));
+    assert!(html_shutdown.contains("shutting down"));
+
+    let _ = worker
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
+        .await;
 }

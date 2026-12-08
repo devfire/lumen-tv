@@ -21,8 +21,9 @@
 //!   `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
 //!   `Cache-Control: no-store`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use askama::Template;
@@ -50,7 +51,7 @@ use crate::providers::google::auth::GoogleAuth;
 use crate::providers::google::{GoogleImageOrigin, link_google_account};
 use crate::sync_worker::TriggerOutcome;
 
-use super::AppState;
+use super::{AppState, PeerIp};
 
 /// Session cookie name.
 pub const SESSION_COOKIE_NAME: &str = "lumen_session";
@@ -64,9 +65,18 @@ const MAX_FORM_FIELDS: usize = 64;
 const MAX_SESSION_COOKIE_LEN: usize = 256;
 /// Maximum tolerated forward clock skew for session `iat` (seconds).
 const MAX_CLOCK_SKEW_SECS: i64 = 60;
-/// Default login rate limiter: 5 failed attempts per 60 seconds.
+/// Default login rate limiter: 5 failed attempts per 60 seconds per peer IP,
+/// with a larger global backstop across all clients.
 pub const DEFAULT_MAX_LOGIN_FAILURES: usize = 5;
+const DEFAULT_GLOBAL_LOGIN_MULTIPLIER: usize = 6;
+pub const DEFAULT_MAX_GLOBAL_LOGIN_FAILURES: usize =
+    DEFAULT_MAX_LOGIN_FAILURES * DEFAULT_GLOBAL_LOGIN_MULTIPLIER;
 pub const DEFAULT_LOGIN_WINDOW_MS: i64 = 60_000;
+/// Maximum distinct peer IPs tracked simultaneously in [`AdminLoginRateLimiter`].
+pub const MAX_TRACKED_LOGIN_IPS: usize = 1024;
+/// Maximum individually revoked session IDs held in memory before falling back
+/// to a session epoch bump (bounds memory without resurrecting revoked cookies).
+pub const MAX_REVOKED_SESSIONS: usize = 1024;
 const SESSION_VERSION: &str = "v1";
 const CSP_HEADER_VALUE: &str =
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -114,12 +124,30 @@ impl AccountLinker for GoogleAccountLinker {
     }
 }
 
+#[derive(Default)]
+struct RevocationState {
+    epoch: u64,
+    /// Maps `session_id` (`sha256_hex` of the session's random CSRF token) to
+    /// its expiry timestamp (`expires_at`, unix seconds).
+    revoked: HashMap<String, i64>,
+}
+
+/// Outcome of inspecting a `lumen_session` cookie value.
+#[derive(Debug)]
+pub enum SessionStatus {
+    Valid(AdminSession),
+    Expired,
+    Revoked,
+    Invalid,
+}
+
 /// Admin authentication and signed session cookie manager.
 #[derive(Clone)]
 pub struct AdminAuth {
     password: SecretText,
     signing_key: Arc<HmacKey>,
     session_ttl_secs: u64,
+    revocations: Arc<Mutex<RevocationState>>,
 }
 
 impl fmt::Debug for AdminAuth {
@@ -128,6 +156,7 @@ impl fmt::Debug for AdminAuth {
             password,
             signing_key,
             session_ttl_secs,
+            revocations: _,
         } = self;
         f.debug_struct("AdminAuth")
             .field("password", password)
@@ -159,10 +188,12 @@ impl fmt::Debug for IssuedSession {
     }
 }
 
-/// Authenticated admin session extracted from a signed, unexpired
+/// Authenticated admin session extracted from a signed, unexpired, non-revoked
 /// `lumen_session` cookie.
 #[derive(Clone)]
 pub struct AdminSession {
+    session_id: String,
+    epoch: u64,
     pub issued_at: i64,
     pub expires_at: i64,
     csrf_token: SecretText,
@@ -171,11 +202,15 @@ pub struct AdminSession {
 impl fmt::Debug for AdminSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            session_id,
+            epoch,
             issued_at,
             expires_at,
             csrf_token,
         } = self;
         f.debug_struct("AdminSession")
+            .field("session_id", session_id)
+            .field("epoch", epoch)
             .field("issued_at", issued_at)
             .field("expires_at", expires_at)
             .field("csrf_token", csrf_token)
@@ -212,6 +247,7 @@ impl AdminAuth {
             password,
             signing_key: Arc::new(signing_key),
             session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
+            revocations: Arc::new(Mutex::new(RevocationState::default())),
         }
     }
 
@@ -228,12 +264,18 @@ impl AdminAuth {
         self.signing_key.verify_secret_text(candidate, &self.password)
     }
 
-    /// Mint a signed, expiring session cookie with a fresh 256-bit CSRF token.
+    /// Mint a signed, expiring session cookie with a fresh 256-bit CSRF token
+    /// bound to the current server-side session epoch.
     pub fn issue_session(&self, now_secs: i64) -> AppResult<IssuedSession> {
+        let epoch = self
+            .revocations
+            .lock()
+            .map_err(|_| AppError::Internal("admin session revocation lock poisoned".to_string()))?
+            .epoch;
         let csrf_raw = random_token(32)?;
         let ttl = i64::try_from(self.session_ttl_secs).unwrap_or(i64::MAX);
         let exp = now_secs.saturating_add(ttl);
-        let payload = format!("{SESSION_VERSION}.{now_secs}.{exp}.{csrf_raw}");
+        let payload = format!("{SESSION_VERSION}.{epoch}.{now_secs}.{exp}.{csrf_raw}");
         let tag = self.signing_key.sign(payload.as_bytes())?;
         let tag_b64 = URL_SAFE_NO_PAD.encode(tag);
         let cookie_value = format!("{payload}.{tag_b64}");
@@ -244,36 +286,47 @@ impl AdminAuth {
         })
     }
 
-    /// Verify a `lumen_session` cookie value in constant time and check its
-    /// expiry against `now_secs`.
-    pub fn verify_session(&self, raw_cookie: &str, now_secs: i64) -> Option<AdminSession> {
+    /// Verify a `lumen_session` cookie value in constant time and classify
+    /// whether it is valid, expired, revoked, or invalid.
+    pub fn inspect_session(&self, raw_cookie: &str, now_secs: i64) -> SessionStatus {
         if raw_cookie.is_empty() || raw_cookie.len() > MAX_SESSION_COOKIE_LEN {
-            return None;
+            return SessionStatus::Invalid;
         }
-        let (payload, tag_b64) = raw_cookie.rsplit_once('.')?;
-        let tag = URL_SAFE_NO_PAD.decode(tag_b64).ok()?;
+        let Some((payload, tag_b64)) = raw_cookie.rsplit_once('.') else {
+            return SessionStatus::Invalid;
+        };
+        let Ok(tag) = URL_SAFE_NO_PAD.decode(tag_b64) else {
+            return SessionStatus::Invalid;
+        };
         if tag.len() != 32 {
-            return None;
+            return SessionStatus::Invalid;
         }
         // Verify MAC before trusting or parsing any payload field.
         if !self.signing_key.verify(payload.as_bytes(), &tag) {
-            return None;
+            return SessionStatus::Invalid;
         }
         let mut parts = payload.split('.');
-        let version = parts.next()?;
-        let iat_str = parts.next()?;
-        let exp_str = parts.next()?;
-        let csrf = parts.next()?;
+        let (Some(version), Some(epoch_str), Some(iat_str), Some(exp_str), Some(csrf)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return SessionStatus::Invalid;
+        };
         if parts.next().is_some() || version != SESSION_VERSION {
-            return None;
+            return SessionStatus::Invalid;
         }
-        let issued_at: i64 = iat_str.parse().ok()?;
-        let expires_at: i64 = exp_str.parse().ok()?;
-        if issued_at > now_secs.saturating_add(MAX_CLOCK_SKEW_SECS) {
-            return None;
-        }
-        if expires_at <= issued_at || now_secs >= expires_at {
-            return None;
+        let (Ok(epoch), Ok(issued_at), Ok(expires_at)) = (
+            epoch_str.parse::<u64>(),
+            iat_str.parse::<i64>(),
+            exp_str.parse::<i64>(),
+        ) else {
+            return SessionStatus::Invalid;
+        };
+        if issued_at > now_secs.saturating_add(MAX_CLOCK_SKEW_SECS) || expires_at <= issued_at {
+            return SessionStatus::Invalid;
         }
         if csrf.len() < 32
             || csrf.len() > 128
@@ -281,72 +334,230 @@ impl AdminAuth {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
-            return None;
+            return SessionStatus::Invalid;
         }
-        Some(AdminSession {
+        if now_secs >= expires_at {
+            return SessionStatus::Expired;
+        }
+
+        let session_id = sha256_hex(csrf.as_bytes());
+        let Ok(state) = self.revocations.lock() else {
+            return SessionStatus::Invalid;
+        };
+        if epoch != state.epoch || state.revoked.contains_key(&session_id) {
+            return SessionStatus::Revoked;
+        }
+
+        SessionStatus::Valid(AdminSession {
+            session_id,
+            epoch,
             issued_at,
             expires_at,
             csrf_token: SecretText::new(csrf),
         })
     }
+
+    /// Verify a `lumen_session` cookie value in constant time and check its
+    /// expiry and revocation state against `now_secs`.
+    pub fn verify_session(&self, raw_cookie: &str, now_secs: i64) -> Option<AdminSession> {
+        match self.inspect_session(raw_cookie, now_secs) {
+            SessionStatus::Valid(session) => Some(session),
+            SessionStatus::Expired | SessionStatus::Revoked | SessionStatus::Invalid => None,
+        }
+    }
+
+    /// Revoke an active admin session server-side until its expiry.
+    ///
+    /// Expired entries are pruned on every logout; if the bounded revocation
+    /// set ever reaches [`MAX_REVOKED_SESSIONS`], the server bumps its session
+    /// epoch and clears the set so memory stays strictly bounded and no
+    /// revoked cookie can ever be resurrected by eviction.
+    pub fn revoke_session(&self, session: &AdminSession, now_secs: i64) -> AppResult<()> {
+        let mut state = self
+            .revocations
+            .lock()
+            .map_err(|_| AppError::Internal("admin session revocation lock poisoned".to_string()))?;
+        state.revoked.retain(|_, exp| *exp > now_secs);
+        if session.epoch != state.epoch || session.expires_at <= now_secs {
+            return Ok(());
+        }
+        if state.revoked.contains_key(&session.session_id) {
+            return Ok(());
+        }
+        if state.revoked.len() >= MAX_REVOKED_SESSIONS {
+            state.epoch = state.epoch.checked_add(1).ok_or_else(|| {
+                AppError::Internal("admin session epoch exhausted".to_string())
+            })?;
+            state.revoked.clear();
+        } else {
+            state
+                .revoked
+                .insert(session.session_id.clone(), session.expires_at);
+        }
+        Ok(())
+    }
 }
 
-/// Bounded sliding-window login rate limiter backed by the shared [`Clock`].
-/// Global across clients so spoofed `X-Forwarded-For` headers cannot bypass it.
+/// Bounded sliding-window login rate limiter backed by the shared [`Clock`],
+/// keyed by unspoofable peer socket IP with a larger global backstop.
+///
+/// Uses atomic check-and-reserve ([`Self::try_acquire`]) so concurrent login
+/// attempts on a multi-threaded runtime cannot bypass the window via a
+/// check-then-record race.
 #[derive(Clone)]
 pub struct AdminLoginRateLimiter {
-    failures: Arc<Mutex<VecDeque<i64>>>,
-    max_failures: usize,
+    inner: Arc<Mutex<LoginLimiterState>>,
+    max_failures_per_ip: usize,
+    max_global_failures: usize,
     window_ms: i64,
+}
+
+#[derive(Default)]
+struct LoginLimiterState {
+    per_ip: HashMap<IpAddr, VecDeque<i64>>,
+    global: VecDeque<(IpAddr, i64)>,
+}
+
+/// Atomic reservation returned by [`AdminLoginRateLimiter::try_acquire`].
+///
+/// The attempt counts as a failure by default (including on password mismatch
+/// or mid-flight request cancellation). Call [`Self::record_success`] once
+/// authentication succeeds to clear this peer IP's failure entries.
+#[must_use = "login reservation remains counted as a failure unless record_success is called"]
+pub struct LoginAttemptGuard {
+    inner: Arc<Mutex<LoginLimiterState>>,
+    peer_ip: IpAddr,
+}
+
+impl fmt::Debug for LoginAttemptGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { inner: _, peer_ip } = self;
+        f.debug_struct("LoginAttemptGuard")
+            .field("peer_ip", peer_ip)
+            .finish()
+    }
+}
+
+impl LoginAttemptGuard {
+    /// Release this peer IP's failure window (including this reserved attempt)
+    /// and remove this peer IP's entries from the global backstop without
+    /// erasing other clients' failures.
+    pub fn record_success(self) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.per_ip.remove(&self.peer_ip);
+            state.global.retain(|(ip, _)| *ip != self.peer_ip);
+        }
+    }
+
+    /// Explicitly retain the reserved slot as a failure (equivalent to dropping
+    /// the guard).
+    pub fn record_failure(self) {
+        // Reservation was already recorded atomically in `try_acquire`.
+    }
 }
 
 impl Default for AdminLoginRateLimiter {
     fn default() -> Self {
-        Self::new(DEFAULT_MAX_LOGIN_FAILURES, DEFAULT_LOGIN_WINDOW_MS)
+        Self::with_limits(
+            DEFAULT_MAX_LOGIN_FAILURES,
+            DEFAULT_MAX_GLOBAL_LOGIN_FAILURES,
+            DEFAULT_LOGIN_WINDOW_MS,
+        )
     }
 }
 
 impl AdminLoginRateLimiter {
-    pub fn new(max_failures: usize, window_ms: i64) -> Self {
+    pub fn new(max_failures_per_ip: usize, window_ms: i64) -> Self {
+        let per_ip = max_failures_per_ip.max(1);
+        let global = per_ip.saturating_mul(DEFAULT_GLOBAL_LOGIN_MULTIPLIER);
+        Self::with_limits(per_ip, global, window_ms)
+    }
+
+    pub fn with_limits(
+        max_failures_per_ip: usize,
+        max_global_failures: usize,
+        window_ms: i64,
+    ) -> Self {
         Self {
-            failures: Arc::new(Mutex::new(VecDeque::new())),
-            max_failures: max_failures.max(1),
+            inner: Arc::new(Mutex::new(LoginLimiterState::default())),
+            max_failures_per_ip: max_failures_per_ip.max(1),
+            max_global_failures: max_global_failures.max(1),
             window_ms: window_ms.max(1000),
         }
     }
 
-    pub fn check(&self, now_ms: i64) -> Result<(), u64> {
-        let Ok(mut q) = self.failures.lock() else {
+    /// Atomically verify that `peer_ip` and the global backstop are within
+    /// budget and reserve one failure slot for this login attempt.
+    ///
+    /// Checking the per-IP window before touching the global window ensures a
+    /// single LAN host spamming bad passwords can never exhaust the global
+    /// backstop and lock out the real admin on another host.
+    pub fn try_acquire(&self, peer_ip: IpAddr, now_ms: i64) -> Result<LoginAttemptGuard, u64> {
+        let Ok(mut state) = self.inner.lock() else {
             return Err(60);
         };
-        prune_window(&mut q, now_ms, self.window_ms);
-        if q.len() >= self.max_failures {
-            let oldest = q.front().copied().unwrap_or(now_ms);
+        let cutoff = now_ms.saturating_sub(self.window_ms);
+
+        prune_global_window(&mut state.global, cutoff);
+
+        let remove_empty = if let Some(ip_q) = state.per_ip.get_mut(&peer_ip) {
+            prune_window(ip_q, cutoff);
+            if ip_q.len() >= self.max_failures_per_ip {
+                let oldest = ip_q.front().copied().unwrap_or(now_ms);
+                let wait_ms = oldest.saturating_add(self.window_ms).saturating_sub(now_ms);
+                return Err(ceil_secs(wait_ms).max(1));
+            }
+            ip_q.is_empty()
+        } else {
+            false
+        };
+        if remove_empty {
+            state.per_ip.remove(&peer_ip);
+        }
+
+        if state.global.len() >= self.max_global_failures {
+            let oldest = state.global.front().map_or(now_ms, |(_, ts)| *ts);
             let wait_ms = oldest.saturating_add(self.window_ms).saturating_sub(now_ms);
             return Err(ceil_secs(wait_ms).max(1));
         }
-        Ok(())
-    }
 
-    pub fn record_failure(&self, now_ms: i64) {
-        if let Ok(mut q) = self.failures.lock() {
-            prune_window(&mut q, now_ms, self.window_ms);
-            if q.len() < self.max_failures.saturating_mul(2) {
-                q.push_back(now_ms);
+        if !state.per_ip.contains_key(&peer_ip) && state.per_ip.len() >= MAX_TRACKED_LOGIN_IPS {
+            state.per_ip.retain(|_, q| {
+                prune_window(q, cutoff);
+                !q.is_empty()
+            });
+            if state.per_ip.len() >= MAX_TRACKED_LOGIN_IPS
+                && let Some(oldest_ip) = state
+                    .per_ip
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(i64::MIN))
+                    .map(|(ip, _)| *ip)
+            {
+                state.per_ip.remove(&oldest_ip);
             }
         }
-    }
 
-    pub fn record_success(&self) {
-        if let Ok(mut q) = self.failures.lock() {
-            q.clear();
+        state.per_ip.entry(peer_ip).or_default().push_back(now_ms);
+        state.global.push_back((peer_ip, now_ms));
+        Ok(LoginAttemptGuard {
+            inner: Arc::clone(&self.inner),
+            peer_ip,
+        })
+    }
+}
+
+fn prune_window(q: &mut VecDeque<i64>, cutoff: i64) {
+    while let Some(&front) = q.front() {
+        if front <= cutoff {
+            q.pop_front();
+        } else {
+            break;
         }
     }
 }
 
-fn prune_window(q: &mut VecDeque<i64>, now_ms: i64, window_ms: i64) {
-    let cutoff = now_ms.saturating_sub(window_ms);
-    while let Some(&front) = q.front() {
+fn prune_global_window(q: &mut VecDeque<(IpAddr, i64)>, cutoff: i64) {
+    while let Some(&(_, front)) = q.front() {
         if front <= cutoff {
             q.pop_front();
         } else {
@@ -404,6 +615,30 @@ fn flash_message(code: Option<&str>) -> Option<(FlashKind, &'static str)> {
         "account_linked" => Some((
             FlashKind::Ok,
             "Google account linked and background sync triggered.",
+        )),
+        "account_linked_sync_queued" => Some((
+            FlashKind::Ok,
+            "Google account linked; a fresh sync is queued behind the current run.",
+        )),
+        "account_linked_sync_running" => Some((
+            FlashKind::Warn,
+            "Google account linked, but a sync is already running; trigger a sync after it finishes.",
+        )),
+        "account_linked_sync_busy" => Some((
+            FlashKind::Warn,
+            "Google account linked, but the sync worker is busy; trigger a sync shortly.",
+        )),
+        "account_linked_shutting_down" => Some((
+            FlashKind::Warn,
+            "Google account linked, but the server is shutting down; sync will run on next startup.",
+        )),
+        "account_linked_sync_failed" => Some((
+            FlashKind::Warn,
+            "Google account linked, but triggering background sync failed; try Sync now.",
+        )),
+        "account_linked_no_sync" => Some((
+            FlashKind::Warn,
+            "Google account linked, but the background sync worker is not active on this server.",
         )),
         "device_approved" => Some((
             FlashKind::Ok,
@@ -593,7 +828,11 @@ async fn get_login(
     )
 }
 
-async fn post_login(State(state): State<AppState>, body: Bytes) -> Response {
+async fn post_login(
+    State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    body: Bytes,
+) -> Response {
     let Some(admin_auth) = &state.admin_auth else {
         return render_disabled();
     };
@@ -626,27 +865,32 @@ async fn post_login(State(state): State<AppState>, body: Bytes) -> Response {
     let next_path = sanitize_next_path(next_raw.as_deref());
 
     let now_ms = state.clock.now_ms();
-    if let Err(retry_after) = state.admin_login_limiter.check(now_ms) {
-        let mut resp = render_html(
-            StatusCode::TOO_MANY_REQUESTS,
-            &LoginTemplate {
-                notice: None,
-                error: Some("Too many failed login attempts. Please wait a moment and try again."),
-                next_path,
-            },
-        );
-        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
-            resp.headers_mut().insert(RETRY_AFTER, val);
+    let attempt = match state.admin_login_limiter.try_acquire(peer_ip, now_ms) {
+        Ok(guard) => guard,
+        Err(retry_after) => {
+            let mut resp = render_html(
+                StatusCode::TOO_MANY_REQUESTS,
+                &LoginTemplate {
+                    notice: None,
+                    error: Some(
+                        "Too many failed login attempts. Please wait a moment and try again.",
+                    ),
+                    next_path,
+                },
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(RETRY_AFTER, val);
+            }
+            return resp;
         }
-        return resp;
-    }
+    };
 
     let valid = password
         .as_ref()
         .is_some_and(|candidate| admin_auth.verify_password(candidate));
     if !valid {
-        state.admin_login_limiter.record_failure(now_ms);
-        tracing::warn!("admin login rejected: invalid password");
+        attempt.record_failure();
+        tracing::warn!(%peer_ip, "admin login rejected: invalid password");
         return render_html(
             StatusCode::UNAUTHORIZED,
             &LoginTemplate {
@@ -657,7 +901,7 @@ async fn post_login(State(state): State<AppState>, body: Bytes) -> Response {
         );
     }
 
-    state.admin_login_limiter.record_success();
+    attempt.record_success();
     let issued = match admin_auth.issue_session(now_ms / 1000) {
         Ok(s) => s,
         Err(err) => {
@@ -678,7 +922,40 @@ async fn post_login(State(state): State<AppState>, body: Bytes) -> Response {
     resp
 }
 
-async fn post_logout(session: AdminSession, body: Bytes) -> Response {
+fn logout_redirect_clearing_cookie() -> Response {
+    let mut resp = redirect_see_other("/login?msg=logged_out");
+    resp.headers_mut().insert(
+        SET_COOKIE,
+        HeaderValue::from_static(
+            "lumen_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+        ),
+    );
+    resp
+}
+
+async fn post_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(admin_auth) = &state.admin_auth else {
+        return render_disabled();
+    };
+    let Some(raw_cookie) = extract_session_cookie(&headers) else {
+        return plain_error(
+            StatusCode::UNAUTHORIZED,
+            "Admin session required; please sign in.",
+        );
+    };
+    let now = now_secs(&state);
+    let session_status = admin_auth.inspect_session(raw_cookie, now);
+    if matches!(session_status, SessionStatus::Invalid) {
+        return plain_error(
+            StatusCode::UNAUTHORIZED,
+            "Admin session required; please sign in.",
+        );
+    }
+
     let pairs = match parse_form_pairs(&body) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -695,18 +972,28 @@ async fn post_logout(session: AdminSession, body: Bytes) -> Response {
             _ => return plain_error(StatusCode::BAD_REQUEST, "unknown form field"),
         }
     }
-    if !session.verify_csrf(csrf.as_ref()) {
-        return csrf_forbidden();
-    }
 
-    let mut resp = redirect_see_other("/login?msg=logged_out");
-    resp.headers_mut().insert(
-        SET_COOKIE,
-        HeaderValue::from_static(
-            "lumen_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+    match session_status {
+        SessionStatus::Valid(session) => {
+            if !session.verify_csrf(csrf.as_ref()) {
+                return csrf_forbidden();
+            }
+            if let Err(err) = admin_auth.revoke_session(&session, now) {
+                tracing::error!(error = %err, "failed to revoke admin session on logout");
+                return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+            }
+            logout_redirect_clearing_cookie()
+        }
+        SessionStatus::Expired | SessionStatus::Revoked => {
+            // Session is already inactive; clear the stale browser cookie and
+            // redirect cleanly instead of returning a raw 401.
+            logout_redirect_clearing_cookie()
+        }
+        SessionStatus::Invalid => plain_error(
+            StatusCode::UNAUTHORIZED,
+            "Admin session required; please sign in.",
         ),
-    );
-    resp
+    }
 }
 
 async fn get_status(
@@ -859,25 +1146,36 @@ async fn post_link(
     match linker.link_google(&token).await {
         Ok(account) => {
             tracing::info!(account_id = account.id, "linked Google account via admin web UI");
-            if let Some(worker) = &state.sync_worker {
+            let flash_location = if let Some(worker) = &state.sync_worker {
                 match worker.trigger_account_after_relink(account.id).await {
-                    Ok(TriggerOutcome::Started) => {}
+                    Ok(TriggerOutcome::Started) => "/?msg=account_linked",
                     Ok(TriggerOutcome::Queued) => {
                         tracing::info!(
                             account_id = account.id,
                             "queued post-relink sync behind in-flight account sync"
                         );
+                        "/?msg=account_linked_sync_queued"
                     }
-                    Ok(
-                        outcome @ (TriggerOutcome::AlreadyRunning
-                        | TriggerOutcome::Busy
-                        | TriggerOutcome::ShuttingDown),
-                    ) => {
+                    Ok(TriggerOutcome::AlreadyRunning) => {
                         tracing::info!(
                             account_id = account.id,
-                            ?outcome,
-                            "post-link sync was not started immediately"
+                            "post-link sync skipped: already running"
                         );
+                        "/?msg=account_linked_sync_running"
+                    }
+                    Ok(TriggerOutcome::Busy) => {
+                        tracing::info!(
+                            account_id = account.id,
+                            "post-link sync skipped: worker busy"
+                        );
+                        "/?msg=account_linked_sync_busy"
+                    }
+                    Ok(TriggerOutcome::ShuttingDown) => {
+                        tracing::info!(
+                            account_id = account.id,
+                            "post-link sync skipped: server shutting down"
+                        );
+                        "/?msg=account_linked_shutting_down"
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -885,10 +1183,13 @@ async fn post_link(
                             error = %err,
                             "failed to trigger initial sync after web link"
                         );
+                        "/?msg=account_linked_sync_failed"
                     }
                 }
-            }
-            redirect_see_other("/?msg=account_linked")
+            } else {
+                "/?msg=account_linked_no_sync"
+            };
+            redirect_see_other(flash_location)
         }
         Err(err) => {
             let (status, msg) = match &err {
@@ -909,7 +1210,7 @@ async fn post_link(
                 | AppError::Migrate(_)
                 | AppError::Io(_)
                 | AppError::Crypto(_)
-                | AppError::Unauthorized
+                | AppError::Unauthorized(_)
                 | AppError::NotFound
                 | AppError::SyncConflict
                 | AppError::CacheLocked
@@ -1090,7 +1391,7 @@ async fn post_pair(
                 | AppError::Migrate(_)
                 | AppError::Io(_)
                 | AppError::Crypto(_)
-                | AppError::Unauthorized
+                | AppError::Unauthorized(_)
                 | AppError::NeedsRelink
                 | AppError::SyncConflict
                 | AppError::CacheLocked
@@ -1394,15 +1695,104 @@ mod tests {
 
     #[test]
     fn login_rate_limiter_locks_and_recovers_after_window() {
-        let limiter = AdminLoginRateLimiter::new(3, 60_000);
+        let limiter = AdminLoginRateLimiter::with_limits(3, 5, 60_000);
         let t0 = 1_000_000;
+        let ip_a = IpAddr::from([192, 168, 1, 10]);
+        let ip_b = IpAddr::from([192, 168, 1, 20]);
+        let ip_c = IpAddr::from([192, 168, 1, 30]);
+
         for i in 0..3 {
-            limiter.check(t0 + i * 1000).expect("allowed");
-            limiter.record_failure(t0 + i * 1000);
+            let guard = limiter.try_acquire(ip_a, t0 + i * 1000).expect("allowed");
+            guard.record_failure();
         }
-        let wait = limiter.check(t0 + 5000).expect_err("locked");
+        let wait = limiter.try_acquire(ip_a, t0 + 5000).expect_err("locked");
         assert!((55..=56).contains(&wait));
-        limiter.check(t0 + 60_000).expect("window expired");
+
+        // Another IP is NOT locked out when ip_a hits its per-IP limit.
+        let ok_guard = limiter
+            .try_acquire(ip_b, t0 + 5000)
+            .expect("other IP unaffected");
+        ok_guard.record_success();
+
+        // Successful login from ip_b cleared its slot without wiping ip_a's
+        // failures from the global backstop (still 3). Two more failures from
+        // ip_b hit the global backstop of 5.
+        limiter
+            .try_acquire(ip_b, t0 + 6000)
+            .expect("global 4")
+            .record_failure();
+        limiter
+            .try_acquire(ip_b, t0 + 7000)
+            .expect("global 5")
+            .record_failure();
+        let global_wait = limiter
+            .try_acquire(ip_c, t0 + 8000)
+            .expect_err("global backstop");
+        assert!((52..=53).contains(&global_wait));
+
+        // Window expiry frees both ip_a and global slots.
+        limiter
+            .try_acquire(ip_a, t0 + 60_000)
+            .expect("window expired")
+            .record_success();
+    }
+
+    #[test]
+    fn session_revocation_invalidates_cookie_and_epoch_fallback_bounds_memory() {
+        let master = MasterKey::generate().expect("master");
+        let auth = AdminAuth::from_master_key(&master, SecretText::new("pw-revoke"))
+            .with_session_ttl(3600);
+        let now = 1_700_000_000;
+
+        let s1 = auth.issue_session(now).expect("s1");
+        let s2 = auth.issue_session(now).expect("s2");
+        let v1 = auth
+            .verify_session(s1.cookie_value.expose(), now + 10)
+            .expect("v1 valid");
+        auth.revoke_session(&v1, now + 10).expect("revoke s1");
+
+        // Revoked session is rejected immediately; sibling session stays valid.
+        assert!(matches!(
+            auth.inspect_session(s1.cookie_value.expose(), now + 11),
+            SessionStatus::Revoked
+        ));
+        assert!(
+            auth.verify_session(s1.cookie_value.expose(), now + 11)
+                .is_none()
+        );
+        assert!(
+            auth.verify_session(s2.cookie_value.expose(), now + 11)
+                .is_some()
+        );
+
+        // Filling the revocation set past MAX_REVOKED_SESSIONS bumps the epoch
+        // and clears the map without resurrecting previously revoked cookies.
+        for i in 0..MAX_REVOKED_SESSIONS {
+            let issued = auth.issue_session(now + i64::try_from(i).unwrap()).expect("issue");
+            let verified = auth
+                .verify_session(issued.cookie_value.expose(), now + i64::try_from(i).unwrap())
+                .expect("valid");
+            auth.revoke_session(&verified, now + i64::try_from(i).unwrap())
+                .expect("revoke");
+        }
+        assert!(
+            auth.revocations.lock().unwrap().revoked.len() <= MAX_REVOKED_SESSIONS,
+            "revocation map must remain bounded"
+        );
+        assert!(
+            auth.revocations.lock().unwrap().epoch >= 1,
+            "epoch must bump when revocation cap is exceeded"
+        );
+        assert!(matches!(
+            auth.inspect_session(s1.cookie_value.expose(), now + 2000),
+            SessionStatus::Revoked
+        ));
+        // Newly issued session on the bumped epoch works normally.
+        let fresh = auth.issue_session(now + 2000).expect("fresh");
+        assert!(
+            auth.verify_session(fresh.cookie_value.expose(), now + 2001)
+                .is_some()
+        );
     }
 
     #[test]
@@ -1412,5 +1802,31 @@ mod tests {
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MiB");
         assert_eq!(format_age(100_000, 70_000), "just now");
         assert_eq!(format_age(200_000, 20_000), "3m ago");
+    }
+
+    #[test]
+    fn post_link_flash_codes_map_to_expected_kinds() {
+        assert_eq!(
+            flash_message(Some("account_linked")).map(|(k, _)| k),
+            Some(FlashKind::Ok)
+        );
+        assert_eq!(
+            flash_message(Some("account_linked_sync_queued")).map(|(k, _)| k),
+            Some(FlashKind::Ok)
+        );
+        for warn_code in [
+            "account_linked_sync_running",
+            "account_linked_sync_busy",
+            "account_linked_shutting_down",
+            "account_linked_sync_failed",
+            "account_linked_no_sync",
+        ] {
+            let (kind, msg) = flash_message(Some(warn_code)).expect(warn_code);
+            assert_eq!(kind, FlashKind::Warn, "code={warn_code}");
+            assert!(
+                !msg.contains("background sync triggered"),
+                "warning flash must not falsely claim sync was triggered: {msg}"
+            );
+        }
     }
 }

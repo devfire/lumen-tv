@@ -5,11 +5,33 @@
 //! never leaks implementation detail.
 
 use axum::Json;
-use axum::http::header::RETRY_AFTER;
+use axum::http::header::{RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use thiserror::Error;
+
+/// Why a bearer-authenticated request was rejected with `401 Unauthorized`.
+///
+/// Controls the RFC 6750 §3 / RFC 9110 §15.5.2 `WWW-Authenticate` challenge:
+/// missing or non-Bearer credentials emit `Bearer`, while a presented but
+/// malformed/unknown/revoked bearer token emits `Bearer error="invalid_token"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnauthorizedReason {
+    /// No bearer token was presented (or an unsupported auth scheme was used).
+    MissingCredentials,
+    /// A bearer token was presented, but was malformed, unknown, or revoked.
+    InvalidToken,
+}
+
+impl UnauthorizedReason {
+    pub fn www_authenticate_header(self) -> &'static str {
+        match self {
+            Self::MissingCredentials => "Bearer",
+            Self::InvalidToken => r#"Bearer error="invalid_token""#,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -32,7 +54,7 @@ pub enum AppError {
     BadRequest(String),
 
     #[error("unauthorized")]
-    Unauthorized,
+    Unauthorized(UnauthorizedReason),
 
     #[error("not found")]
     NotFound,
@@ -87,7 +109,7 @@ impl AppError {
             Self::Io(_) => "io_error",
             Self::Crypto(_) => "crypto_error",
             Self::BadRequest(_) => "bad_request",
-            Self::Unauthorized => "unauthorized",
+            Self::Unauthorized(_) => "unauthorized",
             Self::NotFound => "not_found",
             Self::NeedsRelink => "needs_relink",
             Self::SyncConflict => "sync_conflict",
@@ -104,7 +126,7 @@ impl AppError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::NeedsRelink
             | Self::SyncConflict
@@ -158,7 +180,7 @@ impl IntoResponse for AppError {
             | Self::Io(_)
             | Self::Crypto(_)
             | Self::BadRequest(_)
-            | Self::Unauthorized
+            | Self::Unauthorized(_)
             | Self::NotFound
             | Self::NeedsRelink
             | Self::SyncConflict
@@ -166,6 +188,25 @@ impl IntoResponse for AppError {
             | Self::PairingExpired
             | Self::PairingLocked
             | Self::PairingAlreadyApproved
+            | Self::Upstream(_)
+            | Self::Internal(_) => None,
+        };
+        let www_authenticate = match self {
+            Self::Unauthorized(reason) => Some(reason.www_authenticate_header()),
+            Self::Config(_)
+            | Self::Db(_)
+            | Self::Migrate(_)
+            | Self::Io(_)
+            | Self::Crypto(_)
+            | Self::BadRequest(_)
+            | Self::NotFound
+            | Self::NeedsRelink
+            | Self::SyncConflict
+            | Self::CacheLocked
+            | Self::PairingExpired
+            | Self::PairingLocked
+            | Self::PairingAlreadyApproved
+            | Self::RateLimited { .. }
             | Self::Upstream(_)
             | Self::Internal(_) => None,
         };
@@ -180,6 +221,10 @@ impl IntoResponse for AppError {
             && let Ok(val) = HeaderValue::from_str(&secs.to_string())
         {
             resp.headers_mut().insert(RETRY_AFTER, val);
+        }
+        if let Some(challenge) = www_authenticate {
+            resp.headers_mut()
+                .insert(WWW_AUTHENTICATE, HeaderValue::from_static(challenge));
         }
         resp
     }
@@ -196,7 +241,14 @@ mod tests {
         assert_eq!(AppError::NotFound.code(), "not_found");
         assert_eq!(AppError::NotFound.status(), StatusCode::NOT_FOUND);
         assert_eq!(AppError::NeedsRelink.code(), "needs_relink");
-        assert_eq!(AppError::Unauthorized.code(), "unauthorized");
+        assert_eq!(
+            AppError::Unauthorized(UnauthorizedReason::MissingCredentials).code(),
+            "unauthorized"
+        );
+        assert_eq!(
+            AppError::Unauthorized(UnauthorizedReason::InvalidToken).status(),
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(
             AppError::Upstream("x".into()).status(),
             StatusCode::BAD_GATEWAY
@@ -209,5 +261,28 @@ mod tests {
         assert_eq!(e.public_message(), "internal error");
         let e = AppError::BadRequest("size must be a bucket".into());
         assert!(e.public_message().contains("bucket"));
+    }
+
+    #[test]
+    fn unauthorized_responses_include_www_authenticate_header() {
+        let missing = AppError::Unauthorized(UnauthorizedReason::MissingCredentials).into_response();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            missing
+                .headers()
+                .get(WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer")
+        );
+
+        let invalid = AppError::Unauthorized(UnauthorizedReason::InvalidToken).into_response();
+        assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            invalid
+                .headers()
+                .get(WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some(r#"Bearer error="invalid_token""#)
+        );
     }
 }

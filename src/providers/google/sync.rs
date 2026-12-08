@@ -115,7 +115,7 @@ fn status_after_sync_error(
         | AppError::Io(_)
         | AppError::Crypto(_)
         | AppError::BadRequest(_)
-        | AppError::Unauthorized
+        | AppError::Unauthorized(_)
         | AppError::NotFound
         | AppError::CacheLocked
         | AppError::PairingExpired

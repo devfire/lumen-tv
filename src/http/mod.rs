@@ -9,12 +9,14 @@ pub mod pair;
 pub mod tv;
 pub mod web;
 
+use std::convert::Infallible;
 use std::future::{Future, IntoFuture};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
 use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
@@ -28,7 +30,7 @@ use crate::cache::{CacheDrainReport, Clock, PassThroughCache};
 use crate::crypto::sha256_hex;
 use crate::db::Db;
 use crate::db::devices::Device;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, UnauthorizedReason};
 use crate::sync_worker::{SyncDrainReport, SyncWorker};
 
 use self::pair::PairingRateLimiter;
@@ -110,6 +112,31 @@ impl AppState {
     }
 }
 
+/// Canonical peer IP address extracted from Axum's [`ConnectInfo<SocketAddr>`]
+/// extension (populated by `into_make_service_with_connect_info::<SocketAddr>()`
+/// in [`serve`]).
+///
+/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are canonicalized to IPv4 so
+/// dual-stack listeners assign one bucket per client host. Falls back to
+/// `0.0.0.0` only when no `ConnectInfo` extension is present (in-process
+/// `oneshot` tests without a socket). Spoofable proxy headers such as
+/// `X-Forwarded-For` are never consulted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PeerIp(pub IpAddr);
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerIp {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip().to_canonical())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        Ok(Self(ip))
+    }
+}
+
 /// Authenticated TV device extracted from `Authorization: Bearer <token>`.
 #[derive(Debug, Clone)]
 pub struct DeviceAuth(pub Device);
@@ -125,33 +152,53 @@ impl FromRequestParts<AppState> for DeviceAuth {
             .headers
             .get(AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .ok_or(AppError::Unauthorized)?;
-        let token = parse_bearer_token(header).ok_or(AppError::Unauthorized)?;
+            .ok_or(AppError::Unauthorized(
+                UnauthorizedReason::MissingCredentials,
+            ))?;
+        let token = match parse_bearer_header(header) {
+            BearerHeader::Token(token) => token,
+            BearerHeader::MissingOrUnsupported => {
+                return Err(AppError::Unauthorized(
+                    UnauthorizedReason::MissingCredentials,
+                ));
+            }
+            BearerHeader::InvalidToken => {
+                return Err(AppError::Unauthorized(UnauthorizedReason::InvalidToken));
+            }
+        };
         let token_hash = sha256_hex(token.as_bytes());
         let now_ms = state.clock.now_ms();
         let device = state
             .db
             .authenticate_device(&token_hash, now_ms)
             .await?
-            .ok_or(AppError::Unauthorized)?;
+            .ok_or(AppError::Unauthorized(UnauthorizedReason::InvalidToken))?;
         Ok(Self(device))
     }
 }
 
-fn parse_bearer_token(header: &str) -> Option<&str> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BearerHeader<'a> {
+    Token(&'a str),
+    MissingOrUnsupported,
+    InvalidToken,
+}
+
+fn parse_bearer_header(header: &str) -> BearerHeader<'_> {
     let mut parts = header.split_ascii_whitespace();
-    let scheme = parts.next()?;
-    let token = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
+    let Some(scheme) = parts.next() else {
+        return BearerHeader::MissingOrUnsupported;
+    };
     if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
+        return BearerHeader::MissingOrUnsupported;
     }
-    if token.is_empty() || token.len() > MAX_BEARER_TOKEN_LEN {
-        return None;
+    let Some(token) = parts.next() else {
+        return BearerHeader::MissingOrUnsupported;
+    };
+    if parts.next().is_some() || token.len() > MAX_BEARER_TOKEN_LEN {
+        return BearerHeader::InvalidToken;
     }
-    Some(token)
+    BearerHeader::Token(token)
 }
 
 pub fn router(state: AppState) -> Router {
@@ -209,9 +256,12 @@ where
 
     let (http_result, http_timed_out, deadline) = {
         let mut server_fut = Box::pin(
-            axum::serve(listener, router(state.clone()))
-                .with_graceful_shutdown(http_shutdown.clone().cancelled_owned())
-                .into_future(),
+            axum::serve(
+                listener,
+                router(state.clone()).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(http_shutdown.clone().cancelled_owned())
+            .into_future(),
         );
         tokio::pin!(shutdown);
 
@@ -333,12 +383,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bearer_parser_accepts_valid_and_rejects_malformed() {
-        assert_eq!(parse_bearer_token("Bearer abc123"), Some("abc123"));
-        assert_eq!(parse_bearer_token("bearer abc123"), Some("abc123"));
-        assert_eq!(parse_bearer_token("Basic abc123"), None);
-        assert_eq!(parse_bearer_token("Bearer "), None);
-        assert_eq!(parse_bearer_token("Bearer a b"), None);
-        assert_eq!(parse_bearer_token(""), None);
+    fn bearer_parser_accepts_valid_and_classifies_missing_vs_invalid() {
+        assert_eq!(parse_bearer_header("Bearer abc123"), BearerHeader::Token("abc123"));
+        assert_eq!(parse_bearer_header("bearer abc123"), BearerHeader::Token("abc123"));
+        assert_eq!(
+            parse_bearer_header("Basic abc123"),
+            BearerHeader::MissingOrUnsupported
+        );
+        assert_eq!(
+            parse_bearer_header("Bearer "),
+            BearerHeader::MissingOrUnsupported
+        );
+        assert_eq!(parse_bearer_header(""), BearerHeader::MissingOrUnsupported);
+        assert_eq!(parse_bearer_header("Bearer a b"), BearerHeader::InvalidToken);
+        let oversize = format!("Bearer {}", "x".repeat(MAX_BEARER_TOKEN_LEN + 1));
+        assert_eq!(parse_bearer_header(&oversize), BearerHeader::InvalidToken);
     }
 }

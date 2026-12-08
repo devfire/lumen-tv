@@ -9,13 +9,17 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, RETRY_AFTER};
+use axum::extract::ConnectInfo;
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, RETRY_AFTER, WWW_AUTHENTICATE,
+};
 use axum::http::{Request, StatusCode};
 use lumen_tv::cache::{Clock, PassThroughCache};
 use lumen_tv::config::CacheConfig;
@@ -23,7 +27,9 @@ use lumen_tv::db::Db;
 use lumen_tv::db::accounts::AccountStatus;
 use lumen_tv::db::devices::{PAIRING_MAX_ATTEMPTS, PAIRING_TTL_SECS};
 use lumen_tv::error::AppError;
-use lumen_tv::http::pair::MAX_TRACKED_POLL_KEYS;
+use lumen_tv::http::pair::{
+    MAX_START_PER_IP_PER_WINDOW, MAX_TRACKED_POLL_KEYS, PairingRateLimiter,
+};
 use lumen_tv::http::{AppState, router};
 use lumen_tv::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
 use serde_json::{Value, json};
@@ -536,7 +542,8 @@ async fn unauthorized_and_cross_account_requests_are_rejected() {
     let origin = Arc::new(EchoOrigin::new());
     let state = make_state(db.clone(), &dir, clock, origin.clone());
 
-    // Missing or invalid Bearer token rejected with 401 on every protected route.
+    // Missing or invalid Bearer token rejected with 401 + RFC 9110 / RFC 6750
+    // `WWW-Authenticate` challenge on every protected route.
     for uri in [
         "/v1/me",
         "/v1/slideshow/next",
@@ -549,7 +556,32 @@ async fn unauthorized_and_cross_account_requests_are_rejected() {
             .await
             .expect("no auth");
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "uri={uri}");
+        assert_eq!(
+            res.headers()
+                .get(WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer"),
+            "missing auth must emit plain Bearer challenge for uri={uri}"
+        );
         assert_eq!(body_json(res).await["error"]["code"], "unauthorized");
+
+        let res = router(state.clone())
+            .oneshot(
+                Request::get(uri)
+                    .header(AUTHORIZATION, "Basic dXNlcjpwYXNz")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("wrong scheme");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "uri={uri}");
+        assert_eq!(
+            res.headers()
+                .get(WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer"),
+            "unsupported auth scheme must emit plain Bearer challenge for uri={uri}"
+        );
 
         let res = router(state.clone())
             .oneshot(
@@ -561,6 +593,31 @@ async fn unauthorized_and_cross_account_requests_are_rejected() {
             .await
             .expect("bad auth");
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "uri={uri}");
+        assert_eq!(
+            res.headers()
+                .get(WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some(r#"Bearer error="invalid_token""#),
+            "presented unknown token must emit invalid_token challenge for uri={uri}"
+        );
+
+        let res = router(state.clone())
+            .oneshot(
+                Request::get(uri)
+                    .header(AUTHORIZATION, "Bearer malformed extra-segment")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("malformed bearer");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "uri={uri}");
+        assert_eq!(
+            res.headers()
+                .get(WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some(r#"Bearer error="invalid_token""#),
+            "malformed bearer token must emit invalid_token challenge for uri={uri}"
+        );
     }
 
     // Device 1 cannot fetch photo2 (belongs to unlinked account 2) -> 404, origin untouched.
@@ -929,4 +986,102 @@ async fn slideshow_peek_caps_n_at_8_and_handles_empty_library() {
     let capped = body_json(res).await;
     assert_eq!(capped["total"], 12);
     assert_eq!(capped["items"].as_array().expect("items").len(), 8);
+}
+
+fn pair_start_req_from(peer: SocketAddr, spoofed_xff: Option<&str>) -> Request<Body> {
+    let mut builder = Request::post("/v1/pair");
+    if let Some(xff) = spoofed_xff {
+        builder = builder.header("x-forwarded-for", xff);
+    }
+    let mut req = builder.body(Body::empty()).expect("req");
+    req.extensions_mut().insert(ConnectInfo(peer));
+    req
+}
+
+#[tokio::test]
+async fn pairing_start_rate_limiter_isolates_peer_ips_and_enforces_global_backstop() {
+    let db = Db::open_in_memory().await.expect("db");
+    db.migrate().await.expect("migrate");
+    let dir = TestDir::new("pair-ip-limit");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let origin = Arc::new(EchoOrigin::new());
+    let state = make_state(db.clone(), &dir, clock.clone(), origin.clone());
+
+    let attacker = SocketAddr::from(([192, 168, 1, 99], 41000));
+    let real_tv = SocketAddr::from(([192, 168, 1, 50], 42000));
+
+    // Attacker floods POST /v1/pair with rotating spoofed X-Forwarded-For headers.
+    for i in 0..MAX_START_PER_IP_PER_WINDOW {
+        let res = router(state.clone())
+            .oneshot(pair_start_req_from(
+                attacker,
+                Some(&format!("10.99.0.{i}")),
+            ))
+            .await
+            .expect("attacker within burst");
+        assert_eq!(res.status(), StatusCode::OK, "attempt #{i}");
+    }
+
+    // Attacker is now rate-limited even with a new spoofed X-Forwarded-For.
+    let blocked = router(state.clone())
+        .oneshot(pair_start_req_from(attacker, Some("10.99.0.250")))
+        .await
+        .expect("attacker blocked");
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(blocked.headers().contains_key(RETRY_AFTER));
+    assert_eq!(body_json(blocked).await["error"]["code"], "rate_limited");
+
+    // IPv4-mapped IPv6 for the same attacker IP shares the canonical IPv4 bucket.
+    let attacker_v6 = SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::from([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 99,
+        ])),
+        41001,
+    );
+    let mapped_blocked = router(state.clone())
+        .oneshot(pair_start_req_from(attacker_v6, None))
+        .await
+        .expect("mapped attacker blocked");
+    assert_eq!(mapped_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Real TV on a different peer IP is unaffected and starts pairing cleanly.
+    let tv_res = router(state.clone())
+        .oneshot(pair_start_req_from(real_tv, None))
+        .await
+        .expect("real tv");
+    assert_eq!(tv_res.status(), StatusCode::OK);
+
+    // Global backstop still caps total starts across many distinct peer IPs.
+    let backstop_state = make_state(db, &dir, clock.clone(), origin)
+        .with_pair_limiter(PairingRateLimiter::with_start_limits(5, 2, 4, 60_000));
+    for host in [10u8, 11u8] {
+        let peer = SocketAddr::from(([192, 168, 2, host], 43000));
+        for _ in 0..2 {
+            let r = router(backstop_state.clone())
+                .oneshot(pair_start_req_from(peer, None))
+                .await
+                .expect("global slot");
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        // Further requests from the same capped IP must not affect global slots.
+        let r = router(backstop_state.clone())
+            .oneshot(pair_start_req_from(peer, None))
+            .await
+            .expect("per-ip cap");
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+    let third_tv = SocketAddr::from(([192, 168, 2, 12], 43000));
+    let global_blocked = router(backstop_state.clone())
+        .oneshot(pair_start_req_from(third_tv, None))
+        .await
+        .expect("global backstop");
+    assert_eq!(global_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // After the window slides, the 3rd TV succeeds.
+    clock.advance_secs(61);
+    let recovered = router(backstop_state)
+        .oneshot(pair_start_req_from(third_tv, None))
+        .await
+        .expect("recovered");
+    assert_eq!(recovered.status(), StatusCode::OK);
 }

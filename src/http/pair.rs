@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::Json;
@@ -19,12 +20,19 @@ use crate::db::devices::{
 };
 use crate::error::{AppError, AppResult};
 
-use super::AppState;
+use super::{AppState, PeerIp};
 
 const MAX_PAIR_BODY_BYTES: usize = 4096;
 const MAX_DEVICE_CODE_LEN: usize = 128;
-const MAX_START_PER_WINDOW: usize = 10;
+/// Maximum `POST /v1/pair` starts per peer IP per sliding window.
+/// Set to 5/min so even continuous flooding from one LAN host creates at most
+/// 50 rows over the 10-minute pairing TTL, staying below `PAIRING_MAX_ACTIVE` (64).
+pub const MAX_START_PER_IP_PER_WINDOW: usize = 5;
+/// Global backstop on `POST /v1/pair` starts across all peer IPs per window.
+pub const MAX_START_GLOBAL_PER_WINDOW: usize = 30;
 const START_WINDOW_MS: i64 = 60_000;
+/// Maximum distinct peer IPs tracked simultaneously in `start_times_by_ip`.
+pub const MAX_TRACKED_START_IPS: usize = 1024;
 pub const MAX_TRACKED_POLL_KEYS: usize = 1024;
 const POLL_TRACK_STALE_MS: i64 = 15 * 60 * 1000;
 
@@ -35,10 +43,14 @@ const POLL_TRACK_STALE_MS: i64 = 15 * 60 * 1000;
 pub struct PairingRateLimiter {
     inner: Arc<Mutex<LimiterState>>,
     poll_interval_ms: i64,
+    max_starts_per_ip: usize,
+    max_starts_global: usize,
+    start_window_ms: i64,
 }
 
 struct LimiterState {
-    start_times: VecDeque<i64>,
+    start_times_by_ip: HashMap<IpAddr, VecDeque<i64>>,
+    global_start_times: VecDeque<i64>,
     last_poll_by_hash: HashMap<String, i64>,
 }
 
@@ -50,14 +62,32 @@ impl Default for PairingRateLimiter {
 
 impl PairingRateLimiter {
     pub fn new(poll_interval_secs: u64) -> Self {
+        Self::with_start_limits(
+            poll_interval_secs,
+            MAX_START_PER_IP_PER_WINDOW,
+            MAX_START_GLOBAL_PER_WINDOW,
+            START_WINDOW_MS,
+        )
+    }
+
+    pub fn with_start_limits(
+        poll_interval_secs: u64,
+        max_starts_per_ip: usize,
+        max_starts_global: usize,
+        start_window_ms: i64,
+    ) -> Self {
         let poll_interval_ms =
             i64::try_from(poll_interval_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
         Self {
             inner: Arc::new(Mutex::new(LimiterState {
-                start_times: VecDeque::new(),
+                start_times_by_ip: HashMap::new(),
+                global_start_times: VecDeque::new(),
                 last_poll_by_hash: HashMap::new(),
             })),
             poll_interval_ms,
+            max_starts_per_ip: max_starts_per_ip.max(1),
+            max_starts_global: max_starts_global.max(1),
+            start_window_ms: start_window_ms.max(1000),
         }
     }
 
@@ -65,29 +95,73 @@ impl PairingRateLimiter {
         u64::try_from(self.poll_interval_ms.max(0)).unwrap_or(0) / 1000
     }
 
-    /// Enforce a sliding-window cap on `POST /v1/pair`.
-    pub fn check_start(&self, now_ms: i64) -> AppResult<()> {
+    /// Enforce per-peer-IP and global sliding-window caps on `POST /v1/pair`.
+    ///
+    /// Checking the per-IP cap before updating the global window ensures a
+    /// single flooding LAN host can never exhaust the global backstop and
+    /// lock out legitimate TVs on other IP addresses.
+    pub fn check_start(&self, peer_ip: IpAddr, now_ms: i64) -> AppResult<()> {
         let mut state = self
             .inner
             .lock()
             .map_err(|_| AppError::Internal("pairing limiter lock poisoned".to_string()))?;
-        let cutoff = now_ms.saturating_sub(START_WINDOW_MS);
-        while let Some(&front) = state.start_times.front() {
-            if front <= cutoff {
-                state.start_times.pop_front();
-            } else {
-                break;
+        let cutoff = now_ms.saturating_sub(self.start_window_ms);
+
+        prune_timestamps(&mut state.global_start_times, cutoff);
+
+        let remove_empty = if let Some(ip_times) = state.start_times_by_ip.get_mut(&peer_ip) {
+            prune_timestamps(ip_times, cutoff);
+            if ip_times.len() >= self.max_starts_per_ip {
+                let oldest = ip_times.front().copied().unwrap_or(now_ms);
+                let wait_ms = oldest
+                    .saturating_add(self.start_window_ms)
+                    .saturating_sub(now_ms);
+                return Err(AppError::RateLimited {
+                    retry_after_secs: ceil_secs(wait_ms).max(1),
+                });
             }
+            ip_times.is_empty()
+        } else {
+            false
+        };
+        if remove_empty {
+            state.start_times_by_ip.remove(&peer_ip);
         }
-        if state.start_times.len() >= MAX_START_PER_WINDOW {
-            let oldest = state.start_times.front().copied().unwrap_or(now_ms);
-            let wait_ms = oldest.saturating_add(START_WINDOW_MS).saturating_sub(now_ms);
-            let retry_after = ceil_secs(wait_ms).max(1);
+
+        if state.global_start_times.len() >= self.max_starts_global {
+            let oldest = state.global_start_times.front().copied().unwrap_or(now_ms);
+            let wait_ms = oldest
+                .saturating_add(self.start_window_ms)
+                .saturating_sub(now_ms);
             return Err(AppError::RateLimited {
-                retry_after_secs: retry_after,
+                retry_after_secs: ceil_secs(wait_ms).max(1),
             });
         }
-        state.start_times.push_back(now_ms);
+
+        if !state.start_times_by_ip.contains_key(&peer_ip)
+            && state.start_times_by_ip.len() >= MAX_TRACKED_START_IPS
+        {
+            state.start_times_by_ip.retain(|_, q| {
+                prune_timestamps(q, cutoff);
+                !q.is_empty()
+            });
+            if state.start_times_by_ip.len() >= MAX_TRACKED_START_IPS
+                && let Some(oldest_ip) = state
+                    .start_times_by_ip
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(i64::MIN))
+                    .map(|(ip, _)| *ip)
+            {
+                state.start_times_by_ip.remove(&oldest_ip);
+            }
+        }
+
+        state
+            .start_times_by_ip
+            .entry(peer_ip)
+            .or_default()
+            .push_back(now_ms);
+        state.global_start_times.push_back(now_ms);
         Ok(())
     }
 
@@ -160,6 +234,16 @@ impl PairingRateLimiter {
     pub fn forget_poll(&self, device_code_hash: &str) {
         if let Ok(mut state) = self.inner.lock() {
             state.last_poll_by_hash.remove(device_code_hash);
+        }
+    }
+}
+
+fn prune_timestamps(q: &mut VecDeque<i64>, cutoff: i64) {
+    while let Some(&front) = q.front() {
+        if front <= cutoff {
+            q.pop_front();
+        } else {
+            break;
         }
     }
 }
@@ -271,6 +355,7 @@ impl fmt::Debug for PairPollResponse {
 /// `POST /v1/pair` — begin a TV device-code pairing flow.
 pub async fn start_pairing(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<Response> {
@@ -283,7 +368,7 @@ pub async fn start_pairing(
     }
 
     let now_ms = state.clock.now_ms();
-    state.pair_limiter.check_start(now_ms)?;
+    state.pair_limiter.check_start(peer_ip, now_ms)?;
 
     let started = state.db.start_pairing(now_ms, PAIRING_TTL_MS).await?;
     let verify_url = build_verify_url(&headers);
@@ -357,7 +442,7 @@ pub async fn poll_pairing(
                 | AppError::Io(_)
                 | AppError::Crypto(_)
                 | AppError::BadRequest(_)
-                | AppError::Unauthorized
+                | AppError::Unauthorized(_)
                 | AppError::NeedsRelink
                 | AppError::SyncConflict
                 | AppError::CacheLocked
@@ -438,17 +523,79 @@ mod tests {
             .expect_err("too fast after refresh");
         assert_eq!(err.code(), "rate_limited");
 
-        // Start burst allows MAX_START_PER_WINDOW then rejects until window slides.
-        for i in 0..MAX_START_PER_WINDOW {
+        // Start burst allows MAX_START_PER_IP_PER_WINDOW per IP then rejects until window slides.
+        let ip_a = IpAddr::from([192, 168, 1, 10]);
+        let ip_b = IpAddr::from([192, 168, 1, 20]);
+        for i in 0..MAX_START_PER_IP_PER_WINDOW {
             limiter
-                .check_start(t0 + i64::try_from(i).unwrap())
-                .expect("start within burst");
+                .check_start(ip_a, t0 + i64::try_from(i).unwrap())
+                .expect("start within per-IP burst");
         }
-        let err = limiter.check_start(t0 + 100).expect_err("over burst");
+        let err = limiter
+            .check_start(ip_a, t0 + 100)
+            .expect_err("over per-IP burst");
         assert_eq!(err.code(), "rate_limited");
+        // Another LAN host is NOT blocked by ip_a hitting its per-IP cap.
         limiter
-            .check_start(t0 + START_WINDOW_MS + 1)
+            .check_start(ip_b, t0 + 100)
+            .expect("other IP unaffected");
+        limiter
+            .check_start(ip_a, t0 + START_WINDOW_MS + 1)
             .expect("after window");
+    }
+
+    #[test]
+    fn start_limiter_enforces_global_backstop_and_bounds_tracked_ips() {
+        let limiter = PairingRateLimiter::with_start_limits(5, 2, 5, START_WINDOW_MS);
+        let t0 = 1_000_000;
+
+        // Three distinct IPs hit the global cap of 5 (2 + 2 + 1).
+        for host in 1u8..=2 {
+            let ip = IpAddr::from([10, 0, 0, host]);
+            limiter.check_start(ip, t0).expect("1");
+            limiter.check_start(ip, t0 + 1).expect("2");
+            // Extra requests from a capped IP must NOT consume global slots.
+            assert_eq!(
+                limiter.check_start(ip, t0 + 2).expect_err("per-ip").code(),
+                "rate_limited"
+            );
+        }
+        let ip3 = IpAddr::from([10, 0, 0, 3]);
+        limiter.check_start(ip3, t0 + 3).expect("5th global");
+        let ip4 = IpAddr::from([10, 0, 0, 4]);
+        assert_eq!(
+            limiter
+                .check_start(ip4, t0 + 4)
+                .expect_err("global backstop")
+                .code(),
+            "rate_limited"
+        );
+        // Recovers after sliding window elapses.
+        limiter
+            .check_start(ip4, t0 + START_WINDOW_MS + 1)
+            .expect("recovered after window");
+
+        // Tracking map stays bounded to MAX_TRACKED_START_IPS.
+        let wide = PairingRateLimiter::with_start_limits(
+            5,
+            2,
+            MAX_TRACKED_START_IPS + 64,
+            START_WINDOW_MS,
+        );
+        for i in 0..(MAX_TRACKED_START_IPS + 32) {
+            let ip = IpAddr::from([
+                10,
+                u8::try_from((i >> 16) & 0xff).unwrap(),
+                u8::try_from((i >> 8) & 0xff).unwrap(),
+                u8::try_from(i & 0xff).unwrap(),
+            ]);
+            wide.check_start(ip, t0 + i64::try_from(i).unwrap())
+                .expect("within wide global");
+        }
+        assert!(
+            wide.inner.lock().unwrap().start_times_by_ip.len() <= MAX_TRACKED_START_IPS,
+            "start_times_by_ip must stay bounded"
+        );
     }
 
     #[test]
