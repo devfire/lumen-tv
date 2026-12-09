@@ -1603,7 +1603,30 @@ async fn cross_origin_and_non_form_login_posts_cannot_lock_out_admin() {
         .body(Body::from("password=pw-safe"))
         .expect("req");
     legit.extensions_mut().insert(ConnectInfo(admin_ip));
-    let resp = router(state).oneshot(legit).await.expect("legit login");
+    let resp = router(state.clone())
+        .oneshot(legit)
+        .await
+        .expect("legit login");
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()[LOCATION], "/");
+
+    // Live regression: browser on http://localhost:8080/login sends
+    // `Origin: null` (opaque origin) with `Sec-Fetch-Site: same-origin`.
+    // Fetch metadata wins; this must log in, not 403.
+    let mut localhost_null = Request::post("/login")
+        .header(HOST, "localhost:8080")
+        .header(ORIGIN, "null")
+        .header("sec-fetch-site", "same-origin")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("password=pw-safe"))
+        .expect("req");
+    localhost_null
+        .extensions_mut()
+        .insert(ConnectInfo(admin_ip));
+    let resp = router(state)
+        .oneshot(localhost_null)
+        .await
+        .expect("localhost null-origin login");
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(resp.headers()[LOCATION], "/");
 }

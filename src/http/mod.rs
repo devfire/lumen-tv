@@ -261,9 +261,18 @@ pub(super) fn parse_validated_host(raw: &str) -> Option<Authority> {
 /// Return `true` when browser fetch-metadata or `Origin` headers indicate a
 /// cross-origin request (blocking `no-cors` browser POST self-DoS / login CSRF).
 ///
+/// `Sec-Fetch-Site: same-origin` is browser-computed against the origin the
+/// user actually sees, so it is authoritative when present: it overrides the
+/// `Origin`/`Host` comparison, which false-positives when `Origin` is the
+/// opaque-origin serialization `null` (sent with `same-origin` on
+/// `http://localhost:8080` by some browsers) and when a proxy rewrites the
+/// `Host`/port the server sees. `cross-site` always rejects. Other/absent
+/// fetch-metadata values fall through to the `Origin`/`Host` comparison.
+///
 /// Non-browser clients (`curl`, TV apps) that send neither `Sec-Fetch-Site`
 /// nor `Origin` are unaffected (`false`).
 pub(super) fn is_cross_origin_browser_request(headers: &HeaderMap) -> bool {
+    let mut fetch_same_origin = false;
     for val in headers.get_all("sec-fetch-site") {
         let Ok(raw) = val.to_str() else {
             return true;
@@ -271,6 +280,12 @@ pub(super) fn is_cross_origin_browser_request(headers: &HeaderMap) -> bool {
         if raw.trim().eq_ignore_ascii_case("cross-site") {
             return true;
         }
+        if raw.trim().eq_ignore_ascii_case("same-origin") {
+            fetch_same_origin = true;
+        }
+    }
+    if fetch_same_origin {
+        return false;
     }
 
     let mut origins = headers.get_all(ORIGIN).iter();
@@ -623,6 +638,41 @@ mod tests {
         same.insert(HOST, HeaderValue::from_static("192.168.1.42:8080"));
         same.insert(ORIGIN, HeaderValue::from_static("http://192.168.1.42:8080"));
         assert!(!is_cross_origin_browser_request(&same));
+        // `Origin: null` (opaque origin) with browser-computed
+        // `Sec-Fetch-Site: same-origin` on localhost is same-origin: fetch
+        // metadata overrides the unparseable Origin (live regression).
+        let mut null_same_origin = HeaderMap::new();
+        null_same_origin.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        null_same_origin.insert(HOST, HeaderValue::from_static("localhost:8080"));
+        null_same_origin.insert(ORIGIN, HeaderValue::from_static("null"));
+        assert!(!is_cross_origin_browser_request(&null_same_origin));
+
+        // Same-origin fetch metadata also overrides an Origin/Host mismatch
+        // caused by a proxy rewriting the Host/port the server sees.
+        let mut proxied = HeaderMap::new();
+        proxied.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        proxied.insert(HOST, HeaderValue::from_static("lumen:8080"));
+        proxied.insert(
+            ORIGIN,
+            HeaderValue::from_static("https://photos.example.com"),
+        );
+        assert!(!is_cross_origin_browser_request(&proxied));
+
+        // `same-site` is not trusted the same way: it falls through to the
+        // Origin check, so `Origin: null` from a sibling origin still rejects.
+        let mut null_same_site = HeaderMap::new();
+        null_same_site.insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+        null_same_site.insert(HOST, HeaderValue::from_static("localhost:8080"));
+        null_same_site.insert(ORIGIN, HeaderValue::from_static("null"));
+        assert!(is_cross_origin_browser_request(&null_same_site));
+
+        // A `cross-site` value anywhere wins over a `same-origin` value.
+        let mut mixed_fetch = HeaderMap::new();
+        mixed_fetch.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        mixed_fetch.append("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        mixed_fetch.insert(HOST, HeaderValue::from_static("localhost:8080"));
+        mixed_fetch.insert(ORIGIN, HeaderValue::from_static("null"));
+        assert!(is_cross_origin_browser_request(&mixed_fetch));
 
         // Default port normalization (http://lumen.local vs lumen.local:80).
         let mut default_port = HeaderMap::new();

@@ -582,9 +582,10 @@ fn inspect_session_cookies(
     fallback
 }
 
-/// Reject cross-origin browser login POSTs (`Sec-Fetch-Site: cross-site` or
-/// mismatched `Origin`) and non-form `Content-Type` headers before any
-/// rate-limit or state-changing work runs. Pre-auth only: no session/CSRF
+/// Reject cross-origin browser login POSTs (`Sec-Fetch-Site: cross-site`, or
+/// mismatched `Origin` when no `same-origin` fetch metadata overrides it) and
+/// non-form `Content-Type` headers before any rate-limit or state-changing
+/// work runs. Pre-auth only: no session/CSRF
 /// token exists yet, and cross-site spam must not consume the per-IP login
 /// failure budget. Logged (header values only, never credentials) so a
 /// legitimate admin hitting this can be diagnosed from server logs.
