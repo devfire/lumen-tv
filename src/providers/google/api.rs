@@ -40,6 +40,11 @@ const MAX_LIBRARY_BODY: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_BODY: u64 = 64 * 1024 * 1024;
 const MAX_MEDIA_KEY_LEN: usize = 512;
 
+/// Cap on bytes read from a failed response body for diagnostics.
+const MAX_ERROR_BODY: usize = 16 * 1024;
+/// Maximum characters of an untrusted error body kept in an error message.
+const ERROR_EXCERPT_CHARS: usize = 200;
+
 const STATE_TEMPLATE: &[u8] = include_bytes!("../../../tests/fixtures/get_library_state.bin");
 const PAGE_INIT_TEMPLATE: &[u8] =
     include_bytes!("../../../tests/fixtures/get_library_page_init.bin");
@@ -601,15 +606,20 @@ impl GoogleApi {
                     }
                     BackoffOutcome::Cancelled => return Err(OriginError::Cancelled),
                     BackoffOutcome::DeadlineExceeded => {
+                        let detail =
+                            error_body_detail(resp, deadline, policy.per_attempt_timeout, cancel)
+                                .await?;
                         return Err(OriginError::Upstream(format!(
-                            "thumbnail fetch returned HTTP {status} (Retry-After exceeds deadline)"
+                            "thumbnail fetch returned HTTP {status} for media key {media_key} (Retry-After exceeds deadline): {detail}"
                         )));
                     }
                 }
             }
             if !status.is_success() {
+                let detail =
+                    error_body_detail(resp, deadline, policy.per_attempt_timeout, cancel).await?;
                 return Err(OriginError::Upstream(format!(
-                    "thumbnail fetch returned HTTP {status}"
+                    "thumbnail fetch returned HTTP {status} for media key {media_key}: {detail}"
                 )));
             }
 
@@ -849,6 +859,54 @@ async fn read_capped(
     Ok(body)
 }
 
+/// Read a failed response body for the error message, never letting a slow or
+/// oversized error body delay the failure past the request deadline.
+async fn error_body_detail(
+    resp: reqwest::Response,
+    deadline: Instant,
+    per_attempt_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<String, OriginError> {
+    Ok(
+        match read_capped(resp, MAX_ERROR_BODY, deadline, per_attempt_timeout, cancel).await {
+            Ok(bytes) => body_excerpt(&bytes),
+            Err(ReadCappedError::TooLarge) => {
+                format!("body exceeds the {MAX_ERROR_BODY}-byte diagnostic cap")
+            }
+            Err(ReadCappedError::Cancelled) => return Err(OriginError::Cancelled),
+            Err(ReadCappedError::Timeout | ReadCappedError::Transport(_)) => {
+                "unreadable body".to_string()
+            }
+        },
+    )
+}
+
+/// Render an untrusted error body as one bounded, single-line excerpt.
+fn body_excerpt(bytes: &[u8]) -> String {
+    let mut chars: Vec<char> = String::from_utf8_lossy(bytes)
+        .chars()
+        .map(|c| {
+            if c.is_control() || c.is_whitespace() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    chars.dedup_by(|current, previous| *previous == ' ' && *current == ' ');
+    if chars.len() > ERROR_EXCERPT_CHARS {
+        chars.truncate(ERROR_EXCERPT_CHARS);
+        chars.push('…');
+    }
+    let excerpt: String = chars.into_iter().collect();
+    let excerpt = excerpt.trim();
+    if excerpt.is_empty() {
+        "empty body".to_string()
+    } else {
+        excerpt.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use wiremock::matchers::{header, method, path};
@@ -1077,6 +1135,85 @@ mod tests {
             .expect_err("redirect rejected");
         assert!(matches!(err, OriginError::Upstream(_)));
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn fetch_thumbnail_to_error_names_media_key_and_single_line_body_excerpt() {
+        let server = MockServer::start().await;
+        mount_bearer(&server, "tok", 1).await;
+        let body = format!(
+            "<html>\n\t\x1b[31mGoogle Error {}\r\n</html>",
+            "x".repeat(400)
+        );
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500).set_body_string(body))
+            .mount(&server)
+            .await;
+
+        let (api, auth) = setup_api(&server, fast_policy()).await;
+        let mut out = Vec::new();
+        let cancel = CancellationToken::new();
+        let err = api
+            .fetch_thumbnail_to(&auth, "KEY", 100, 100, 0, 1024, &mut out, &cancel)
+            .await
+            .expect_err("500 must fail");
+        let msg = match err {
+            OriginError::Upstream(msg) => Some(msg),
+            OriginError::NotFound
+            | OriginError::NeedsRelink
+            | OriginError::InvalidContentType(_)
+            | OriginError::TooLarge { .. }
+            | OriginError::Cancelled => None,
+        }
+        .expect("500 must be an Upstream error");
+        let excerpt = msg
+            .strip_prefix(
+                "thumbnail fetch returned HTTP 500 Internal Server Error for media key KEY: ",
+            )
+            .expect("message must carry the media key");
+        assert!(excerpt.starts_with("<html> [31mGoogle Error "), "{excerpt}");
+        assert_eq!(excerpt.chars().count(), ERROR_EXCERPT_CHARS + 1);
+        assert!(excerpt.ends_with('…'));
+        assert!(!excerpt.chars().any(char::is_control), "{excerpt}");
+        assert!(!excerpt.contains("  "), "{excerpt}");
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_thumbnail_to_error_reports_oversized_body_without_excerpt() {
+        let server = MockServer::start().await;
+        mount_bearer(&server, "tok", 1).await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(500).set_body_string("y".repeat(MAX_ERROR_BODY + 1)),
+            )
+            .mount(&server)
+            .await;
+
+        let (api, auth) = setup_api(&server, fast_policy()).await;
+        let mut out = Vec::new();
+        let cancel = CancellationToken::new();
+        let err = api
+            .fetch_thumbnail_to(&auth, "BIG", 100, 100, 0, 1024, &mut out, &cancel)
+            .await
+            .expect_err("500 must fail");
+        assert_eq!(
+            err,
+            OriginError::Upstream(format!(
+                "thumbnail fetch returned HTTP 500 Internal Server Error for media key BIG: body exceeds the {MAX_ERROR_BODY}-byte diagnostic cap"
+            ))
+        );
+    }
+
+    #[test]
+    fn body_excerpt_handles_empty_and_invalid_utf8() {
+        assert_eq!(body_excerpt(b""), "empty body");
+        assert_eq!(body_excerpt(b" \n\t"), "empty body");
+        assert_eq!(body_excerpt(b"\xff\xfe err "), "\u{FFFD}\u{FFFD} err");
+        assert_eq!(
+            body_excerpt(&[b'a'; ERROR_EXCERPT_CHARS]),
+            "a".repeat(ERROR_EXCERPT_CHARS)
+        );
     }
 
     #[tokio::test]
