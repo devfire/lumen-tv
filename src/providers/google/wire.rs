@@ -383,10 +383,7 @@ mod tests {
 
     #[test]
     fn nested_string_and_varint_enforce_caller_depth_cap() {
-        let inner = encode_fields(&vec![
-            (1, Wire::Len(b"ok".to_vec())),
-            (2, Wire::Varint(42)),
-        ]);
+        let inner = encode_fields(&vec![(1, Wire::Len(b"ok".to_vec())), (2, Wire::Varint(42))]);
         let outer = encode_fields(&vec![(1, Wire::Len(inner))]);
         let fields = parse_fields(&outer).expect("parse");
 

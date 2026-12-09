@@ -236,15 +236,24 @@ pub(super) fn parse_validated_host(raw: &str) -> Option<Authority> {
     }
     if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         inner.parse::<Ipv6Addr>().ok()?;
-    } else if !host.split('.').all(|label| {
-        !label.is_empty()
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    }) {
-        return None;
+    } else {
+        // A single trailing dot (FQDN root, e.g. `chirashi.local.`) and
+        // underscores (common in LAN/NAS hostnames) are sent by real browsers
+        // in `Host`/`Origin`; rejecting them here made every Origin-bearing
+        // POST look cross-origin.
+        let name = host.strip_suffix('.').unwrap_or(host);
+        if name.is_empty()
+            || !name.split('.').all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        {
+            return None;
+        }
     }
     Some(authority)
 }
@@ -300,7 +309,16 @@ pub(super) fn is_cross_origin_browser_request(headers: &HeaderMap) -> bool {
         };
         let origin_port = origin_auth.port_u16().unwrap_or(default_port);
         let host_port = host_auth.port_u16().unwrap_or(default_port);
-        if !origin_auth.host().eq_ignore_ascii_case(host_auth.host()) || origin_port != host_port {
+        // Compare with any FQDN root dot stripped (`lumen.local.` == `lumen.local`).
+        let origin_host = origin_auth
+            .host()
+            .strip_suffix('.')
+            .unwrap_or(origin_auth.host());
+        let host_name = host_auth
+            .host()
+            .strip_suffix('.')
+            .unwrap_or(host_auth.host());
+        if !origin_host.eq_ignore_ascii_case(host_name) || origin_port != host_port {
             return true;
         }
     }
@@ -559,6 +577,9 @@ mod tests {
             "localhost",
             "[::1]:8080",
             "[fe80::1]",
+            // FQDN root dot and LAN underscore hostnames (real browsers send both).
+            "chirashi.local.:8080",
+            "lumen_tv.local:8080",
         ] {
             assert!(
                 parse_validated_host(valid).is_some(),
@@ -577,7 +598,8 @@ mod tests {
             "..example",
             "-bad.example",
             "bad-.example",
-            "bad.example.",
+            "bad.example..",
+            ".",
             &"a".repeat(256),
         ] {
             assert!(
@@ -608,6 +630,20 @@ mod tests {
         default_port.insert(ORIGIN, HeaderValue::from_static("http://lumen.local"));
         assert!(!is_cross_origin_browser_request(&default_port));
 
+        // Trailing-dot FQDN Origin vs dotless Host (and vice versa) is same-origin.
+        let mut dotted = HeaderMap::new();
+        dotted.insert(HOST, HeaderValue::from_static("chirashi.local:8080"));
+        dotted.insert(
+            ORIGIN,
+            HeaderValue::from_static("http://chirashi.local.:8080"),
+        );
+        assert!(!is_cross_origin_browser_request(&dotted));
+
+        // Underscore LAN hostname with matching Origin/Host is allowed.
+        let mut underscore = HeaderMap::new();
+        underscore.insert(HOST, HeaderValue::from_static("lumen_tv:8080"));
+        underscore.insert(ORIGIN, HeaderValue::from_static("http://lumen_tv:8080"));
+        assert!(!is_cross_origin_browser_request(&underscore));
         // Sec-Fetch-Site: cross-site is rejected even without Origin.
         let mut cross_sfs = HeaderMap::new();
         cross_sfs.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));

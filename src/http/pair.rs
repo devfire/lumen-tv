@@ -373,6 +373,14 @@ pub async fn start_pairing(
     body: Result<Bytes, BytesRejection>,
 ) -> AppResult<Response> {
     if is_cross_origin_browser_request(&headers) {
+        // Native TV clients send neither header; log values (never secrets)
+        // so a misclassified client is diagnosable from server logs.
+        tracing::warn!(
+            origin = ?headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()),
+            host = ?headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()),
+            sec_fetch_site = ?headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()),
+            "rejected cross-origin POST /v1/pair"
+        );
         return Err(AppError::Forbidden(
             "cross-origin request rejected".to_string(),
         ));
@@ -413,6 +421,12 @@ pub async fn poll_pairing(
     body: Result<Bytes, BytesRejection>,
 ) -> AppResult<Response> {
     if is_cross_origin_browser_request(&headers) {
+        tracing::warn!(
+            origin = ?headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()),
+            host = ?headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()),
+            sec_fetch_site = ?headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()),
+            "rejected cross-origin POST /v1/pair/poll"
+        );
         return Err(AppError::Forbidden(
             "cross-origin request rejected".to_string(),
         ));

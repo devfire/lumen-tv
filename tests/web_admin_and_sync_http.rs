@@ -663,6 +663,59 @@ async fn end_to_end_web_pairing_approval_and_tv_poll() {
 }
 
 #[tokio::test]
+async fn pair_approval_with_valid_csrf_is_not_blocked_by_origin_host_mismatch() {
+    // Regression: an admin who reached the UI under a different name/port
+    // than the browser-computed Origin (emulator verify URL `10.0.2.2`,
+    // dotted/underscore LAN hostname, forwarded port) got
+    // `403 Cross-origin request rejected.` on Approve TV despite a valid
+    // session + CSRF token. The session-bound CSRF token is the gate for
+    // authenticated POSTs; the Origin heuristic must not override it.
+    let (state, _clock, _key, _dir) = make_state("pair-origin", Some("pw-origin")).await;
+    let start_resp = router(state.clone())
+        .oneshot(
+            Request::post("/v1/pair")
+                .header(HOST, "10.0.2.2:8080")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("start");
+    assert_eq!(start_resp.status(), StatusCode::OK);
+    let start_json: Value = serde_json::from_str(&body_string(start_resp).await).expect("json");
+    let user_code = start_json["user_code"].as_str().unwrap().to_string();
+
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&state, "pw-origin").await;
+    let mismatched_post = |csrf_token: &str| {
+        Request::post("/pair")
+            .header(HOST, "192.168.1.42:8080")
+            .header(ORIGIN, "http://10.0.2.2:8080")
+            .header("sec-fetch-site", "cross-site")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(COOKIE, &cookie)
+            .body(Body::from(format!(
+                "csrf_token={csrf_token}&user_code={user_code}&device_name=Porch+TV"
+            )))
+            .expect("req")
+    };
+
+    // Wrong CSRF is still rejected (403) under the same mismatched headers.
+    let bad_csrf = router(state.clone())
+        .oneshot(mismatched_post("wrong"))
+        .await
+        .expect("bad csrf");
+    assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+
+    // Valid CSRF approves despite the Origin/Host mismatch + cross-site
+    // fetch metadata that previously produced the reported 403.
+    let approve = router(state)
+        .oneshot(mismatched_post(&csrf))
+        .await
+        .expect("approve");
+    assert_eq!(approve.status(), StatusCode::SEE_OTHER);
+    assert_eq!(approve.headers()[LOCATION], "/?msg=device_approved");
+}
+
+#[tokio::test]
 async fn web_google_link_triggers_sync_and_failures_never_reflect_oauth_token() {
     let (state, _clock, key, _dir) = make_state("link-web", Some("pw-link")).await;
     let syncer = Arc::new(RecordingSyncer::immediate());
@@ -1964,7 +2017,12 @@ async fn web_account_unlink_deletes_rows_clears_auth_and_reaps_cache_files() {
 
     let acct = state
         .db
-        .upsert_google_account(&key, "old@example.com", &SecretText::new("master-old"), "aid-1")
+        .upsert_google_account(
+            &key,
+            "old@example.com",
+            &SecretText::new("master-old"),
+            "aid-1",
+        )
         .await
         .expect("acct");
     let (tv, _tok) = state
@@ -1986,7 +2044,10 @@ async fn web_account_unlink_deletes_rows_clears_auth_and_reaps_cache_files() {
             },
         )
         .expect("seed auth cache");
-    assert_eq!(auth_cache.cached_generation(acct.id), Some(acct.secret_generation));
+    assert_eq!(
+        auth_cache.cached_generation(acct.id),
+        Some(acct.secret_generation)
+    );
 
     // Seed a cached image file on disk + DB row for this account.
     let rel_path = "ab/cd/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jpg";
@@ -2030,9 +2091,19 @@ async fn web_account_unlink_deletes_rows_clears_auth_and_reaps_cache_files() {
     assert_eq!(ok.headers()[LOCATION], "/?msg=account_unlinked");
 
     assert!(state.db.get_account(acct.id).await.expect("get").is_none());
-    assert!(state.db.device_accounts(tv.id).await.expect("tv accts").is_empty());
+    assert!(
+        state
+            .db
+            .device_accounts(tv.id)
+            .await
+            .expect("tv accts")
+            .is_empty()
+    );
     assert_eq!(auth_cache.cached_generation(acct.id), None);
-    assert!(!full_path.exists(), "cached image file must be reaped promptly");
+    assert!(
+        !full_path.exists(),
+        "cached image file must be reaped promptly"
+    );
 
     // Second unlink returns 404.
     let second = router(state)

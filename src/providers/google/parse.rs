@@ -634,8 +634,8 @@ mod tests {
                 len_field(2, msg(vec![len_field(1, b"DEADALB".to_vec())])),
             ]),
         )]);
-        let page = parse_library_page(&wrap(vec![coll_deletion]))
-            .expect("collection deletion is parsed");
+        let page =
+            parse_library_page(&wrap(vec![coll_deletion])).expect("collection deletion is parsed");
         assert_eq!(page.deletions, vec!["DEADKEY".to_string()]);
         assert_eq!(page.collection_deletions, vec!["DEADALB".to_string()]);
 

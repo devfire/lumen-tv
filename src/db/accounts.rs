@@ -784,7 +784,12 @@ mod tests {
         );
 
         assert!(db.get_account(acct.id).await.expect("get").is_none());
-        assert!(db.device_accounts(dev.id).await.expect("dev accts").is_empty());
+        assert!(
+            db.device_accounts(dev.id)
+                .await
+                .expect("dev accts")
+                .is_empty()
+        );
         let counts = db.counts().await.expect("counts");
         assert_eq!(counts.accounts, 0);
         assert_eq!(counts.media_items, 0);

@@ -2299,7 +2299,11 @@ mod tests {
             item_count: 1,
             collection_type: 1,
         });
-        recovery.states.lock().expect("l").push_back(Ok(recovery_page));
+        recovery
+            .states
+            .lock()
+            .expect("l")
+            .push_back(Ok(recovery_page));
         let report = sync_account(&db, &recovery, id)
             .await
             .expect("resync recovery must succeed");

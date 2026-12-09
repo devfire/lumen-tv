@@ -14,7 +14,15 @@
 //!   password immediately invalidates all sessions).
 //! - Every mutating `POST` (`/logout`, `/link`, `/pair`, `/sync`) requires a
 //!   valid `AdminSession` AND a constant-time-verified `csrf_token` bound to
-//!   that session.
+//!   that session. That token (unreadable cross-origin, and withheld with the
+//!   `SameSite=Lax` cookie on cross-site POSTs) is the CSRF defence for
+//!   authenticated POSTs: the `Origin`/`Host` fetch-metadata heuristic is
+//!   *not* applied to them, because it false-positives on legitimate LAN
+//!   access (trailing-dot/underscore/mDNS hostnames, port-forwarding or
+//!   TLS-terminating proxies) even when a valid CSRF token is presented.
+//!   The heuristic is kept only on pre-auth `POST /login`, where no CSRF
+//!   token exists yet and it stops cross-site POSTs consuming the login
+//!   rate-limit budget (admin lockout DoS).
 //! - Askama auto-escapes all HTML output (`|safe` is never used), responses
 //!   carry strict CSP (`default-src 'none'; style-src 'unsafe-inline';
 //!   form-action 'self'; frame-ancestors 'none'; base-uri 'none'`),
@@ -574,16 +582,38 @@ fn inspect_session_cookies(
     fallback
 }
 
-/// Reject cross-origin browser POSTs (`Sec-Fetch-Site: cross-site` or
+/// Reject cross-origin browser login POSTs (`Sec-Fetch-Site: cross-site` or
 /// mismatched `Origin`) and non-form `Content-Type` headers before any
-/// rate-limit or state-changing work runs.
-fn check_web_post_request(headers: &HeaderMap) -> Result<(), Response> {
+/// rate-limit or state-changing work runs. Pre-auth only: no session/CSRF
+/// token exists yet, and cross-site spam must not consume the per-IP login
+/// failure budget. Logged (header values only, never credentials) so a
+/// legitimate admin hitting this can be diagnosed from server logs.
+fn check_login_post_request(headers: &HeaderMap) -> Result<(), Response> {
     if is_cross_origin_browser_request(headers) {
+        tracing::warn!(
+            origin = ?headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()),
+            host = ?headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()),
+            sec_fetch_site = ?headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()),
+            "rejected cross-origin admin login POST"
+        );
         return Err(plain_error(
             StatusCode::FORBIDDEN,
             "Cross-origin request rejected.",
         ));
     }
+    check_form_content_type(headers)
+}
+
+/// Gate for authenticated mutating POSTs: form `Content-Type` only. CSRF is
+/// enforced by each handler's session-bound `csrf_token` verification before
+/// any state change (see module docs); an `Origin`/`Host` mismatch must not
+/// override a valid token, or legitimate LAN browsers behind proxies or on
+/// dotted/underscore hostnames can never approve a TV.
+fn check_authenticated_post_request(headers: &HeaderMap) -> Result<(), Response> {
+    check_form_content_type(headers)
+}
+
+fn check_form_content_type(headers: &HeaderMap) -> Result<(), Response> {
     if !has_content_type(headers, "application/x-www-form-urlencoded") {
         return Err(plain_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -875,7 +905,7 @@ async fn post_login(
     let Some(admin_auth) = &state.admin_auth else {
         return Ok(render_disabled());
     };
-    check_web_post_request(&headers)?;
+    check_login_post_request(&headers)?;
     let mut form = FormFields::parse(&body)?;
     let password = form.take_secret("password")?;
     let next_raw = form.take_unique("next")?;
@@ -962,7 +992,7 @@ async fn post_logout(
     let Some(admin_auth) = &state.admin_auth else {
         return Ok(render_disabled());
     };
-    check_web_post_request(&headers)?;
+    check_authenticated_post_request(&headers)?;
     let now = now_secs(&state);
     let Some(session_status) = inspect_session_cookies(admin_auth, &headers, now) else {
         return Ok(plain_error(
@@ -1114,7 +1144,7 @@ async fn post_link(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    check_web_post_request(&headers)?;
+    check_authenticated_post_request(&headers)?;
     let mut form = FormFields::parse(&body)?;
     let csrf = form.take_secret("csrf_token")?;
     let oauth_token = form.take_secret("oauth_token")?;
@@ -1326,7 +1356,7 @@ async fn post_pair(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    check_web_post_request(&headers)?;
+    check_authenticated_post_request(&headers)?;
     let mut form = FormFields::parse(&body)?;
     let csrf = form.take_secret("csrf_token")?;
     let user_code = form.take_unique("user_code")?;
@@ -1440,7 +1470,7 @@ async fn post_pair(
                     | AppError::UnsupportedMediaType(_)
                     | AppError::NeedsRelink
                     | AppError::SyncConflict
-                | AppError::SyncTokenRejected(_)
+                    | AppError::SyncTokenRejected(_)
                     | AppError::Cancelled
                     | AppError::CacheLocked
                     | AppError::RateLimited { .. }
@@ -1507,7 +1537,7 @@ async fn post_device_accounts(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    check_web_post_request(&headers)?;
+    check_authenticated_post_request(&headers)?;
     let mut form = FormFields::parse(&body)?;
     let csrf = form.take_secret("csrf_token")?;
     let raw_account_ids = form.take_all("account_id");
@@ -1598,7 +1628,7 @@ async fn post_device_revoke(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    check_web_post_request(&headers)?;
+    check_authenticated_post_request(&headers)?;
     let mut form = FormFields::parse(&body)?;
     let csrf = form.take_secret("csrf_token")?;
     form.finish()?;
@@ -1629,7 +1659,7 @@ async fn post_account_unlink(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    check_web_post_request(&headers)?;
+    check_authenticated_post_request(&headers)?;
     let mut form = FormFields::parse(&body)?;
     let csrf = form.take_secret("csrf_token")?;
     form.finish()?;
@@ -1677,7 +1707,7 @@ async fn post_sync(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    check_web_post_request(&headers)?;
+    check_authenticated_post_request(&headers)?;
     let mut form = FormFields::parse(&body)?;
     let csrf = form.take_secret("csrf_token")?;
     let account_id_raw = form.take_unique("account_id")?;

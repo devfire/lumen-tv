@@ -473,9 +473,7 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     let target = if clear { Vec::new() } else { account_ids };
                     db.set_device_accounts(device_id, &target).await?;
                     let linked_accounts = db.device_accounts(device_id).await?.len();
-                    println!(
-                        "updated device id {device_id} (linked_accounts={linked_accounts})"
-                    );
+                    println!("updated device id {device_id} (linked_accounts={linked_accounts})");
                     Ok(())
                 }
                 .await;

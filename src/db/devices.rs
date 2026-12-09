@@ -652,10 +652,11 @@ impl Db {
     /// `device_accounts` links). Returns `true` if a device row was deleted.
     pub async fn revoke_device(&self, device_id: i64) -> AppResult<bool> {
         let mut tx = self.begin_immediate().await?;
-        let res = sqlx::query("DELETE FROM devices WHERE id = ? AND token_hash NOT LIKE 'pending:%'")
-            .bind(device_id)
-            .execute(&mut *tx)
-            .await?;
+        let res =
+            sqlx::query("DELETE FROM devices WHERE id = ? AND token_hash NOT LIKE 'pending:%'")
+                .bind(device_id)
+                .execute(&mut *tx)
+                .await?;
         tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
@@ -1274,7 +1275,12 @@ mod tests {
         db.set_device_accounts(dev.id, &[])
             .await
             .expect("clear all");
-        assert!(db.device_accounts(dev.id).await.expect("cleared").is_empty());
+        assert!(
+            db.device_accounts(dev.id)
+                .await
+                .expect("cleared")
+                .is_empty()
+        );
 
         // Missing device returns NotFound.
         let err = db
@@ -1326,8 +1332,16 @@ mod tests {
             .await
             .expect("link all");
         assert_eq!(added, 1);
-        assert!(db.device_can_access_account(dev1.id, acct1).await.expect("dev1"));
-        assert!(db.device_can_access_account(dev2.id, acct1).await.expect("dev2"));
+        assert!(
+            db.device_can_access_account(dev1.id, acct1)
+                .await
+                .expect("dev1")
+        );
+        assert!(
+            db.device_can_access_account(dev2.id, acct1)
+                .await
+                .expect("dev2")
+        );
         assert!(
             !db.device_can_access_account(pending.id, acct1)
                 .await
@@ -1370,6 +1384,11 @@ mod tests {
                 .expect("auth after")
                 .is_none()
         );
-        assert!(db.device_accounts(dev.id).await.expect("cascaded").is_empty());
+        assert!(
+            db.device_accounts(dev.id)
+                .await
+                .expect("cascaded")
+                .is_empty()
+        );
     }
 }
