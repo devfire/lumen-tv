@@ -226,7 +226,9 @@ pub fn get_varint(fields: &Fields, num: u32) -> Option<u64> {
 }
 
 pub fn get_string(fields: &Fields, num: u32) -> Option<String> {
-    get_len(fields, num).and_then(|raw| String::from_utf8(raw.to_vec()).ok())
+    get_len(fields, num)
+        .and_then(|raw| std::str::from_utf8(raw).ok())
+        .map(ToOwned::to_owned)
 }
 
 pub fn sub_fields(fields: &Fields, num: u32, depth: usize) -> WireResult<Option<Fields>> {

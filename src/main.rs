@@ -46,6 +46,9 @@ enum Command {
     Doctor,
     /// Run the HTTP server (TV API, pairing, image proxy, health probes).
     Serve,
+    /// Probe the running server's `/readyz` endpoint (Docker HEALTHCHECK;
+    /// replaces curl in the runtime image). Exit 0 only on HTTP 200.
+    Healthcheck,
     /// TV device pairing commands.
     Pair {
         #[command(subcommand)]
@@ -138,11 +141,60 @@ fn default_config_path() -> PathBuf {
     PathBuf::from("data").join("config.toml")
 }
 
+/// Synchronous `/readyz` probe for `lumen healthcheck`: no config, secrets,
+/// or async runtime needed. Uses `LUMEN_BIND` if set, else the default bind;
+/// a wildcard bind is probed via loopback.
+fn healthcheck() -> Result<(), lumen_tv::error::AppError> {
+    use std::io::{Read, Write};
+    let bind = std::env::var("LUMEN_BIND")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| lumen_tv::config::DEFAULT_BIND.to_string());
+    let addr: std::net::SocketAddr = bind
+        .parse()
+        .map_err(|e| AppError::config(format!("LUMEN_BIND: {e}")))?;
+    let probe_addr = if addr.ip().is_unspecified() {
+        std::net::SocketAddr::new(
+            if addr.is_ipv4() {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            },
+            addr.port(),
+        )
+    } else {
+        addr
+    };
+    let mut stream = std::net::TcpStream::connect_timeout(&probe_addr, Duration::from_secs(3))
+        .map_err(AppError::Io)?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(AppError::Io)?;
+    stream
+        .write_all(b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .map_err(AppError::Io)?;
+    let mut buf = [0u8; 256];
+    let n = stream.read(&mut buf).map_err(AppError::Io)?;
+    let head = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+    if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
+        Ok(())
+    } else {
+        Err(AppError::config(format!(
+            "healthcheck: /readyz not ready ({})",
+            head.lines().next().unwrap_or("no response")
+        )))
+    }
+}
+
 async fn run() -> Result<(), lumen_tv::error::AppError> {
     let cli = Cli::parse();
+    if matches!(cli.command, Command::Healthcheck) {
+        return healthcheck();
+    }
     let config_path = cli.config.unwrap_or_else(default_config_path);
 
     match cli.command {
+        Command::Healthcheck => healthcheck(),
         Command::Init => {
             // Load TOML alone first so unreadable/corrupt configs fail loudly and
             // transient env overrides (LUMEN_DATA_DIR / LUMEN_BIND) are not
@@ -152,7 +204,7 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 .clone()
                 .unwrap_or_default()
                 .apply_env_and_validate()?;
-            std::fs::create_dir_all(&cfg.data_dir)?;
+            std::fs::create_dir_all(cfg.data_dir())?;
             std::fs::create_dir_all(cfg.cache_dir())?;
 
             if existing.is_none() {
@@ -182,8 +234,8 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             }
 
             let key_path = cfg.secret_key_path();
-            let had_env_key = cfg.secret_key.is_some();
-            let _key = MasterKey::load_or_create(cfg.secret_key.as_ref(), &key_path)?;
+            let had_env_key = cfg.secret_key().is_some();
+            let _key = MasterKey::load_or_create(cfg.secret_key(), &key_path)?;
             if had_env_key {
                 println!("secret key: from LUMEN_SECRET_KEY");
             } else {
@@ -197,16 +249,15 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             println!("database ready: {}", cfg.db_path().display());
             println!(
                 "init OK (bind {}, data dir {})",
-                cfg.server.bind,
-                cfg.data_dir.display()
+                cfg.server().bind,
+                cfg.data_dir().display()
             );
             Ok(())
         }
         Command::Doctor => {
             let cfg = Config::load(&config_path)?;
-            cfg.validate()?;
             // Doctor is strictly read-only and fails closed if the key or DB is absent.
-            let key = MasterKey::load(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
+            let key = MasterKey::load(cfg.secret_key(), &cfg.secret_key_path())?;
             let db = Db::open_read_only(&cfg.db_path()).await?;
             let inspect_res = async {
                 db.ping().await?;
@@ -220,13 +271,13 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             db.close().await;
             let (migrations, counts, verified_credentials, account_rows) = inspect_res?;
             println!("config OK: {}", config_path.display());
-            println!("bind: {}", cfg.server.bind);
+            println!("bind: {}", cfg.server().bind);
             println!(
                 "cache: ttl={}s grace={}s max_bytes={} max_object_bytes={}",
-                cfg.cache.ttl_secs,
-                cfg.cache.grace_secs,
-                cfg.cache.max_bytes,
-                cfg.cache.max_object_bytes
+                cfg.cache().ttl_secs,
+                cfg.cache().grace_secs,
+                cfg.cache().max_bytes,
+                cfg.cache().max_object_bytes
             );
             println!(
                 "db OK: migrations={} accounts={} media_items={} albums={} devices={} cache_entries={} verified_credentials={}",
@@ -264,11 +315,7 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
         }
         Command::Serve => {
             let cfg = Config::load(&config_path)?;
-            cfg.validate()?;
-            let key = Arc::new(MasterKey::load(
-                cfg.secret_key.as_ref(),
-                &cfg.secret_key_path(),
-            )?);
+            let key = Arc::new(MasterKey::load(cfg.secret_key(), &cfg.secret_key_path())?);
             let db = Db::open_existing(&cfg.db_path()).await?;
             let serve_res: Result<(), AppError> = async {
                 db.migrate().await?;
@@ -293,7 +340,7 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 ));
                 let cache_dir = cfg.cache_dir();
                 let cache =
-                    PassThroughCache::try_new(db.clone(), origin, cache_dir, cfg.cache.clone())?;
+                    PassThroughCache::try_new(db.clone(), origin, cache_dir, cfg.cache().clone())?;
                 let syncer = Arc::new(
                     GoogleAccountSyncer::with_auth_cache(
                         db.clone(),
@@ -306,7 +353,7 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 let sync_worker = SyncWorker::new(
                     db.clone(),
                     syncer,
-                    Duration::from_secs(cfg.sync.interval_secs),
+                    Duration::from_secs(cfg.sync().interval_secs),
                 );
                 sync_worker.start_periodic();
                 sync_worker.start_cache_janitor(cache.clone(), DEFAULT_CACHE_GC_INTERVAL);
@@ -321,7 +368,7 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     .with_sync_worker(sync_worker)
                     .with_account_linker(linker)
                     .with_auth_cache(auth_cache);
-                if let Some(admin_pw) = cfg.admin_password.clone() {
+                if let Some(admin_pw) = cfg.admin_password().cloned() {
                     state = state.with_admin_auth(AdminAuth::from_master_key(&key, admin_pw));
                 } else {
                     tracing::warn!(
@@ -329,12 +376,12 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     );
                 }
 
-                let listener = tokio::net::TcpListener::bind(cfg.server.bind).await?;
+                let listener = tokio::net::TcpListener::bind(cfg.server().bind).await?;
                 let local_addr = listener.local_addr()?;
                 tracing::info!(
                     bind = %local_addr,
-                    sync_interval_secs = cfg.sync.interval_secs,
-                    admin_enabled = cfg.admin_password.is_some(),
+                    sync_interval_secs = cfg.sync().interval_secs,
+                    admin_enabled = cfg.admin_password().is_some(),
                     "lumen HTTP server listening"
                 );
 
@@ -342,7 +389,7 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     listener,
                     state,
                     shutdown_signal(),
-                    cfg.server.shutdown_drain_timeout(),
+                    cfg.server().shutdown_drain_timeout(),
                 )
                 .await?;
                 Ok(())
@@ -358,7 +405,6 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                 account_ids,
             } => {
                 let cfg = Config::load(&config_path)?;
-                cfg.validate()?;
                 let db = Db::open_existing(&cfg.db_path()).await?;
                 let res: Result<(), AppError> = async {
                     db.migrate().await?;
@@ -396,7 +442,6 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             }
             PairCommand::List => {
                 let cfg = Config::load(&config_path)?;
-                cfg.validate()?;
                 let db = Db::open_read_only(&cfg.db_path()).await?;
                 let res: Result<(), AppError> = async {
                     let devices = db.list_devices().await?;
@@ -427,7 +472,6 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             }
             PairCommand::Revoke { device_id } => {
                 let cfg = Config::load(&config_path)?;
-                cfg.validate()?;
                 let db = Db::open_existing(&cfg.db_path()).await?;
                 let res: Result<(), AppError> = async {
                     db.migrate().await?;
@@ -453,7 +497,6 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     ));
                 }
                 let cfg = Config::load(&config_path)?;
-                cfg.validate()?;
                 let db = Db::open_existing(&cfg.db_path()).await?;
                 let res: Result<(), AppError> = async {
                     db.migrate().await?;
@@ -492,8 +535,7 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     )
                 })?;
                 let cfg = Config::load(&config_path)?;
-                cfg.validate()?;
-                let key = MasterKey::load(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
+                let key = MasterKey::load(cfg.secret_key(), &cfg.secret_key_path())?;
                 let db = Db::open_existing(&cfg.db_path()).await?;
                 let res: Result<(), AppError> = async {
                     db.migrate().await?;
@@ -518,7 +560,6 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             }
             GoogleCommand::Unlink { account_id } => {
                 let cfg = Config::load(&config_path)?;
-                cfg.validate()?;
                 let db = Db::open_existing(&cfg.db_path()).await?;
                 let res: Result<(), AppError> = async {
                     db.migrate().await?;
@@ -532,7 +573,7 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     // account deletion is already committed, and gc_offline
                     // refuses to race a running `lumen serve` (whose own GC
                     // will reap orphans); a GC failure must not fail unlink.
-                    let gc_note = match gc_offline(&db, &cfg.cache_dir(), &cfg.cache, &SystemClock).await {
+                    let gc_note = match gc_offline(&db, &cfg.cache_dir(), cfg.cache(), &SystemClock).await {
                         Ok(report) => format!(
                             "cache_gc_orphans={} cache_gc_freed_bytes={}",
                             report.orphans_removed, report.bytes_freed
@@ -554,8 +595,7 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
             }
             GoogleCommand::Sync { account_id, resync } => {
                 let cfg = Config::load(&config_path)?;
-                cfg.validate()?;
-                let key = MasterKey::load(cfg.secret_key.as_ref(), &cfg.secret_key_path())?;
+                let key = MasterKey::load(cfg.secret_key(), &cfg.secret_key_path())?;
                 let db = Db::open_existing(&cfg.db_path()).await?;
                 let res: Result<(), AppError> = async {
                     db.migrate().await?;
@@ -646,11 +686,10 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
         Command::Cache { action } => match action {
             CacheCommand::Gc => {
                 let cfg = Config::load(&config_path)?;
-                cfg.validate()?;
                 let db = Db::open_existing(&cfg.db_path()).await?;
                 let res: Result<(), AppError> = async {
                     db.migrate().await?;
-                    let report = gc_offline(&db, &cfg.cache_dir(), &cfg.cache, &SystemClock).await?;
+                    let report = gc_offline(&db, &cfg.cache_dir(), cfg.cache(), &SystemClock).await?;
                     println!(
                         "cache gc OK: expired={} ineligible={} missing_file={} lru_evicted={} orphans={} freed_bytes={} remaining_bytes={}",
                         report.expired_removed,

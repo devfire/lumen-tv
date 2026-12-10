@@ -10,6 +10,7 @@ use sqlx::Row;
 use crate::error::AppResult;
 
 use super::Db;
+use super::media::slideshow_eligible_sql;
 
 /// One album row as stored by sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,8 +51,8 @@ impl Db {
     /// `None` if it does not exist or is not linked to the device.
     pub async fn get_album_for_device(
         &self,
-        device_id: i64,
-        album_id: i64,
+        device_id: super::DeviceId,
+        album_id: super::AlbumId,
     ) -> AppResult<Option<AlbumRecord>> {
         let row = sqlx::query(
             "SELECT a.id, a.account_id, a.provider_key, a.title, a.item_count, \
@@ -61,8 +62,8 @@ impl Db {
                  ON da.account_id = a.account_id AND da.device_id = ? \
              WHERE a.id = ?",
         )
-        .bind(device_id)
-        .bind(album_id)
+        .bind(device_id.get())
+        .bind(album_id.get())
         .fetch_optional(&self.read_pool)
         .await?;
         row.as_ref().map(album_from_row).transpose()
@@ -71,8 +72,11 @@ impl Db {
     /// List all albums visible to `device_id` that have at least one eligible
     /// slideshow photo, ordered by title, each with its eligible deduplicated
     /// photo count and a deterministic cover (lowest representative media id).
-    pub async fn list_albums_for_device(&self, device_id: i64) -> AppResult<Vec<AlbumSummary>> {
-        let rows = sqlx::query(
+    pub async fn list_albums_for_device(
+        &self,
+        device_id: super::DeviceId,
+    ) -> AppResult<Vec<AlbumSummary>> {
+        let rows = sqlx::query(concat!(
             "WITH ranked AS ( \
                  SELECT \
                      m.id, m.account_id, m.collection_key, \
@@ -85,9 +89,12 @@ impl Db {
                              m.id ASC \
                      ) AS rn \
                  FROM media_items m \
+                 INNER JOIN device_accounts da \
+                     ON da.account_id = m.account_id AND da.device_id = ? \
                  WHERE m.collection_key IS NOT NULL \
-                   AND m.kind = 'photo' AND m.is_trashed = 0 \
-                   AND m.is_archived = 0 AND m.is_locked = 0 \
+                   AND ",
+            slideshow_eligible_sql!(),
+            " \
              ) \
              SELECT a.id, a.account_id, a.provider_key, a.title, a.item_count, \
                     a.collection_type, \
@@ -101,9 +108,10 @@ impl Db {
                 AND r.collection_key = a.provider_key AND r.rn = 1 \
              GROUP BY a.id \
              HAVING COUNT(r.id) > 0 \
-             ORDER BY (a.title IS NULL OR a.title = ''), a.title, a.id",
-        )
-        .bind(device_id)
+             ORDER BY (a.title IS NULL OR a.title = ''), a.title, a.id"
+        ))
+        .bind(device_id.get())
+        .bind(device_id.get())
         .fetch_all(&self.read_pool)
         .await?;
         rows.iter()

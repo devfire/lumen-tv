@@ -86,17 +86,17 @@ impl Default for SyncConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub data_dir: PathBuf,
-    pub server: ServerConfig,
-    pub cache: CacheConfig,
-    pub sync: SyncConfig,
+    data_dir: PathBuf,
+    server: ServerConfig,
+    cache: CacheConfig,
+    sync: SyncConfig,
 
     /// Runtime-only secrets (env). Skipped by serde so they can't be written
     /// to the config file by accident.
     #[serde(skip)]
-    pub secret_key: Option<SecretText>,
+    secret_key: Option<SecretText>,
     #[serde(skip)]
-    pub admin_password: Option<SecretText>,
+    admin_password: Option<SecretText>,
 }
 
 impl Default for Config {
@@ -113,6 +113,30 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn server(&self) -> &ServerConfig {
+        &self.server
+    }
+
+    pub fn cache(&self) -> &CacheConfig {
+        &self.cache
+    }
+
+    pub fn sync(&self) -> &SyncConfig {
+        &self.sync
+    }
+
+    pub fn secret_key(&self) -> Option<&SecretText> {
+        self.secret_key.as_ref()
+    }
+
+    pub fn admin_password(&self) -> Option<&SecretText> {
+        self.admin_password.as_ref()
+    }
+
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("lumen.db")
     }
@@ -131,8 +155,9 @@ impl Config {
     pub fn load_file(config_path: &Path) -> Result<Option<Self>, AppError> {
         match std::fs::read_to_string(config_path) {
             Ok(raw) => {
-                let cfg = toml::from_str(&raw)
+                let cfg: Self = toml::from_str(&raw)
                     .map_err(|e| AppError::config(format!("{}: {e}", config_path.display())))?;
+                cfg.validate()?;
                 Ok(Some(cfg))
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -180,7 +205,7 @@ impl Config {
         Ok(())
     }
 
-    pub fn validate(&self) -> Result<(), AppError> {
+    fn validate(&self) -> Result<(), AppError> {
         if self.server.bind.port() == 0 {
             return Err(AppError::config("server.bind port must not be 0"));
         }

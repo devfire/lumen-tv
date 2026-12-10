@@ -18,6 +18,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hmac::{Hmac, Mac};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -160,7 +161,7 @@ impl MasterKey {
         Ok(out)
     }
 
-    pub fn decrypt(&self, blob: &[u8], aad: &[u8]) -> Result<Vec<u8>, AppError> {
+    pub fn decrypt(&self, blob: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>, AppError> {
         let Some((&version, rest)) = blob.split_first() else {
             return Err(AppError::Crypto("empty ciphertext"));
         };
@@ -174,9 +175,11 @@ impl MasterKey {
         let nonce: [u8; NONCE_LEN] = nonce
             .try_into()
             .map_err(|_| AppError::Crypto("invalid nonce length"))?;
-        self.cipher()?
+        let plain = self
+            .cipher()?
             .decrypt(&Nonce::from(nonce), Payload { msg: ct, aad })
-            .map_err(|_| AppError::Crypto("decryption failed (wrong key or AAD)"))
+            .map_err(|_| AppError::Crypto("decryption failed (wrong key or AAD)"))?;
+        Ok(Zeroizing::new(plain))
     }
 
     /// Derive an independent 32-byte HMAC-SHA256 subkey bound to `context`
@@ -184,16 +187,24 @@ impl MasterKey {
     pub fn derive_hmac_key(&self, context: &[u8]) -> HmacKey {
         let mut mac = match HmacSha256::new_from_slice(self.0.expose_secret()) {
             Ok(m) => m,
-            // HMAC-SHA256 accepts keys of any length; this branch is unreachable.
+            // HMAC-SHA256 accepts keys of any length; this branch is
+            // unreachable. Keep domain separation if it is ever reached:
+            // hash master key together with `context`, never alone.
             Err(_) => {
-                let fallback = Sha256::digest(self.0.expose_secret());
-                let raw: [u8; KEY_LEN] = fallback.into();
-                return HmacKey(SecretBox::new(Box::new(raw)));
+                let mut hasher = Sha256::new();
+                hasher.update(self.0.expose_secret());
+                hasher.update(context);
+                let derived = Zeroizing::new(<[u8; KEY_LEN]>::from(hasher.finalize()));
+                return HmacKey(SecretBox::init_with_mut(|bytes: &mut [u8; KEY_LEN]| {
+                    bytes.copy_from_slice(&*derived);
+                }));
             }
         };
         mac.update(context);
-        let derived: [u8; KEY_LEN] = mac.finalize().into_bytes().into();
-        HmacKey(SecretBox::new(Box::new(derived)))
+        let derived = Zeroizing::new(<[u8; KEY_LEN]>::from(mac.finalize().into_bytes()));
+        HmacKey(SecretBox::init_with_mut(|bytes: &mut [u8; KEY_LEN]| {
+            bytes.copy_from_slice(&*derived);
+        }))
     }
 
     /// Load the master key from `LUMEN_SECRET_KEY` if configured, else from the
@@ -305,7 +316,7 @@ where
         let mut attempt = 0u8;
         loop {
             let suffix = random_token(16)?;
-            let candidate = dir.join(format!(".{file_name}.{suffix}.tmp"));
+            let candidate = dir.join(format!(".{file_name}.{}.tmp", suffix.expose()));
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]
@@ -391,17 +402,23 @@ fn write_secret_file_direct(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, A
 }
 
 /// Random URL-safe token with `nbytes` of entropy (device tokens, codes).
-pub fn random_token(nbytes: usize) -> Result<String, AppError> {
+/// Returned as [`SecretText`] so the raw token is zeroized on drop.
+pub fn random_token(nbytes: usize) -> Result<SecretText, AppError> {
     let mut buf = vec![0u8; nbytes];
     getrandom::fill(&mut buf).map_err(|_| AppError::Crypto("rng failure"))?;
     let buf = SecretBox::new(Box::new(buf));
-    Ok(URL_SAFE_NO_PAD.encode(buf.expose_secret()))
+    Ok(SecretText::new(URL_SAFE_NO_PAD.encode(buf.expose_secret())))
 }
 
 /// SHA-256 hex digest — how device tokens and pairing codes are stored.
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push(char::from_digit(u32::from(b >> 4), 16).unwrap_or('0'));
+        out.push(char::from_digit(u32::from(b & 0x0f), 16).unwrap_or('0'));
+    }
+    out
 }
 
 /// Returns `true` if `s` is a valid 64-character lowercase hexadecimal SHA-256 digest.
@@ -476,7 +493,7 @@ mod tests {
             .expect("encrypt");
         assert_eq!(blob.first(), Some(&KEY_VERSION));
         let pt = key.decrypt(&blob, b"7|google").expect("decrypt");
-        assert_eq!(pt, b"master-token-value");
+        assert_eq!(&*pt, b"master-token-value");
     }
 
     #[test]

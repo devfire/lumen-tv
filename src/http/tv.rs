@@ -139,7 +139,7 @@ async fn resolve_album(
         None => Ok(None),
         Some(id) => state
             .db
-            .get_album_for_device(device_id, id)
+            .get_album_for_device(crate::db::DeviceId(device_id), crate::db::AlbumId(id))
             .await?
             .map(Some)
             .ok_or(AppError::NotFound),
@@ -151,7 +151,10 @@ pub async fn get_albums(
     State(state): State<AppState>,
     DeviceAuth(device): DeviceAuth,
 ) -> AppResult<Json<AlbumsResponse>> {
-    let summaries = state.db.list_albums_for_device(device.id).await?;
+    let summaries = state
+        .db
+        .list_albums_for_device(crate::db::DeviceId(device.id))
+        .await?;
     let albums = summaries
         .into_iter()
         .map(|s| AlbumDto {
@@ -327,7 +330,10 @@ pub async fn get_media_image(
     }
     if !state
         .db
-        .device_can_access_account(device.id, record.account_id)
+        .device_can_access_account(
+            crate::db::DeviceId(device.id),
+            crate::db::AccountId(record.account_id),
+        )
         .await?
     {
         return Err(AppError::NotFound);

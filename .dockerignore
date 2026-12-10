@@ -18,3 +18,7 @@ skills/
 # Integration test sources are not needed to build the release binary
 # (tests/fixtures/*.bin ARE required via include_bytes! in src/providers/google/api.rs)
 tests/*.rs
+
+# Local agent tooling
+/.serena
+/.claude

@@ -239,13 +239,18 @@ impl AdminAuth {
         let csrf_raw = random_token(32)?;
         let ttl = i64::try_from(self.session_ttl_secs).unwrap_or(i64::MAX);
         let exp = now_secs.saturating_add(ttl);
-        let payload = format!("{SESSION_VERSION}.{epoch}.{now_secs}.{exp}.{csrf_raw}");
-        let tag = self.signing_key.sign(payload.as_bytes())?;
+        // `payload` and `cookie_value` embed the raw CSRF token; hold them
+        // in SecretText so their buffers are zeroized on drop.
+        let payload = SecretText::new(format!(
+            "{SESSION_VERSION}.{epoch}.{now_secs}.{exp}.{}",
+            csrf_raw.expose()
+        ));
+        let tag = self.signing_key.sign(payload.expose().as_bytes())?;
         let tag_b64 = URL_SAFE_NO_PAD.encode(tag);
-        let cookie_value = format!("{payload}.{tag_b64}");
+        let cookie_value = SecretText::new(format!("{}.{tag_b64}", payload.expose()));
         Ok(IssuedSession {
-            cookie_value: SecretText::new(cookie_value),
-            csrf_token: SecretText::new(csrf_raw),
+            cookie_value,
+            csrf_token: csrf_raw,
             max_age_secs: self.session_ttl_secs,
         })
     }

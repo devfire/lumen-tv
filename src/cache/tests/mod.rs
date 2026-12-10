@@ -1,7 +1,7 @@
 //! Shared fixtures and test-module declarations for cache tests.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -16,8 +16,8 @@ use crate::providers::{FetchMeta, ImageOrigin, ProviderKind};
 use super::gc::{gc_impl, gc_with_snapshot, scan_cache_files};
 use super::paths::{rel_path_for_object, representation_etag, resolve_entry_path};
 use super::{
-    CacheError, CacheLock, CacheStatus, Clock, OFFLINE_ORPHAN_GRACE, PassThroughCache,
-    TMP_DIR_NAME, cache_key, gc_offline,
+    CacheError, CacheLock, CacheStatus, OFFLINE_ORPHAN_GRACE, PassThroughCache, TMP_DIR_NAME,
+    cache_key, gc_offline,
 };
 use crate::providers::{MediaRef, OriginError, SizeBucket};
 
@@ -26,46 +26,7 @@ mod fetch;
 mod maintenance;
 
 /// Per-test unique temporary directory that cleans up on drop.
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new(label: &str) -> Self {
-        let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw).expect("rng");
-        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("lumen-cache-test-{label}-{hex}"));
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.0));
-    }
-}
-
-struct ManualClock(AtomicI64);
-
-impl ManualClock {
-    fn new(start_ms: i64) -> Self {
-        Self(AtomicI64::new(start_ms))
-    }
-
-    fn advance_secs(&self, secs: i64) {
-        self.0.fetch_add(secs * 1000, Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+use crate::test_support::{ManualClock, TestDir};
 
 enum ScriptedResponse {
     Image {

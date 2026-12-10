@@ -120,7 +120,9 @@ impl Account {
             .as_deref()
             .ok_or(AppError::Crypto("account has no stored secret"))?;
         let plain = key.decrypt(blob, &account_aad(self.id, self.provider))?;
-        let text = String::from_utf8(plain)
+        // Borrow as UTF-8 first so `plain` (Zeroizing) is zeroized on drop
+        // on both success and error paths; never move it into String::from_utf8.
+        let text = std::str::from_utf8(&plain)
             .map_err(|_| AppError::Crypto("stored secret is not valid UTF-8"))?;
         Ok(SecretText::new(text))
     }

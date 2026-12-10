@@ -195,7 +195,7 @@ impl Db {
         let user_code = generate_user_code()?;
         let normalized_user = normalize_user_code(&user_code)
             .ok_or(AppError::Crypto("generated invalid user code"))?;
-        let device_code_hash = sha256_hex(device_code_raw.as_bytes());
+        let device_code_hash = sha256_hex(device_code_raw.expose().as_bytes());
         let user_code_hash = sha256_hex(normalized_user.as_bytes());
         let expires_at = now_ms.saturating_add(ttl_ms);
 
@@ -241,7 +241,7 @@ impl Db {
         tx.commit().await?;
 
         Ok(StartedPairing {
-            device_code: SecretText::new(device_code_raw),
+            device_code: device_code_raw,
             user_code,
             expires_at,
         })
@@ -312,7 +312,7 @@ impl Db {
         let name = sanitize_device_name(device_name);
         // Unclaimable sentinel hash until the TV claims its real token via
         // `poll_pairing` (never matches any 64-hex SHA-256 digest).
-        let placeholder_hash = format!("{PENDING_TOKEN_PREFIX}{}", random_token(32)?);
+        let placeholder_hash = format!("{PENDING_TOKEN_PREFIX}{}", random_token(32)?.expose());
 
         let device_id = sqlx::query(
             "INSERT INTO devices (name, token_hash, slideshow_seed, created_at) \
@@ -421,7 +421,7 @@ impl Db {
         let device_name: String = device_row.try_get("name")?;
 
         let device_token_raw = random_token(32)?;
-        let token_hash = sha256_hex(device_token_raw.as_bytes());
+        let token_hash = sha256_hex(device_token_raw.expose().as_bytes());
         sqlx::query("UPDATE devices SET token_hash = ?, last_seen = ? WHERE id = ?")
             .bind(&token_hash)
             .bind(now_ms)
@@ -438,7 +438,7 @@ impl Db {
         Ok(PollOutcome::Approved {
             device_id,
             device_name,
-            device_token: SecretText::new(device_token_raw),
+            device_token: device_token_raw,
         })
     }
 
@@ -465,7 +465,7 @@ impl Db {
         slideshow_seed: u64,
     ) -> AppResult<(Device, SecretText)> {
         let token_raw = random_token(32)?;
-        let token_hash = sha256_hex(token_raw.as_bytes());
+        let token_hash = sha256_hex(token_raw.expose().as_bytes());
         let clean_name = sanitize_device_name(name);
 
         let mut tx = self.begin_immediate().await?;
@@ -492,7 +492,7 @@ impl Db {
                 created_at: now_ms,
                 last_seen: None,
             },
-            SecretText::new(token_raw),
+            token_raw,
         ))
     }
 

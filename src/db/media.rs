@@ -47,6 +47,7 @@ macro_rules! slideshow_eligible_sql {
         "m.kind = 'photo' AND m.is_trashed = 0 AND m.is_archived = 0 AND m.is_locked = 0"
     };
 }
+pub(crate) use slideshow_eligible_sql;
 
 impl MediaRecord {
     /// Whether this media item is eligible for slideshow playback and image

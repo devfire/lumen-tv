@@ -198,19 +198,27 @@ fn parse_media_item_at(raw: &[u8], depth: usize) -> WireResult<MediaItem> {
 fn extract_dedup_key(details: &Fields, depth: usize, media_key: &str) -> Option<String> {
     let child_depth = depth.saturating_add(1);
     if let Some(container) = opt_sub_fields(details, 21, child_depth, media_key) {
-        let mut candidates: Vec<(u32, String)> = container
+        // Field numbers starting with '1' are 1, 10..=19, 100.. etc.; check
+        // the leading decimal digit without allocating a String per field.
+        // Empty strings are filtered before picking the lowest field number
+        // so an empty low field cannot shadow a non-empty higher one.
+        let best = container
             .iter()
-            .filter(|(n, _)| n.to_string().starts_with('1'))
+            .filter(|(n, _)| {
+                let mut m = *n;
+                while m >= 10 {
+                    m /= 10;
+                }
+                m == 1
+            })
             .filter_map(|(n, v)| match v {
-                Wire::Len(raw) => String::from_utf8(raw.clone()).ok().map(|s| (*n, s)),
+                Wire::Len(raw) => std::str::from_utf8(raw).ok().map(|s| (*n, s)),
                 Wire::Varint(_) | Wire::Fixed64(_) | Wire::Fixed32(_) => None,
             })
-            .collect();
-        candidates.sort_by_key(|(n, _)| *n);
-        if let Some((_, s)) = candidates.into_iter().next()
-            && !s.is_empty()
-        {
-            return Some(s);
+            .filter(|(_, s)| !s.is_empty())
+            .min_by_key(|(n, _)| *n);
+        if let Some((_, s)) = best {
+            return Some(s.to_owned());
         }
     }
     if let Some(hash_msg) = opt_sub_fields(details, 13, child_depth, media_key)

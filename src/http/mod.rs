@@ -42,8 +42,15 @@ use self::web::{AccountLinker, AdminAuth, AdminLoginRateLimiter};
 const MAX_BEARER_TOKEN_LEN: usize = 256;
 const MAX_PAIR_REQUEST_BYTES: usize = 4096;
 
+/// Shared server state. Cloning `AppState` is one `Arc` clone (advanced
+/// patterns: single shared ownership), not 8 field clones per request.
+/// Fields are accessed via `Deref` to [`AppStateInner`].
 #[derive(Clone)]
 pub struct AppState {
+    inner: Arc<AppStateInner>,
+}
+
+pub struct AppStateInner {
     pub db: Db,
     pub cache: PassThroughCache,
     pub clock: Arc<dyn Clock>,
@@ -56,20 +63,29 @@ pub struct AppState {
     draining: Arc<AtomicBool>,
 }
 
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
 impl AppState {
     pub fn new(db: Db, cache: PassThroughCache) -> Self {
         let clock = cache.clock();
         Self {
-            db,
-            cache,
-            clock,
-            pair_limiter: PairingRateLimiter::default(),
-            admin_auth: None,
-            admin_login_limiter: AdminLoginRateLimiter::default(),
-            sync_worker: None,
-            account_linker: None,
-            auth_cache: None,
-            draining: Arc::new(AtomicBool::new(false)),
+            inner: Arc::new(AppStateInner {
+                db,
+                cache,
+                clock,
+                pair_limiter: PairingRateLimiter::default(),
+                admin_auth: None,
+                admin_login_limiter: AdminLoginRateLimiter::default(),
+                sync_worker: None,
+                account_linker: None,
+                auth_cache: None,
+                draining: Arc::new(AtomicBool::new(false)),
+            }),
         }
     }
 
@@ -78,31 +94,32 @@ impl AppState {
         self
     }
 
-    pub fn with_admin_auth(mut self, admin_auth: AdminAuth) -> Self {
-        self.admin_auth = Some(admin_auth);
-        self
+    pub fn with_pair_limiter(self, limiter: PairingRateLimiter) -> Self {
+        self.with_mut(|i| i.pair_limiter = limiter)
     }
 
-    pub fn with_admin_login_limiter(mut self, limiter: AdminLoginRateLimiter) -> Self {
-        self.admin_login_limiter = limiter;
-        self
+    pub fn with_admin_auth(self, admin_auth: AdminAuth) -> Self {
+        self.with_mut(|i| i.admin_auth = Some(admin_auth))
     }
 
-    pub fn with_sync_worker(mut self, worker: SyncWorker) -> Self {
-        self.sync_worker = Some(worker);
-        self
+    pub fn with_admin_login_limiter(self, limiter: AdminLoginRateLimiter) -> Self {
+        self.with_mut(|i| i.admin_login_limiter = limiter)
     }
 
-    pub fn with_account_linker(mut self, linker: Arc<dyn AccountLinker>) -> Self {
-        self.account_linker = Some(linker);
-        self
+    pub fn with_sync_worker(self, worker: SyncWorker) -> Self {
+        self.with_mut(|i| i.sync_worker = Some(worker))
     }
 
-    pub fn with_auth_cache(mut self, auth_cache: Arc<GoogleAuthCache>) -> Self {
-        self.auth_cache = Some(auth_cache);
-        self
+    pub fn with_account_linker(self, linker: Arc<dyn AccountLinker>) -> Self {
+        self.with_mut(|i| i.account_linker = Some(linker))
     }
 
+    pub fn with_auth_cache(self, auth_cache: Arc<GoogleAuthCache>) -> Self {
+        self.with_mut(|i| i.auth_cache = Some(auth_cache))
+    }
+}
+
+impl AppStateInner {
     /// Flip readiness to failing and signal background cache + sync workers to
     /// stop accepting new work before draining in-flight tasks on shutdown
     /// (`rust-resilient-services` #8).

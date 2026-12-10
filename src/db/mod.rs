@@ -33,6 +33,30 @@ pub mod devices;
 pub mod media;
 pub mod sync;
 
+/// Typed row IDs (defensive #15): prevents swapping adjacent `device_id` /
+/// `account_id` / `album_id` arguments at call sites.
+macro_rules! id_newtype {
+    ($name:ident) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(pub i64);
+        impl $name {
+            #[must_use]
+            pub fn get(self) -> i64 {
+                self.0
+            }
+        }
+        impl From<i64> for $name {
+            fn from(v: i64) -> Self {
+                Self(v)
+            }
+        }
+    };
+}
+id_newtype!(AccountId);
+id_newtype!(DeviceId);
+id_newtype!(MediaId);
+id_newtype!(AlbumId);
+
 /// Current UTC wall-clock time in milliseconds since Unix epoch.
 pub fn now_ms() -> i64 {
     SystemTime::now()
