@@ -789,7 +789,7 @@ mod tests {
 
         // Album-scoped navigation caches separately.
         let album = db
-            .get_album_for_device(device.id, album_id)
+            .get_album_for_device(crate::db::DeviceId(device.id), crate::db::AlbumId(album_id))
             .await
             .expect("get album")
             .expect("album");

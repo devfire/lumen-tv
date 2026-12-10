@@ -3,34 +3,14 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::Db;
 
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new(label: &str) -> Self {
-        let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw).expect("rng");
-        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("lumen-cli-test-{label}-{hex}"));
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.0));
-    }
-}
+mod common;
+use common::TestDir;
 
 fn lumen_cmd(config_path: &Path, data_dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_lumen"));
@@ -269,8 +249,8 @@ fn init_does_not_persist_env_overrides_into_config_toml() {
         .expect("parse generated config.toml")
         .expect("config.toml must exist");
     let defaults = lumen_tv::config::Config::default();
-    assert_eq!(written.data_dir, defaults.data_dir);
-    assert_eq!(written.server.bind, defaults.server.bind);
+    assert_eq!(written.data_dir(), defaults.data_dir());
+    assert_eq!(written.server().bind, defaults.server().bind);
 }
 
 #[cfg(unix)]

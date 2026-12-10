@@ -207,7 +207,10 @@ mod tests {
         let _video = insert_copy(&db, account, "k4", "D3", Some("ALB1"), "video").await;
         let _library = insert_copy(&db, account, "k5", "D4", Some("HOME"), "photo").await;
 
-        let summaries = db.list_albums_for_device(device_id).await.expect("list");
+        let summaries = db
+            .list_albums_for_device(crate::db::DeviceId(device_id))
+            .await
+            .expect("list");
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].album.id, tokyo);
         assert_eq!(summaries[0].album.title.as_deref(), Some("Tokyo"));
@@ -215,7 +218,7 @@ mod tests {
         assert_eq!(summaries[0].cover_media_id, Some(winner));
 
         let album = db
-            .get_album_for_device(device_id, tokyo)
+            .get_album_for_device(crate::db::DeviceId(device_id), crate::db::AlbumId(tokyo))
             .await
             .expect("get")
             .expect("visible album");
@@ -234,10 +237,13 @@ mod tests {
                 .await
                 .expect("hidden id");
         assert!(
-            db.get_album_for_device(device_id, hidden_id)
-                .await
-                .expect("get hidden")
-                .is_none()
+            db.get_album_for_device(
+                crate::db::DeviceId(device_id),
+                crate::db::AlbumId(hidden_id)
+            )
+            .await
+            .expect("get hidden")
+            .is_none()
         );
     }
 
@@ -259,7 +265,10 @@ mod tests {
             .await
             .expect("trash");
 
-        let summaries = db.list_albums_for_device(device_id).await.expect("list");
+        let summaries = db
+            .list_albums_for_device(crate::db::DeviceId(device_id))
+            .await
+            .expect("list");
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].album.id, visible);
         assert_eq!(summaries[0].eligible_count, 1);

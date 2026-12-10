@@ -271,28 +271,7 @@ mod tests {
         assert!(cfg.validate().is_err());
     }
 
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new(label: &str) -> Self {
-            let mut raw = [0u8; 8];
-            getrandom::fill(&mut raw).expect("rng");
-            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-            let path = std::env::temp_dir().join(format!("lumen-config-test-{label}-{hex}"));
-            std::fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            drop(std::fs::remove_dir_all(&self.0));
-        }
-    }
+    use crate::test_support::TestDir;
 
     #[test]
     fn load_file_returns_none_for_missing_file_and_errors_on_non_notfound_io() {

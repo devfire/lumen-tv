@@ -570,14 +570,14 @@ impl Db {
     /// True if `account_id` is linked to `device_id`.
     pub async fn device_can_access_account(
         &self,
-        device_id: i64,
-        account_id: i64,
+        device_id: super::DeviceId,
+        account_id: super::AccountId,
     ) -> AppResult<bool> {
         let exists: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM device_accounts WHERE device_id = ? AND account_id = ?",
         )
-        .bind(device_id)
-        .bind(account_id)
+        .bind(device_id.get())
+        .bind(account_id.get())
         .fetch_optional(&self.read_pool)
         .await?;
         Ok(exists.is_some())
@@ -833,9 +833,12 @@ mod tests {
         assert_eq!(authed.id, device.id);
         assert_eq!(authed.slideshow_seed, device.slideshow_seed);
         assert!(
-            db.device_can_access_account(authed.id, acct)
-                .await
-                .expect("access")
+            db.device_can_access_account(
+                crate::db::DeviceId(authed.id),
+                crate::db::AccountId(acct)
+            )
+            .await
+            .expect("access")
         );
     }
 
@@ -1333,19 +1336,22 @@ mod tests {
             .expect("link all");
         assert_eq!(added, 1);
         assert!(
-            db.device_can_access_account(dev1.id, acct1)
+            db.device_can_access_account(crate::db::DeviceId(dev1.id), crate::db::AccountId(acct1))
                 .await
                 .expect("dev1")
         );
         assert!(
-            db.device_can_access_account(dev2.id, acct1)
+            db.device_can_access_account(crate::db::DeviceId(dev2.id), crate::db::AccountId(acct1))
                 .await
                 .expect("dev2")
         );
         assert!(
-            !db.device_can_access_account(pending.id, acct1)
-                .await
-                .expect("pending")
+            !db.device_can_access_account(
+                crate::db::DeviceId(pending.id),
+                crate::db::AccountId(acct1)
+            )
+            .await
+            .expect("pending")
         );
 
         // Idempotent second call adds 0 rows.

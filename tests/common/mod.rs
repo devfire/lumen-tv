@@ -21,8 +21,10 @@ impl TestDir {
 }
 
 /// Deterministic manually-advanced clock for tests.
+#[allow(dead_code)]
 pub struct ManualClock(AtomicI64);
 
+#[allow(dead_code)]
 impl ManualClock {
     pub fn new(start_ms: i64) -> Self {
         Self(AtomicI64::new(start_ms))

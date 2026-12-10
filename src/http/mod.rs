@@ -50,6 +50,7 @@ pub struct AppState {
     inner: Arc<AppStateInner>,
 }
 
+#[derive(Clone)]
 pub struct AppStateInner {
     pub db: Db,
     pub cache: PassThroughCache,
@@ -89,8 +90,17 @@ impl AppState {
         }
     }
 
-    pub fn with_pair_limiter(mut self, limiter: PairingRateLimiter) -> Self {
-        self.pair_limiter = limiter;
+    fn with_mut(mut self, f: impl FnOnce(&mut AppStateInner)) -> Self {
+        // Builders normally run at the composition root before sharing;
+        // if the state was already cloned, fall back to cloning the inner
+        // (builder-time only, never on the request path).
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            f(inner);
+        } else {
+            let mut cloned = (*self.inner).clone();
+            f(&mut cloned);
+            self.inner = Arc::new(cloned);
+        }
         self
     }
 

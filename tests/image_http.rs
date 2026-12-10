@@ -6,8 +6,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,7 +17,7 @@ use axum::http::header::{
     X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{Request, StatusCode};
-use lumen_tv::cache::{Clock, PassThroughCache, cache_key};
+use lumen_tv::cache::{PassThroughCache, cache_key};
 use lumen_tv::config::CacheConfig;
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::Db;
@@ -35,46 +34,8 @@ use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new(label: &str) -> Self {
-        let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw).expect("rng");
-        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("lumen-http-test-{label}-{hex}"));
-        std::fs::create_dir_all(&path).expect("mkdir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.0));
-    }
-}
-
-struct ManualClock(AtomicI64);
-
-impl ManualClock {
-    fn new(start_ms: i64) -> Self {
-        Self(AtomicI64::new(start_ms))
-    }
-
-    fn advance_secs(&self, secs: i64) {
-        self.0.fetch_add(secs * 1000, Ordering::SeqCst);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+mod common;
+use common::{ManualClock, TestDir};
 
 enum FakeReply {
     Bytes {

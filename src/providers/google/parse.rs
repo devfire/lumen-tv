@@ -457,6 +457,22 @@ mod tests {
     }
 
     #[test]
+    fn dedup_empty_low_field_does_not_shadow_nonempty_higher_field() {
+        // Field 1 (starts with 1) is empty; field 12 must win instead of
+        // the empty value shadowing it.
+        let container = msg(vec![
+            len_field(1, Vec::new()),
+            len_field(12, b"DEDUP12".to_vec()),
+        ]);
+        let details = msg(vec![len_field(21, container)]);
+        let fields = parse_fields(&details).expect("fields");
+        assert_eq!(
+            extract_dedup_key(&fields, 0, "KEY").as_deref(),
+            Some("DEDUP12")
+        );
+    }
+
+    #[test]
     fn malformed_optional_fields_do_not_drop_media_item() {
         // b"hello" triggers UnsupportedWireType(4) because 'l' (0x6c) has wire type 4.
         let bad_submsg = b"hello".to_vec();

@@ -37,7 +37,7 @@ RUN find src migrations templates tests/fixtures -type f -exec touch {} + && \
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates curl && \
+    apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --gid 10001 --system lumen && \
     useradd --uid 10001 --gid lumen --system --home-dir /data --no-create-home --shell /usr/sbin/nologin lumen && \
@@ -58,7 +58,7 @@ USER lumen:lumen
 WORKDIR /data
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8080/readyz >/dev/null || exit 1
+    CMD ["/usr/local/bin/lumen", "healthcheck"]
 
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/lumen"]

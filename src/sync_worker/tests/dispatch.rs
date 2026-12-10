@@ -104,8 +104,8 @@ async fn queued_syncs_cancel_cleanly_on_shutdown_without_invoking_syncer() {
 #[tokio::test]
 async fn dropping_worker_without_shutdown_breaks_scheduler_and_janitor_cycles() {
     let (db, _ids) = seed_db(1).await;
-    let cache_dir =
-        std::env::temp_dir().join(format!("lumen-sync-worker-drop-{}", std::process::id()));
+    let cache_dir_guard = tempfile::tempdir().expect("temp cache dir");
+    let cache_dir = cache_dir_guard.path().to_path_buf();
     let cache = PassThroughCache::new(
         db.clone(),
         Arc::new(NoopOrigin),
