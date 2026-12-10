@@ -527,9 +527,24 @@ async fn run() -> Result<(), lumen_tv::error::AppError> {
                     };
                     let purged =
                         purge_cache_files(&cfg.cache_dir(), &deleted.purged_cache_files).await;
+                    // Mirror the web unlink path: run cache GC so orphaned
+                    // files are reaped promptly. Best-effort only — the
+                    // account deletion is already committed, and gc_offline
+                    // refuses to race a running `lumen serve` (whose own GC
+                    // will reap orphans); a GC failure must not fail unlink.
+                    let gc_note = match gc_offline(&db, &cfg.cache_dir(), &cfg.cache, &SystemClock).await {
+                        Ok(report) => format!(
+                            "cache_gc_orphans={} cache_gc_freed_bytes={}",
+                            report.orphans_removed, report.bytes_freed
+                        ),
+                        Err(err) => {
+                            eprintln!("warning: cache gc after unlink failed: {err}");
+                            "cache_gc=skipped".to_string()
+                        }
+                    };
                     let email = deleted.email.as_deref().unwrap_or("?");
                     println!(
-                        "unlinked Google account: {email} (account id {account_id}, purged_cache_files={purged})"
+                        "unlinked Google account: {email} (account id {account_id}, purged_cache_files={purged}, {gc_note})"
                     );
                     Ok(())
                 }

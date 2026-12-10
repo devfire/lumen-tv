@@ -696,6 +696,12 @@ async fn cli_pair_list_set_accounts_revoke_and_google_unlink_lifecycle() {
     let unlink_out = String::from_utf8_lossy(&unlink.stdout);
     assert!(unlink_out.contains("one@example.com"));
     assert!(unlink_out.contains("purged_cache_files=1"));
+    // CLI unlink must also trigger cache GC (like the web unlink path) so
+    // orphaned cache files are reaped promptly, not only row-listed files.
+    assert!(
+        unlink_out.contains("cache_gc_orphans="),
+        "unlink must report cache GC outcome: {unlink_out}"
+    );
     assert!(
         !full_cache_file.exists(),
         "cache file must be purged on unlink"
