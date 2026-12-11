@@ -1,0 +1,199 @@
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::error::AppError;
+
+use super::super::RetryPolicy;
+use super::{FUTURE_EXPIRY, fast_policy, minimal_library_page_bytes, mount_bearer, setup_api};
+
+#[tokio::test]
+async fn post_library_retries_transient_503_and_401_without_reminting() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/bearer"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(format!("Auth=stale-tok\nExpiry={FUTURE_EXPIRY}\n")),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/bearer"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(format!("Auth=fresh-tok\nExpiry={FUTURE_EXPIRY}\n")),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/library"))
+        .and(header("authorization", "Bearer stale-tok"))
+        .respond_with(ResponseTemplate::new(401))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/library"))
+        .and(header("authorization", "Bearer fresh-tok"))
+        .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/library"))
+        .and(header("authorization", "Bearer fresh-tok"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(minimal_library_page_bytes("sync-ok")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (api, auth) = setup_api(&server, fast_policy()).await;
+    let cancel = CancellationToken::new();
+    let page = api
+        .library_state(&auth, "", &cancel)
+        .await
+        .expect("library_state should succeed after 401 -> 503 -> 200");
+    assert_eq!(page.sync_token, "sync-ok");
+
+    let bearer_calls = server
+        .received_requests()
+        .await
+        .expect("recorded requests")
+        .into_iter()
+        .filter(|r| r.url.path() == "/bearer")
+        .count();
+    assert_eq!(bearer_calls, 2);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn post_library_retries_per_attempt_timeout_and_does_not_retry_400() {
+    let server = MockServer::start().await;
+    mount_bearer(&server, "tok", 1).await;
+
+    // First call: attempt 0 hangs past per_attempt_timeout, attempt 1 succeeds.
+    Mock::given(method("POST"))
+        .and(path("/library"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(minimal_library_page_bytes("too-slow"))
+                .set_delay(Duration::from_millis(400)),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/library"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(minimal_library_page_bytes("fast-ok")),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Second call: non-retryable 400 fails immediately without retry.
+    Mock::given(method("POST"))
+        .and(path("/library"))
+        .respond_with(ResponseTemplate::new(400))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let policy = RetryPolicy {
+        max_attempts: 3,
+        base_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(5),
+        per_attempt_timeout: Duration::from_millis(100),
+        overall_deadline: Duration::from_secs(5),
+        use_jitter: false,
+    };
+    let (api, auth) = setup_api(&server, policy).await;
+    let cancel = CancellationToken::new();
+    let page = api
+        .library_state(&auth, "", &cancel)
+        .await
+        .expect("retry after timeout should succeed");
+    assert_eq!(page.sync_token, "fast-ok");
+
+    let err = api
+        .library_state(&auth, "", &cancel)
+        .await
+        .expect_err("400 must not be retried");
+    assert!(matches!(err, AppError::Upstream(_)), "{err:?}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn post_library_maps_400_and_410_with_token_to_sync_token_rejected() {
+    let server = MockServer::start().await;
+    mount_bearer(&server, "tok", 1).await;
+
+    Mock::given(method("POST"))
+        .and(path("/library"))
+        .respond_with(ResponseTemplate::new(400))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/library"))
+        .respond_with(ResponseTemplate::new(410))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/library"))
+        .respond_with(ResponseTemplate::new(400))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (api, auth) = setup_api(&server, fast_policy()).await;
+    let cancel = CancellationToken::new();
+
+    // Non-empty sync_token + 400 -> SyncTokenRejected.
+    let err = api
+        .library_state(&auth, "STALE_SYNC", &cancel)
+        .await
+        .expect_err("stale sync token must fail");
+    assert!(
+        matches!(err, AppError::SyncTokenRejected(_)),
+        "expected SyncTokenRejected, got {err:?}"
+    );
+
+    // Non-empty resume_token + 410 -> SyncTokenRejected.
+    let err = api
+        .library_page_init(&auth, "STALE_RESUME", &cancel)
+        .await
+        .expect_err("stale resume token must fail");
+    assert!(
+        matches!(err, AppError::SyncTokenRejected(_)),
+        "expected SyncTokenRejected, got {err:?}"
+    );
+
+    // Empty sync_token (fresh init) + 400 -> plain Upstream (no token was sent).
+    let err = api
+        .library_state(&auth, "", &cancel)
+        .await
+        .expect_err("fresh init 400 must fail");
+    assert!(
+        matches!(err, AppError::Upstream(_)),
+        "expected Upstream for empty token, got {err:?}"
+    );
+    server.verify().await;
+}
