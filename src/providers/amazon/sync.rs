@@ -6,6 +6,8 @@
 //! [`Db::apply_sync_page`]. Crashes or cancellations mid-run persist the next
 //! offset in `SyncState::Initializing { resume_token }` and resume cleanly.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +28,9 @@ use super::parse::AmazonSearchPage;
 pub const PAGE_LIMIT: u64 = 200;
 /// Maximum pages fetched in a single sync run (200 * 1,000 = 200,000 items).
 pub const MAX_PAGES_PER_RUN: usize = 1_000;
+/// Polite delay between consecutive `/drive/v1/search` pages so large library
+/// syncs stay below Amazon Photos' per-minute rate limit.
+pub const DEFAULT_PAGE_DELAY: Duration = Duration::from_millis(500);
 
 /// Source port for Amazon library paging. Implemented by [`AmazonLibrary`] in
 /// production and scripted fakes in unit tests.
@@ -37,6 +42,11 @@ pub trait AmazonLibrarySource: Send + Sync {
         limit: u64,
         cancel: &CancellationToken,
     ) -> AppResult<AmazonSearchPage>;
+
+    /// Delay to wait between consecutive pages (defaults to zero for fakes).
+    fn page_delay(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// Production [`AmazonLibrarySource`] backed by [`AmazonApi`] and one
@@ -44,11 +54,16 @@ pub trait AmazonLibrarySource: Send + Sync {
 pub struct AmazonLibrary<'a> {
     api: &'a AmazonApi,
     cookies: &'a AmazonCookies,
+    page_delay: Duration,
 }
 
 impl<'a> AmazonLibrary<'a> {
     pub fn new(api: &'a AmazonApi, cookies: &'a AmazonCookies) -> Self {
-        Self { api, cookies }
+        Self {
+            api,
+            cookies,
+            page_delay: DEFAULT_PAGE_DELAY,
+        }
     }
 }
 
@@ -63,6 +78,10 @@ impl AmazonLibrarySource for AmazonLibrary<'_> {
         self.api
             .search_photos(self.cookies, offset, limit, cancel)
             .await
+    }
+
+    fn page_delay(&self) -> Duration {
+        self.page_delay
     }
 }
 
@@ -169,6 +188,15 @@ pub async fn sync_amazon_account(
             if is_final {
                 report.state = "ready".to_string();
                 return Ok(());
+            }
+
+            let delay = source.page_delay();
+            if !delay.is_zero() {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(AppError::Cancelled),
+                    () = tokio::time::sleep(delay) => {}
+                }
             }
         }
     }

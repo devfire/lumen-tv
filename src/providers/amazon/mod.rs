@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod auth;
+mod http;
 pub mod parse;
 pub mod sync;
 
