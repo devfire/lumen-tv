@@ -1,20 +1,14 @@
 {% extends "base.html" %}
 {% block title %}Approve TV — Lumen TV{% endblock %}
 {% block nav %}
-<div class="nav-links">
-<a href="/">Status</a>
-<a href="/pair" aria-current="page">Approve TV</a>
-<a href="/link">Link Account</a>
-</div>
-<form method="post" action="/logout">
-  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <button type="submit" class="btn-secondary btn-sm">Sign out</button>
-</form>
+{% let active = "pair" %}
+{% include "nav.html" %}
 {% endblock %}
 {% block content %}
+<div class="narrow">
 <div class="page-head">
-  <h1>Approve a TV device</h1>
-  <p class="muted">Enter the code shown on your TV to bring it into the family.</p>
+  <h1>Approve a TV</h1>
+  <p>Enter the pairing code from the Lumen app on your TV.</p>
 </div>
 <div class="card">
   {% match error %}
@@ -24,7 +18,7 @@
   {% endmatch %}
   {% if accounts.is_empty() %}
   <div class="banner banner-warn">
-    No Google accounts are linked yet. You can still pair the TV now, or <a href="/link">link an account</a> first.
+    No photo accounts are linked yet. You can still pair the TV now, or <a href="/link">link an account</a> first.
   </div>
   {% endif %}
   <form method="post" action="/pair">
@@ -49,5 +43,6 @@
 
     <button type="submit">Approve TV</button>
   </form>
+</div>
 </div>
 {% endblock %}

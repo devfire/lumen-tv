@@ -1,16 +1,11 @@
 {% extends "base.html" %}
 {% block title %}Sign in — Lumen TV{% endblock %}
 {% block brand_href %}/login{% endblock %}
+{% block layout %}entry{% endblock %}
 {% block content %}
-<div class="card auth-card">
-  <span class="brand-mark auth-mark" aria-hidden="true">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-      <circle cx="12" cy="12" r="4.2" fill="currentColor" stroke="none"/>
-      <path d="M12 2.4v2.2M12 19.4v2.2M2.4 12h2.2M19.4 12h2.2M5 5l1.6 1.6M17.4 17.4 19 19M19 5l-1.6 1.6M6.6 17.4 5 19"/>
-    </svg>
-  </span>
+<div class="auth">
   <h1>Welcome back</h1>
-  <p class="muted auth-sub">Sign in to manage your photo frame.</p>
+  <p class="auth-sub">Sign in to manage your photo frame.</p>
   {% match notice %}
     {% when Some with (msg) %}
     <div class="banner banner-ok">{{ msg }}</div>
@@ -28,8 +23,13 @@
       {% when None %}
     {% endmatch %}
     <label for="password">Admin password</label>
-    <input id="password" type="password" name="password" autocomplete="current-password" required autofocus>
-    <button type="submit" class="btn-block">Sign in</button>
+    <div class="password">
+      <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></svg>
+      <input id="password" type="password" name="password" autocomplete="current-password" placeholder="Enter your password" required autofocus>
+    </div>
+    <button type="submit">Sign in
+      <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
+    </button>
   </form>
 </div>
 {% endblock %}

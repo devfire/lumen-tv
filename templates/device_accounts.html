@@ -1,22 +1,17 @@
 {% extends "base.html" %}
 {% block title %}TV Accounts — Lumen TV{% endblock %}
 {% block nav %}
-<div class="nav-links">
-<a href="/">Status</a>
-<a href="/pair">Approve TV</a>
-<a href="/link">Link Account</a>
-</div>
-<form method="post" action="/logout">
-  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <button type="submit" class="btn-secondary btn-sm">Sign out</button>
-</form>
+{% let active = "" %}
+{% include "nav.html" %}
 {% endblock %}
 {% block content %}
+<div class="narrow">
 <div class="page-head">
-  <h1>{{ device_name }}</h1>
-  <p class="muted">Device ID #{{ device_id }} &middot; Choose which linked accounts can appear on this TV.</p>
+  <h1>TV accounts</h1>
+  <p>Choose which photo accounts to display on this TV.</p>
 </div>
 <div class="card">
+  <h2>{{ device_name }} <span class="muted">#{{ device_id }}</span></h2>
   {% match error %}
     {% when Some with (msg) %}
     <div class="banner banner-err">{{ msg }}</div>
@@ -24,7 +19,7 @@
   {% endmatch %}
   {% if accounts.is_empty() %}
   <div class="banner banner-warn">
-    No Google accounts are linked yet. <a href="/link">Link a Google account</a> first, then return here to grant this TV access.
+    No photo accounts are linked yet. <a href="/link">Link an account</a> first, then return here to grant this TV access.
   </div>
   <div class="actions">
     <a class="btn btn-secondary" href="/">Back to Status</a>
@@ -47,5 +42,6 @@
     </div>
   </form>
   {% endif %}
+</div>
 </div>
 {% endblock %}

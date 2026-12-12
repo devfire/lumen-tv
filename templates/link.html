@@ -1,24 +1,24 @@
 {% extends "base.html" %}
 {% block title %}Link Account — Lumen TV{% endblock %}
 {% block nav %}
-<div class="nav-links">
-<a href="/">Status</a>
-<a href="/pair">Approve TV</a>
-<a href="/link" aria-current="page">Link Account</a>
-</div>
-<form method="post" action="/logout">
-  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <button type="submit" class="btn-secondary btn-sm">Sign out</button>
-</form>
+{% let active = "link" %}
+{% include "nav.html" %}
 {% endblock %}
 {% block content %}
 <div class="page-head">
-  <h1>Link Photo Account</h1>
-  <p class="muted">Connect a Google Photos or Amazon Photos account so its photos can flow to your TVs.</p>
+  <h1>Link a photo account</h1>
+  <p>Choose a photo library to share with your TVs.</p>
 </div>
 
+<div class="providers">
 <div class="card">
-  <h2>Google Photos</h2>
+  <h2>
+    <svg viewBox="0 0 32 32" aria-hidden="true">
+      <path fill="#fbbd04" d="M0 16a8 8 0 0 1 16 0z"/><path fill="#e94435" d="M16 0a8 8 0 0 1 0 16z"/>
+      <path fill="#4285f4" d="M32 16a8 8 0 0 1-16 0z"/><path fill="#34a853" d="M16 32a8 8 0 0 1 0-16z"/>
+    </svg>
+    Google Photos
+  </h2>
   {% match error %}
     {% when Some with (msg) %}
     <div class="banner banner-err">{{ msg }}</div>
@@ -59,7 +59,14 @@
 </div>
 
 <div class="card">
-  <h2>Amazon Photos</h2>
+  <h2>
+    <svg viewBox="0 0 32 32" aria-hidden="true">
+      <rect width="32" height="32" rx="8" fill="#24324b"/>
+      <path fill="#fff" d="M12 11V8h9v10l2 2-3 2-2-2c-7 6-14-5-1-7v-2zm5 5c-7 1-2 7 0 1z"/>
+      <path fill="#ffac37" d="M5 22q11 6 21 0-8 11-21 0"/>
+    </svg>
+    Amazon Photos
+  </h2>
   {% match amazon_error %}
     {% when Some with (msg) %}
     <div class="banner banner-err">{{ msg }}</div>
@@ -112,5 +119,6 @@
   {% else %}
   <p class="empty-state">Account linking is not configured on this server instance.</p>
   {% endif %}
+</div>
 </div>
 {% endblock %}

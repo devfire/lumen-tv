@@ -2,6 +2,36 @@
 {% block title %}Status — Lumen TV{% endblock %}
 {% block head_extra %}
 <style>
+  .stats, .management { display: grid; gap: var(--gap); margin-bottom: var(--gap); }
+  .stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .stat { padding: 1.15rem 1.35rem; position: relative; font-variant-numeric: tabular-nums; }
+  .stat-top, .row-title { display: flex; align-items: center; gap: .65rem; }
+  .stat-top { justify-content: space-between; color: var(--muted); font-weight: 570; font-size: .91rem; }
+  .stat-icon { display: grid; place-items: center; width: 2.3rem; height: 2.3rem; border-radius: .8rem; background: var(--accent-soft); color: var(--accent); }
+  .stat-icon svg { width: 1.34rem; }
+  .stat:nth-child(2) .stat-icon { background: var(--err-bg); color: var(--err-fg); }
+  .stat:nth-child(3) .stat-icon { background: var(--ok-bg); color: var(--ok-fg); }
+  .stat:nth-child(4) .stat-icon { background: var(--warn-bg); color: var(--warn-fg); }
+  .stat-value { display: inline; line-height: 1.3; font-size: 1.95rem; font-weight: 680; letter-spacing: -.045em; }
+  .stat .muted { display: inline-block; margin-left: .2rem; font-size: .8rem; }
+  .management { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .management .card { display: flex; flex-direction: column; }
+  .card-header { padding-bottom: 1.15rem; border-bottom: 1px solid var(--border); }
+  .empty-state { margin: auto; max-width: 23rem; padding: 1.4rem 0 .45rem; text-wrap: balance; }
+  .empty-state svg { display: block; margin: 0 auto .8rem; width: 5rem; }
+  .empty-state strong { display: block; margin-bottom: .25rem; color: var(--fg); font-weight: 620; }
+  .row-item { padding-top: 1.25rem; }
+  .row-item + .row-item { border-top: 1px solid var(--border); margin-top: 1.25rem; }
+  .row-title { flex-wrap: wrap; }
+  .row-meta { margin-top: .45rem; font-size: .88rem; }
+  .row-error { margin-top: .5rem; color: var(--err-fg); font-size: .88rem; }
+  .row-item .actions { margin-top: 1rem; }
+  .row-item .actions form:last-child { margin-left: auto; }
+  .badge { border-radius: 2rem; font-size: .76rem; font-weight: 640; padding: .12rem .6rem; }
+  .transfers { overflow: hidden; padding: 0; }
+  .transfers .card-header { padding: 1.3rem var(--pad); }
+  .transfers h2 { display: flex; align-items: center; gap: .65rem; }
+  .transfers h2 svg { color: var(--accent); }
   .log-summary {
     display: flex; flex-wrap: wrap; align-items: center;
     gap: 0.55rem 0.9rem; font-size: 0.84rem; color: var(--muted);
@@ -17,20 +47,20 @@
     content: ""; width: 6px; height: 6px; border-radius: 50%;
     background: currentColor; animation: pulse 2s ease-in-out infinite;
   }
+  @keyframes pulse { 50% { opacity: .4; } }
   .log-live.is-paused { background: var(--warn-bg); color: var(--warn-fg); }
   .log-live.is-paused::before { animation: none; }
   .log-box {
-    max-height: 280px; overflow-y: auto; background: var(--code-bg);
-    border: 1px solid var(--border); border-radius: 10px;
+    max-height: 280px; overflow: auto;
     font-size: 0.81rem; line-height: 1.45; font-variant-numeric: tabular-nums;
   }
   .log-head, .log-row {
     display: grid;
-    grid-template-columns: 5rem minmax(7rem, 1.4fr) minmax(6.2rem, 0.9fr) 4.4rem 5.2rem 6.4rem 4.3rem;
-    align-items: center; gap: 0.5rem; padding: 0.42rem 0.75rem;
+    grid-template-columns: 5rem minmax(7rem, 1.4fr) minmax(6.2rem, 0.9fr) 4.7rem 5.2rem 6.4rem 5.6rem;
+    align-items: center; gap: 0.5rem; padding: .65rem var(--pad);
   }
   .log-head {
-    position: sticky; top: 0; z-index: 1; background: var(--surface-raised);
+    position: sticky; top: 0; z-index: 1; background: var(--hover);
     border-bottom: 1px solid var(--border); color: var(--muted);
     font-size: 0.7rem; font-weight: 650; text-transform: uppercase; letter-spacing: 0.07em;
   }
@@ -57,43 +87,57 @@
   .log-tag-miss { background: var(--accent-soft); color: var(--accent-strong); }
   .log-row-aborted .log-tag { background: var(--err-bg); color: var(--err-fg); }
   .log-empty { margin: 0; padding: 1.5rem 1rem; text-align: center; color: var(--muted); font-size: 0.88rem; }
-  @media (max-width: 600px) {
+  @media (max-width: 62rem) {
+    .management { grid-template-columns: minmax(0, 1fr); }
+    .stat { padding: 1rem; }
+    .stat-value { font-size: 1.6rem; }
+  }
+  @media (max-width: 51rem) {
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stat-top { font-size: .82rem; gap: .25rem; }
+    .stat-icon { width: 1.8rem; height: 1.8rem; flex: none; }
+    .stat-icon svg { width: 1.05rem; }
+    .stat .muted { display: block; margin-left: 0; }
     .log-head { display: none; }
-    .log-row { grid-template-columns: auto 1fr auto; gap: 0.25rem 0.55rem; padding: 0.55rem 0.7rem; }
-    .log-dur { display: none; }
+    .log-row { grid-template-columns: auto minmax(0, 1fr) auto; gap: .25rem .55rem; padding: .75rem 1rem; }
+    .log-device { grid-row: 1; grid-column: 1 / 3; }
+    .log-tag { grid-row: 1; grid-column: 3; }
+    .log-item { grid-column: 2 / 4; text-align: right; }
+    .log-num { font-size: .75rem; }
+    .log-num:not(.log-speed, .log-dur) { text-align: left; }
+    .log-speed { text-align: center; }
+  }
+  @media (max-width: 30rem) {
+    .management h2 { font-size: 1.05rem; }
+    .management .btn-sm { padding-inline: .6rem; font-size: .8rem; }
+    .stat { padding: .8rem; }
+    .log-summary { gap: .45rem; font-size: .79rem; }
   }
 </style>
 {% endblock %}
 {% block nav %}
-<div class="nav-links">
-<a href="/" aria-current="page">Status</a>
-<a href="/pair">Approve TV</a>
-<a href="/link">Link Account</a>
-</div>
-<form method="post" action="/logout">
-  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <button type="submit" class="btn-secondary btn-sm">Sign out</button>
-</form>
+{% let active = "status" %}
+{% include "nav.html" %}
 {% endblock %}
 {% block content %}
+<div class="page-head">
+  <h1>Frame overview</h1>
+  <p>Manage your photo libraries and connected TVs.</p>
+</div>
+
 {% match notice %}
   {% when Some with (msg) %}
-  <div class="banner banner-ok">{{ msg }}</div>
+  <div class="banner banner-ok" role="status">{{ msg }}</div>
   {% when None %}
 {% endmatch %}
 {% match warning %}
   {% when Some with (msg) %}
-  <div class="banner banner-warn">{{ msg }}</div>
+  <div class="banner banner-warn" role="alert">{{ msg }}</div>
   {% when None %}
 {% endmatch %}
 
-<div class="page-head">
-  <h1>Good to see you</h1>
-  <p class="muted">Here&rsquo;s what your Lumen setup is up to.</p>
-</div>
-
 <div class="stats">
-  <div class="stat">
+  <div class="card stat">
     <div class="stat-top">
       <div class="stat-label">Accounts</div>
       <div class="stat-icon" aria-hidden="true">
@@ -106,7 +150,7 @@
     </div>
     <div class="stat-value">{{ accounts.len() }}</div>
   </div>
-  <div class="stat">
+  <div class="card stat">
     <div class="stat-top">
       <div class="stat-label">Media items</div>
       <div class="stat-icon" aria-hidden="true">
@@ -119,7 +163,7 @@
     </div>
     <div class="stat-value">{{ total_media_items }}</div>
   </div>
-  <div class="stat">
+  <div class="card stat">
     <div class="stat-top">
       <div class="stat-label">Paired TVs</div>
       <div class="stat-icon" aria-hidden="true">
@@ -131,7 +175,7 @@
     </div>
     <div class="stat-value">{{ devices.len() }}</div>
   </div>
-  <div class="stat">
+  <div class="card stat">
     <div class="stat-top">
       <div class="stat-label">Image cache</div>
       <div class="stat-icon" aria-hidden="true">
@@ -146,13 +190,17 @@
   </div>
 </div>
 
+<div class="management">
 <div class="card">
   <div class="card-header">
     <h2>Linked accounts</h2>
     <div class="actions">
-      <a class="btn btn-secondary btn-sm" href="/link">Link account</a>
+      <a class="btn btn-secondary btn-sm" href="/link">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>
+        Link account
+      </a>
       {% if !accounts.is_empty() && sync_available %}
-      <form method="post" action="/sync" style="margin: 0;">
+      <form method="post" action="/sync">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button type="submit" class="btn-sm">Sync all now</button>
       </form>
@@ -161,7 +209,18 @@
   </div>
 
   {% if accounts.is_empty() %}
-  <p class="empty-state">No Google accounts linked yet. <a href="/link">Link one now</a> to start your frame.</p>
+  <div class="empty-state">
+    <svg viewBox="0 0 80 54" aria-hidden="true">
+      <rect x="10" y="10" width="46" height="36" rx="5" fill="#a8a1ee" transform="rotate(-13 33 28)"/>
+      <g transform="rotate(9 47 28)">
+        <rect x="23" y="9" width="48" height="38" rx="5" fill="#ffd2a4" stroke="var(--surface)" stroke-width="3"/>
+        <circle cx="55" cy="21" r="6" fill="#fff9df"/>
+        <path d="M25 39l12-13 13 12 9-7 10 9v3H25z" fill="#b46377"/>
+      </g>
+    </svg>
+    <strong>No accounts linked yet</strong>
+    Connect Google Photos or Amazon Photos to start your library.
+  </div>
   {% else %}
   {% for acct in accounts %}
   <div class="row-item">
@@ -171,9 +230,9 @@
         <span class="badge {{ acct.status_class }}">{{ acct.status_label }}</span>
       </div>
       <div class="muted row-meta">
-        {{ acct.provider }} &middot; {{ acct.item_count }} items &middot; sync: {{ acct.sync_status }}
+        {{ acct.provider }} &middot; {{ acct.item_count }} items &middot; Sync: {{ acct.sync_status }}
         {% match acct.last_sync_label %}
-          {% when Some with (ts) %} &middot; last sync: {{ ts }}{% when None %}{% endmatch %}
+          {% when Some with (ts) %}<br>Last sync: {{ ts }}{% when None %}{% endmatch %}
       </div>
       {% match acct.last_error %}
         {% when Some with (err) %}
@@ -183,19 +242,19 @@
     </div>
     <div class="actions">
       {% if sync_available %}
-      <form method="post" action="/sync" style="margin: 0;">
+      <form method="post" action="/sync">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="account_id" value="{{ acct.id }}">
         <button type="submit" class="btn-secondary btn-sm">Sync now</button>
       </form>
-      <form method="post" action="/sync" style="margin: 0;">
+      <form method="post" action="/sync">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="account_id" value="{{ acct.id }}">
         <input type="hidden" name="mode" value="full">
         <button type="submit" class="btn-secondary btn-sm">Full resync</button>
       </form>
       {% endif %}
-      <form method="post" action="/accounts/{{ acct.id }}/unlink" style="margin: 0;">
+      <form method="post" action="/accounts/{{ acct.id }}/unlink">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button type="submit" class="btn-danger btn-sm">Unlink</button>
       </form>
@@ -207,11 +266,23 @@
 
 <div class="card">
   <div class="card-header">
-    <h2>Paired TV devices</h2>
-    <a class="btn btn-secondary btn-sm" href="/pair">Approve a TV</a>
+    <h2>Paired TVs</h2>
+    <a class="btn btn-secondary btn-sm" href="/pair">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>
+      Approve a TV
+    </a>
   </div>
   {% if devices.is_empty() %}
-  <p class="empty-state">No TV devices paired yet. Open the Lumen app on your TV and enter its code on <a href="/pair">Approve TV</a>.</p>
+  <div class="empty-state">
+    <svg viewBox="0 0 80 54" aria-hidden="true">
+      <path stroke="#8988be" stroke-width="4" stroke-linecap="round" d="M29 49h22M40 43v5"/>
+      <rect x="10" y="5" width="60" height="38" rx="6" fill="#bab6ff" stroke="#66659d" stroke-width="3"/>
+      <circle cx="50" cy="19" r="8" fill="#ffdda5"/>
+      <path fill="#66659d" d="M10 33l16-14 18 15 11-7 15 10-4 6H14z"/>
+    </svg>
+    <strong>No TVs paired yet</strong>
+    Open Lumen on your TV, then use its pairing code to approve it here.
+  </div>
   {% else %}
   {% for dev in devices %}
   <div class="row-item">
@@ -223,14 +294,14 @@
         {% endif %}
       </div>
       <div class="muted row-meta">
-        ID #{{ dev.id }} &middot; {{ dev.account_count }} linked account(s)
+        TV #{{ dev.id }} &middot; {{ dev.account_count }} linked account{% if dev.account_count != 1 %}s{% endif %}
         {% match dev.last_seen_label %}
-          {% when Some with (ts) %} &middot; last seen: {{ ts }}{% when None %} &middot; never seen{% endmatch %}
+          {% when Some with (ts) %}<br>Last seen: {{ ts }}{% when None %}<br>Never seen{% endmatch %}
       </div>
     </div>
     <div class="actions">
       <a class="btn btn-secondary btn-sm" href="/devices/{{ dev.id }}/accounts">Accounts</a>
-      <form method="post" action="/devices/{{ dev.id }}/revoke" style="margin: 0;">
+      <form method="post" action="/devices/{{ dev.id }}/revoke">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button type="submit" class="btn-danger btn-sm">Revoke</button>
       </form>
@@ -239,10 +310,14 @@
   {% endfor %}
   {% endif %}
 </div>
+</div>
 
-<div class="card">
+<div class="card transfers">
   <div class="card-header">
-    <h2>Image transfer log</h2>
+    <h2>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
+      Image transfer log
+    </h2>
     <div class="log-summary">
       <span>Avg speed: <strong id="transfer-avg-speed">{{ transfer_avg_speed_human }}</strong></span>
       <span>Served: <strong id="transfer-served-count">{{ transfer_total_served }}</strong></span>
@@ -258,7 +333,7 @@
       <span>Cache</span>
       <span class="log-num">Size</span>
       <span class="log-num">Speed</span>
-      <span class="log-num">Time</span>
+      <span class="log-num">Duration</span>
     </div>
     <p class="log-empty" id="transfer-log-empty"{% if !transfer_entries.is_empty() %} hidden{% endif %}>No images served yet. Transfers will appear here as TVs load photos.</p>
     <div id="transfer-log-list">

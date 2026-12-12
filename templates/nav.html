@@ -1,0 +1,21 @@
+<div class="nav-links">
+  <a href="/"{% if active == "status" %} aria-current="page"{% endif %}>
+    <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>
+    Status
+  </a>
+  <a href="/pair"{% if active == "pair" %} aria-current="page"{% endif %}>
+    <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="3"/><path d="M8 21h8M12 8v6m-3-3h6"/></svg>
+    Approve TV
+  </a>
+  <a href="/link"{% if active == "link" %} aria-current="page"{% endif %}>
+    <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 14a5 5 0 0 0 7 0l4-4a5 5 0 0 0-7-7l-2 2M15 10a5 5 0 0 0-7 0l-4 4a5 5 0 0 0 7 7l2-2"/></svg>
+    Link Account
+  </a>
+</div>
+<form method="post" action="/logout">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit" class="sign-out">
+    <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m6-13 5 5-5 5m5-5H9"/></svg>
+    Sign out
+  </button>
+</form>

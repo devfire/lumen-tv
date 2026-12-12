@@ -1,20 +1,15 @@
 {% extends "base.html" %}
 {% block title %}Admin disabled — Lumen TV{% endblock %}
+{% block layout %}entry{% endblock %}
 {% block content %}
-<div class="card auth-card">
-  <span class="brand-mark auth-mark" aria-hidden="true">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-      <circle cx="12" cy="12" r="4.2" fill="currentColor" stroke="none"/>
-      <path d="M12 2.4v2.2M12 19.4v2.2M2.4 12h2.2M19.4 12h2.2M5 5l1.6 1.6M17.4 17.4 19 19M19 5l-1.6 1.6M6.6 17.4 5 19"/>
-    </svg>
-  </span>
+<div class="auth">
   <h1>Admin UI is disabled</h1>
-  <p class="muted auth-sub">This server is running without an admin password.</p>
+  <p class="auth-sub">This server is running without an admin password.</p>
   <div class="banner banner-warn">
     Set the <code>LUMEN_ADMIN_PASSWORD</code> environment variable and restart
     <code>lumen serve</code> to enable the household admin pages.
   </div>
-  <p class="muted" style="margin-bottom: 0;">
+  <p class="muted">
     The TV API and CLI commands (<code>lumen pair approve</code>,
     <code>lumen google link</code>, <code>lumen google sync</code>) remain available.
   </p>
