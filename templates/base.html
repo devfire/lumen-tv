@@ -499,6 +499,7 @@
       .stat:hover, button:hover, .btn:hover { transform: none; }
     }
   </style>
+  {% block head_extra %}{% endblock %}
 </head>
 <body>
   <header class="site-header">
@@ -519,5 +520,6 @@
     {% block content %}{% endblock %}
   </main>
   <footer class="site-footer">Lumen TV &middot; your photos, on the big screen</footer>
+  {% block scripts %}{% endblock %}
 </body>
 </html>

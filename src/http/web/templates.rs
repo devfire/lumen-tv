@@ -34,6 +34,22 @@ pub(super) struct DeviceView {
     pub(super) last_seen_label: Option<String>,
 }
 
+pub(super) struct TransferLogEntryView {
+    pub(super) seq: u64,
+    pub(super) timestamp_ms: i64,
+    pub(super) time_label: String,
+    pub(super) device_id: i64,
+    pub(super) device_name: String,
+    pub(super) media_id: i64,
+    pub(super) size_bucket: &'static str,
+    pub(super) cache_status: &'static str,
+    pub(super) cache_class: &'static str,
+    pub(super) size_human: String,
+    pub(super) speed_human: String,
+    pub(super) duration_human: String,
+    pub(super) completed: bool,
+}
+
 #[derive(Template)]
 #[template(path = "status.html")]
 pub(super) struct StatusTemplate<'a> {
@@ -46,6 +62,11 @@ pub(super) struct StatusTemplate<'a> {
     pub(super) sync_available: bool,
     pub(super) accounts: Vec<AccountView>,
     pub(super) devices: Vec<DeviceView>,
+    pub(super) transfer_entries: Vec<TransferLogEntryView>,
+    pub(super) transfer_latest_seq: u64,
+    pub(super) transfer_total_served: u64,
+    pub(super) transfer_window_bytes_human: String,
+    pub(super) transfer_avg_speed_human: String,
 }
 
 #[derive(Template)]

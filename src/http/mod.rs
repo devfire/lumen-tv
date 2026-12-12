@@ -6,6 +6,7 @@
 //! (`/`, `/login`, `/logout`, `/link`, `/pair`, `/sync`).
 
 pub mod pair;
+pub mod transfer_log;
 pub mod tv;
 pub mod web;
 
@@ -36,6 +37,7 @@ use crate::providers::google::GoogleAuthCache;
 use crate::sync_worker::{SyncDrainReport, SyncWorker};
 
 use self::pair::PairingRateLimiter;
+pub use self::transfer_log::{ImageTransferEntry, ImageTransferLog, TransferLogSnapshot};
 pub use self::web::AdminSession;
 use self::web::{AccountLinker, AdminAuth, AdminLoginRateLimiter};
 
@@ -61,6 +63,7 @@ pub struct AppStateInner {
     pub sync_worker: Option<SyncWorker>,
     pub account_linker: Option<Arc<dyn AccountLinker>>,
     pub auth_cache: Option<Arc<GoogleAuthCache>>,
+    pub transfer_log: ImageTransferLog,
     draining: Arc<AtomicBool>,
 }
 
@@ -85,6 +88,7 @@ impl AppState {
                 sync_worker: None,
                 account_linker: None,
                 auth_cache: None,
+                transfer_log: ImageTransferLog::default(),
                 draining: Arc::new(AtomicBool::new(false)),
             }),
         }

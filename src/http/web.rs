@@ -24,8 +24,9 @@
 //!   token exists yet and it stops cross-site POSTs consuming the login
 //!   rate-limit budget (admin lockout DoS).
 //! - Askama auto-escapes all HTML output (`|safe` is never used), responses
-//!   carry strict CSP (`default-src 'none'; style-src 'unsafe-inline';
-//!   form-action 'self'; frame-ancestors 'none'; base-uri 'none'`),
+//!   carry strict CSP (`default-src 'none'; script-src 'self';
+//!   connect-src 'self'; style-src 'unsafe-inline'; form-action 'self';
+//!   frame-ancestors 'none'; base-uri 'none'`),
 //!   `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
 //!   `Cache-Control: no-store`.
 
@@ -72,6 +73,8 @@ pub const MAX_WEB_FORM_BYTES: usize = 16 * 1024;
 pub fn web_router() -> Router<AppState> {
     Router::new()
         .route("/", get(status::get_status))
+        .route("/logs/images", get(status::get_image_logs))
+        .route("/assets/status-logs.js", get(status::get_status_logs_js))
         .route("/login", get(login::get_login).post(login::post_login))
         .route("/logout", post(login::post_logout))
         .route("/link", get(link::get_link).post(link::post_link))

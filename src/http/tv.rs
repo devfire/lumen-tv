@@ -30,6 +30,7 @@ use crate::error::{AppError, AppResult};
 use crate::providers::{MediaRef, SizeBucket};
 use crate::slideshow::{self, SlideEntry};
 
+use super::transfer_log::{MeteredReader, NewImageTransfer};
 use super::{AppState, DeviceAuth};
 
 static X_CACHE_HEADER: HeaderName = HeaderName::from_static("x-cache");
@@ -383,7 +384,29 @@ pub async fn get_media_image(
     // streamed by `ReaderStream`.
     let content_length = file.metadata().await?.len();
 
-    let stream = ReaderStream::new(file);
+    let transfer_log = state.transfer_log.clone();
+    let clock = state.clock.clone();
+    let device_id = device.id;
+    let device_name = device.name;
+    let cache_status = hit.status;
+
+    let metered = MeteredReader::new(file, move |metrics| {
+        let duration_us = u64::try_from(metrics.elapsed.as_micros()).unwrap_or(u64::MAX);
+        transfer_log.record(NewImageTransfer {
+            timestamp_ms: clock.now_ms(),
+            device_id,
+            device_name,
+            media_id,
+            size_bucket: bucket,
+            cache_status,
+            file_bytes: content_length,
+            bytes_sent: metrics.bytes_sent,
+            duration_us,
+            completed: metrics.completed,
+        });
+    });
+
+    let stream = ReaderStream::new(metered);
     let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;
     let resp_headers = resp.headers_mut();

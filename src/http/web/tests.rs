@@ -9,7 +9,10 @@ use axum::http::StatusCode;
 use crate::crypto::{MasterKey, SecretText};
 
 use super::forms::{FormFields, MAX_FORM_FIELDS};
-use super::response::{FlashKind, flash_message, format_age, format_bytes};
+use super::response::{
+    FlashKind, flash_message, format_age, format_bytes, format_duration_us, format_speed_bps,
+    format_utc_hms,
+};
 use super::session::{sanitize_next_path, session_set_cookie_header};
 use super::*;
 
@@ -271,4 +274,20 @@ fn session_set_cookie_header_builds_set_and_clear_headers() {
         clear.to_str().expect("str"),
         format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
     );
+}
+
+#[test]
+fn transfer_display_formatters_cover_speed_duration_and_time() {
+    assert_eq!(format_speed_bps(None), "\u{2014}");
+    assert_eq!(format_speed_bps(Some(512)), "512 B/s");
+    assert_eq!(format_speed_bps(Some(2 * 1024)), "2.0 KiB/s");
+    assert_eq!(format_speed_bps(Some(15 * 1024 * 1024 / 2)), "7.5 MiB/s");
+
+    assert_eq!(format_duration_us(0), "<1 ms");
+    assert_eq!(format_duration_us(999), "<1 ms");
+    assert_eq!(format_duration_us(42_500), "42 ms");
+    assert_eq!(format_duration_us(1_350_000), "1.3 s");
+
+    // 1970-01-01 01:02:03 UTC = 3723_000 ms
+    assert_eq!(format_utc_hms(3_723_000), "01:02:03");
 }

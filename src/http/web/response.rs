@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 
 use super::templates::DisabledTemplate;
 
-const CSP_HEADER_VALUE: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const CSP_HEADER_VALUE: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 /// Closed allowlist of flash notice keys (prevents reflecting untrusted query
 /// strings into admin HTML).
@@ -143,6 +143,10 @@ pub(super) fn csrf_forbidden() -> Response {
 
 pub(super) fn format_bytes(bytes: i64) -> String {
     let b = u64::try_from(bytes.max(0)).unwrap_or(0);
+    format_bytes_u64(b)
+}
+
+pub(super) fn format_bytes_u64(b: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
     const GIB: u64 = 1024 * MIB;
@@ -155,6 +159,33 @@ pub(super) fn format_bytes(bytes: i64) -> String {
     } else {
         format!("{b} B")
     }
+}
+
+pub(super) fn format_speed_bps(bps: Option<u64>) -> String {
+    match bps {
+        Some(b) => format!("{}/s", format_bytes_u64(b)),
+        None => "\u{2014}".to_string(),
+    }
+}
+
+pub(super) fn format_duration_us(us: u64) -> String {
+    if us < 1_000 {
+        return "<1 ms".to_string();
+    }
+    if us < 1_000_000 {
+        return format!("{} ms", us / 1_000);
+    }
+    let secs = us / 1_000_000;
+    let tenths = (us % 1_000_000) / 100_000;
+    format!("{secs}.{tenths} s")
+}
+
+pub(super) fn format_utc_hms(timestamp_ms: i64) -> String {
+    let total_secs = timestamp_ms.div_euclid(1_000).rem_euclid(86_400);
+    let hours = total_secs / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    let secs = total_secs % 60;
+    format!("{hours:02}:{mins:02}:{secs:02}")
 }
 
 pub(super) fn format_age(now_ms: i64, then_ms: i64) -> String {
