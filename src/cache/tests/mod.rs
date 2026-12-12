@@ -16,8 +16,8 @@ use crate::providers::{FetchMeta, ImageOrigin, ProviderKind};
 use super::gc::{gc_impl, gc_with_snapshot, scan_cache_files};
 use super::paths::{rel_path_for_object, representation_etag, resolve_entry_path};
 use super::{
-    CacheError, CacheLock, CacheStatus, OFFLINE_ORPHAN_GRACE, PassThroughCache, TMP_DIR_NAME,
-    cache_key, gc_offline,
+    CacheError, CacheLock, CacheStatus, FETCH_CONCURRENCY, OFFLINE_ORPHAN_GRACE, PassThroughCache,
+    TMP_DIR_NAME, cache_key, gc_offline,
 };
 use crate::providers::{MediaRef, OriginError, SizeBucket};
 
@@ -144,6 +144,22 @@ async fn test_db() -> (Db, i64) {
     .expect("acct")
     .last_insert_rowid();
     (db, acct)
+}
+
+async fn seed_eligible_media(db: &Db, acct: i64, keys: &[&str]) {
+    for key in keys {
+        sqlx::query(
+            "INSERT INTO media_items \
+             (account_id, provider, provider_key, dedup_key, kind, file_name, taken_at, updated_at) \
+             VALUES (?, 'google', ?, ?, 'photo', 'p.jpg', 1000, 1000)",
+        )
+        .bind(acct)
+        .bind(key)
+        .bind(format!("dedup-{key}"))
+        .execute(db.pool())
+        .await
+        .expect("insert eligible media");
+    }
 }
 
 fn media(account_id: i64, key: &str) -> MediaRef {

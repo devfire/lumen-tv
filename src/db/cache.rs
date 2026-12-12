@@ -210,19 +210,22 @@ impl Db {
         rows.iter().map(cache_entry_from_row).collect()
     }
 
-    /// Cache keys whose backing `media_items` row is no longer slideshow-eligible
-    /// (trashed, archived, locked, or non-photo). Used as defense-in-depth by GC
-    /// to evict any cached files that raced an in-flight download or pre-dated
-    /// sync-time purging.
+    /// Cache keys whose backing `media_items` row is missing (deleted/swept) or
+    /// no longer slideshow-eligible (trashed, archived, locked, or non-photo).
+    /// Used as defense-in-depth by GC to evict any cached files that raced an
+    /// in-flight download or pre-dated sync-time purging.
     pub async fn list_ineligible_cache_keys(&self) -> AppResult<HashSet<String>> {
         let rows = sqlx::query(
             "SELECT c.key \
              FROM cache_entries c \
-             JOIN media_items m \
+             LEFT JOIN media_items m \
                ON m.account_id = c.account_id \
               AND m.provider_key = c.provider_key \
              WHERE c.provider_key IS NOT NULL \
-               AND NOT (m.kind = 'photo' AND m.is_trashed = 0 AND m.is_archived = 0 AND m.is_locked = 0)",
+               AND ( \
+                 m.id IS NULL \
+                 OR NOT (m.kind = 'photo' AND m.is_trashed = 0 AND m.is_archived = 0 AND m.is_locked = 0) \
+               )",
         )
         .fetch_all(&self.read_pool)
         .await?;
@@ -364,5 +367,74 @@ mod tests {
                 .expect("neg match")
         );
         assert!(db.get_cache_entry("k_neg").await.expect("get").is_none());
+    }
+
+    #[tokio::test]
+    async fn list_ineligible_cache_keys_includes_deleted_media_items_and_spares_legacy_null_provider_key()
+     {
+        let db = Db::open_in_memory().await.expect("db");
+        db.migrate().await.expect("migrate");
+
+        let acct = sqlx::query(
+            "INSERT INTO accounts (provider, email, created_at) VALUES ('google', 'gc@b.c', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .expect("acct")
+        .last_insert_rowid();
+
+        for (pk, trashed) in [("MK_OK", 0i64), ("MK_TRASHED", 1i64)] {
+            sqlx::query(
+                "INSERT INTO media_items \
+                 (account_id, provider, provider_key, dedup_key, kind, file_name, taken_at, updated_at, is_trashed) \
+                 VALUES (?, 'google', ?, ?, 'photo', 'p.jpg', 1000, 1000, ?)",
+            )
+            .bind(acct)
+            .bind(pk)
+            .bind(format!("dedup-{pk}"))
+            .bind(trashed)
+            .execute(db.pool())
+            .await
+            .expect("insert media");
+        }
+
+        let cases = [
+            ("k_ok", Some("MK_OK")),
+            ("k_trashed", Some("MK_TRASHED")),
+            ("k_deleted", Some("MK_DELETED")),
+            ("k_legacy", None),
+        ];
+        for (key, provider_key) in cases {
+            db.upsert_cache_entry(&CacheEntry {
+                key: key.to_string(),
+                account_id: Some(acct),
+                provider: Some("google".to_string()),
+                provider_key: provider_key.map(str::to_string),
+                path: Some(format!("aa/bb/{key}.jpg")),
+                bytes: 42,
+                content_type: Some("image/jpeg".to_string()),
+                etag: Some("etag".to_string()),
+                negative_kind: None,
+                fetched_at: 1_000,
+                last_access: 1_000,
+            })
+            .await
+            .expect("upsert");
+        }
+
+        let ineligible = db.list_ineligible_cache_keys().await.expect("list");
+        assert!(!ineligible.contains("k_ok"), "eligible item must be spared");
+        assert!(
+            !ineligible.contains("k_legacy"),
+            "legacy NULL provider_key row must be spared"
+        );
+        assert!(
+            ineligible.contains("k_trashed"),
+            "trashed item must be flagged"
+        );
+        assert!(
+            ineligible.contains("k_deleted"),
+            "deleted item with no media_items row must be flagged"
+        );
     }
 }

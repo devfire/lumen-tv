@@ -354,3 +354,170 @@ async fn rename_error_cleans_up_temp_file_asynchronously() {
         "no temp files may remain after rename failure: {leftover_tmps:?}"
     );
 }
+
+#[tokio::test]
+async fn on_demand_fetches_bound_concurrency_to_fetch_semaphore_and_complete_queued_misses() {
+    let (db, acct) = test_db().await;
+    let dir = TestDir::new("fetch-cap");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+
+    let total_items = FETCH_CONCURRENCY + 4;
+    let mut started_gates = Vec::with_capacity(FETCH_CONCURRENCY);
+    let mut release_gates = Vec::with_capacity(FETCH_CONCURRENCY);
+    let mut responses = Vec::with_capacity(total_items);
+
+    for i in 0..FETCH_CONCURRENCY {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let finished = Arc::new(Notify::new());
+        started_gates.push(started.clone());
+        release_gates.push(release.clone());
+        responses.push(ScriptedResponse::Gated {
+            started,
+            release,
+            finished,
+            bytes: format!("img-{i}").into_bytes(),
+        });
+    }
+    for i in FETCH_CONCURRENCY..total_items {
+        responses.push(ScriptedResponse::Image {
+            bytes: format!("img-{i}").into_bytes(),
+            content_type: "image/jpeg".to_string(),
+        });
+    }
+
+    let origin = Arc::new(ScriptedOrigin::new(responses));
+    let cache = PassThroughCache::with_clock(
+        db,
+        origin.clone(),
+        dir.path().to_path_buf(),
+        test_config(),
+        clock,
+    );
+
+    let mut handles = Vec::with_capacity(total_items);
+    for i in 0..total_items {
+        let c = cache.clone();
+        let item = media(acct, &format!("ON_DEMAND_{i}"));
+        handles.push(tokio::spawn(async move {
+            c.get_or_fetch(&item, SizeBucket::P1080).await
+        }));
+    }
+
+    // Wait until all FETCH_CONCURRENCY slots are actively inside origin.
+    for started in &started_gates {
+        started.notified().await;
+    }
+    // Give queued tasks a chance to run; none may enter origin or open `.tmp` files.
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(origin.calls(), FETCH_CONCURRENCY);
+    assert_eq!(
+        origin.max_concurrent.load(Ordering::SeqCst),
+        FETCH_CONCURRENCY
+    );
+    let active_tmps = std::fs::read_dir(dir.path().join(TMP_DIR_NAME))
+        .expect("read tmp dir")
+        .flatten()
+        .count();
+    assert!(
+        active_tmps <= FETCH_CONCURRENCY,
+        "open temp files ({active_tmps}) must not exceed FETCH_CONCURRENCY ({FETCH_CONCURRENCY})"
+    );
+
+    // Release active downloads; queued misses must drain and succeed.
+    for release in &release_gates {
+        release.notify_one();
+    }
+    for h in handles {
+        let hit = h.await.expect("join").expect("hit");
+        assert!(hit.path.exists());
+    }
+    assert_eq!(origin.calls(), total_items);
+    assert_eq!(
+        origin.max_concurrent.load(Ordering::SeqCst),
+        FETCH_CONCURRENCY
+    );
+}
+
+#[tokio::test]
+async fn queued_on_demand_fetches_cancel_cleanly_on_shutdown_without_calling_origin() {
+    let (db, acct) = test_db().await;
+    let dir = TestDir::new("fetch-cap-shutdown");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+
+    let mut started_gates = Vec::with_capacity(FETCH_CONCURRENCY);
+    let mut release_gates = Vec::with_capacity(FETCH_CONCURRENCY);
+    let mut responses = Vec::with_capacity(FETCH_CONCURRENCY);
+
+    for i in 0..FETCH_CONCURRENCY {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let finished = Arc::new(Notify::new());
+        started_gates.push(started.clone());
+        release_gates.push(release.clone());
+        responses.push(ScriptedResponse::Gated {
+            started,
+            release,
+            finished,
+            bytes: format!("active-{i}").into_bytes(),
+        });
+    }
+
+    let origin = Arc::new(ScriptedOrigin::new(responses));
+    let cache = PassThroughCache::with_clock(
+        db,
+        origin.clone(),
+        dir.path().to_path_buf(),
+        test_config(),
+        clock,
+    );
+
+    let mut active_handles = Vec::with_capacity(FETCH_CONCURRENCY);
+    for i in 0..FETCH_CONCURRENCY {
+        let c = cache.clone();
+        let item = media(acct, &format!("ACTIVE_{i}"));
+        active_handles.push(tokio::spawn(async move {
+            c.get_or_fetch(&item, SizeBucket::P1080).await
+        }));
+    }
+    for started in &started_gates {
+        started.notified().await;
+    }
+
+    // Spawn an extra distinct miss that must queue behind `fetch_sem`.
+    let queued_handle = {
+        let c = cache.clone();
+        let item = media(acct, "QUEUED_SHUTDOWN");
+        tokio::spawn(async move { c.get_or_fetch(&item, SizeBucket::P1080).await })
+    };
+    tokio::task::yield_now().await;
+    assert_eq!(origin.calls(), FETCH_CONCURRENCY);
+
+    // Begin shutdown while the extra fetch is queued; it must fail immediately
+    // without waiting for active downloads or invoking origin.
+    cache.begin_shutdown();
+    let queued_err = queued_handle
+        .await
+        .expect("queued join")
+        .expect_err("queued fetch must cancel on shutdown");
+    assert!(
+        matches!(queued_err, CacheError::Upstream(_)),
+        "expected transient upstream error on shutdown, got {queued_err:?}"
+    );
+    assert_eq!(origin.calls(), FETCH_CONCURRENCY);
+
+    // Release active downloads and drain cleanly.
+    for release in &release_gates {
+        release.notify_one();
+    }
+    for h in active_handles {
+        h.await.expect("active join").expect("active hit");
+    }
+    let report = cache.drain(Duration::from_secs(5)).await;
+    assert!(!report.timed_out);
+    assert_eq!(report.aborted, 0);
+    assert_eq!(report.panicked, 0);
+    assert!(cache.snapshot_active_keys().is_empty());
+}

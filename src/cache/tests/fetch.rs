@@ -338,6 +338,17 @@ async fn permanent_origin_rejections_are_negatively_cached_until_neg_ttl() {
     use crate::db::cache::NegativeKind;
 
     let (db, acct) = test_db().await;
+    seed_eligible_media(
+        &db,
+        acct,
+        &[
+            "TOO_LARGE_ERR",
+            "TOO_LARGE_STREAM",
+            "BAD_CT_ERR",
+            "BAD_CT_SVG",
+        ],
+    )
+    .await;
     let dir = TestDir::new("neg-permanent");
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let origin = Arc::new(ScriptedOrigin::new(vec![
@@ -433,6 +444,7 @@ async fn permanent_origin_rejections_are_negatively_cached_until_neg_ttl() {
 #[tokio::test]
 async fn content_addressed_refresh_uses_distinct_path_and_cleans_up_superseded_file() {
     let (db, acct) = test_db().await;
+    seed_eligible_media(&db, acct, &["MK_CA"]).await;
     let dir = TestDir::new("content-addressed");
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let origin = Arc::new(ScriptedOrigin::new(vec![

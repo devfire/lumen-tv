@@ -112,6 +112,7 @@ async fn gc_evicts_expired_lru_and_orphans() {
     use std::collections::HashSet;
 
     let (db, acct) = test_db().await;
+    seed_eligible_media(&db, acct, &["EXPIRED", "LRU_OLDEST", "KEEP_A", "KEEP_B"]).await;
     let dir = TestDir::new("gc");
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let seed_cfg = CacheConfig {
@@ -520,6 +521,12 @@ async fn commits_over_max_bytes_trigger_background_gc_and_seed_from_db() {
     use std::time::Duration;
 
     let (db, acct) = test_db().await;
+    seed_eligible_media(
+        &db,
+        acct,
+        &["BUDGET_OLDEST", "BUDGET_SECOND", "BUDGET_NEWEST"],
+    )
+    .await;
     let dir = TestDir::new("budget-gc");
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let cfg = CacheConfig {
@@ -953,5 +960,85 @@ async fn sync_purges_cached_files_for_deleted_swept_trashed_archived_and_locked_
     assert!(
         hits["MK_KEEP"].path.exists(),
         "surviving eligible photo must stay cached"
+    );
+}
+
+#[tokio::test]
+async fn gc_evicts_cache_entry_orphaned_by_sync_deletion_during_in_flight_fetch() {
+    let (db, acct) = test_db().await;
+    seed_eligible_media(&db, acct, &["MK_RACE_DEL", "MK_SURVIVOR"]).await;
+    let dir = TestDir::new("gc-orphaned-deleted");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let finished = Arc::new(Notify::new());
+    let origin = Arc::new(ScriptedOrigin::new(vec![
+        ScriptedResponse::Image {
+            bytes: b"survivor-bytes".to_vec(),
+            content_type: "image/jpeg".to_string(),
+        },
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            finished: finished.clone(),
+            bytes: b"deleted-while-in-flight".to_vec(),
+        },
+    ]));
+    let cache = PassThroughCache::with_clock(
+        db.clone(),
+        origin,
+        dir.path().to_path_buf(),
+        test_config(),
+        clock,
+    );
+
+    let survivor_hit = cache
+        .get_or_fetch(&media(acct, "MK_SURVIVOR"), SizeBucket::P1080)
+        .await
+        .expect("survivor");
+
+    // Start an in-flight fetch for MK_RACE_DEL and pause before commit.
+    let race_item = media(acct, "MK_RACE_DEL");
+    let fetch_handle = {
+        let c = cache.clone();
+        let it = race_item.clone();
+        tokio::spawn(async move { c.get_or_fetch(&it, SizeBucket::P1080).await })
+    };
+    started.notified().await;
+
+    // Simulate a sync deletion/sweep removing the media_items row while the
+    // download is still in flight (before upsert_cache_entry runs).
+    sqlx::query("DELETE FROM media_items WHERE account_id = ? AND provider_key = ?")
+        .bind(acct)
+        .bind("MK_RACE_DEL")
+        .execute(db.pool())
+        .await
+        .expect("delete media item");
+
+    // Let the in-flight fetch finish and upsert its now-orphaned cache_entries row.
+    release.notify_one();
+    let race_hit = fetch_handle.await.expect("join").expect("race hit");
+    assert!(race_hit.path.exists());
+    assert!(
+        db.get_cache_entry(&race_hit.key)
+            .await
+            .expect("get before gc")
+            .is_some()
+    );
+
+    // Next GC must immediately reap the orphaned row and file before TTL expiry.
+    let report = cache.gc().await.expect("gc");
+    assert_eq!(report.ineligible_removed, 1);
+    assert!(!race_hit.path.exists(), "orphaned file must be unlinked");
+    assert!(
+        db.get_cache_entry(&race_hit.key)
+            .await
+            .expect("get after gc")
+            .is_none(),
+        "orphaned cache_entries row must be deleted"
+    );
+    assert!(
+        survivor_hit.path.exists(),
+        "eligible photo must remain cached"
     );
 }

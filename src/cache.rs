@@ -60,6 +60,11 @@ use types::SharedFetchError;
 const LAST_ACCESS_THROTTLE_MS: i64 = 3_600_000;
 /// Maximum concurrent fire-and-forget prefetch downloads (PLAN.md).
 const PREFETCH_CONCURRENCY: usize = 2;
+/// Maximum concurrent outbound origin downloads and open `.tmp` files across
+/// all cache misses (on-demand + prefetch). Exceeding `PREFETCH_CONCURRENCY`
+/// leaves slots for interactive TV requests even when background prefetch is
+/// saturated.
+pub(super) const FETCH_CONCURRENCY: usize = 4;
 const TMP_DIR_NAME: &str = ".tmp";
 
 /// Read-through, download-then-serve image cache. Cheaply `Clone`able.
@@ -147,6 +152,7 @@ impl PassThroughCache {
                 clock,
                 in_flight: Mutex::new(HashMap::new()),
                 prefetch_sem: Arc::new(Semaphore::new(PREFETCH_CONCURRENCY)),
+                fetch_sem: Arc::new(Semaphore::new(FETCH_CONCURRENCY)),
                 shutdown_token: CancellationToken::new(),
                 tasks: Mutex::new(JoinSet::new()),
                 panicked_tasks: AtomicUsize::new(0),
@@ -364,7 +370,23 @@ impl PassThroughCache {
         // client disconnects never cancel an in-progress download, while
         // shutdown can drain or abort it and observe any JoinError.
         self.inner.spawn_task(TaskKind::Fetch, async move {
-            let result = download_and_commit(&inner, &item, bucket, &key_owned).await;
+            let permit = tokio::select! {
+                biased;
+                () = inner.shutdown_token.cancelled() => {
+                    Err(SharedFetchError::OriginTransient(
+                        "origin fetch cancelled during shutdown".to_string(),
+                    ))
+                }
+                acquired = Arc::clone(&inner.fetch_sem).acquire_owned() => {
+                    acquired.map_err(|_| {
+                        SharedFetchError::Internal("fetch concurrency semaphore closed".to_string())
+                    })
+                }
+            };
+            let result = match permit {
+                Ok(_permit) => download_and_commit(&inner, &item, bucket, &key_owned).await,
+                Err(err) => Err(err),
+            };
             // Remove from in_flight BEFORE broadcasting so any brand-new
             // caller arriving after this point reads the freshly committed DB
             // row directly while existing waiters still receive `result`.

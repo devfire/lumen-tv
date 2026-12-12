@@ -50,6 +50,9 @@ pub(super) struct Inner {
     pub(super) in_flight: InFlightMap,
     /// Bounds concurrent background prefetches (permits acquired before spawn).
     pub(super) prefetch_sem: Arc<Semaphore>,
+    /// Bounds concurrent outbound origin downloads and open `.tmp` files across
+    /// both on-demand misses and prefetches.
+    pub(super) fetch_sem: Arc<Semaphore>,
     /// Cancelled when draining starts so new prefetches are shed immediately.
     pub(super) shutdown_token: CancellationToken,
     /// Tracked background fetch and prefetch tasks so panics are observed via
