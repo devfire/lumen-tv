@@ -48,7 +48,7 @@ impl RetryPolicy {
     }
 
     /// Compute full-jittered exponential backoff for 0-based `attempt`.
-    pub(super) fn backoff_delay(&self, attempt: usize) -> Duration {
+    pub(crate) fn backoff_delay(&self, attempt: usize) -> Duration {
         let shift = u32::try_from(attempt.min(16)).unwrap_or(16);
         let exp = self
             .base_delay

@@ -19,6 +19,8 @@ use crate::db::Db;
 use crate::db::accounts::Account;
 use crate::error::{AppError, AppResult};
 use crate::http::AppState;
+use crate::providers::amazon::api::AmazonApi;
+use crate::providers::amazon::link_amazon_account;
 use crate::providers::google::auth::GoogleAuth;
 use crate::providers::google::{GoogleAuthCache, link_google_account};
 
@@ -39,19 +41,31 @@ const MAX_CLOCK_SKEW_SECS: i64 = 60;
 pub const MAX_REVOKED_SESSIONS: usize = 1024;
 const SESSION_VERSION: &str = "v1";
 
-/// Consumer-owned port for linking a Google account via an `oauth_token`
-/// cookie (`rust-advanced-patterns` #15). Allows HTTP tests to inject a fake.
+/// Consumer-owned port for linking photo accounts (`rust-advanced-patterns` #15).
+/// Allows HTTP tests to inject a fake.
 #[async_trait]
 pub trait AccountLinker: Send + Sync {
     async fn link_google(&self, oauth_token: &SecretText) -> AppResult<Account>;
+
+    async fn link_amazon(
+        &self,
+        _email: &str,
+        _cookies: &SecretText,
+        _tld: Option<&str>,
+    ) -> AppResult<Account> {
+        Err(AppError::BadRequest(
+            "Amazon account linking is not configured on this server".to_string(),
+        ))
+    }
 }
 
-/// Production [`AccountLinker`] backed by [`GoogleAuth`] and [`Db`].
+/// Production [`AccountLinker`] backed by [`GoogleAuth`], [`AmazonApi`], and [`Db`].
 pub struct GoogleAccountLinker {
     db: Db,
     master_key: Arc<MasterKey>,
     auth: GoogleAuth,
     auth_cache: Option<Arc<GoogleAuthCache>>,
+    amazon_api: Option<AmazonApi>,
 }
 
 impl GoogleAccountLinker {
@@ -66,7 +80,14 @@ impl GoogleAccountLinker {
             master_key,
             auth,
             auth_cache,
+            amazon_api: None,
         }
+    }
+
+    #[must_use = "builder returns a new linker with Amazon support enabled"]
+    pub fn with_amazon_api(mut self, amazon_api: AmazonApi) -> Self {
+        self.amazon_api = Some(amazon_api);
+        self
     }
 }
 
@@ -79,6 +100,20 @@ impl AccountLinker for GoogleAccountLinker {
             cache.invalidate_account(account.id);
         }
         Ok(account)
+    }
+
+    async fn link_amazon(
+        &self,
+        email: &str,
+        cookies: &SecretText,
+        tld: Option<&str>,
+    ) -> AppResult<Account> {
+        let Some(api) = &self.amazon_api else {
+            return Err(AppError::BadRequest(
+                "Amazon account linking is not configured on this server".to_string(),
+            ));
+        };
+        link_amazon_account(&self.db, &self.master_key, api, email, cookies, tld).await
     }
 }
 

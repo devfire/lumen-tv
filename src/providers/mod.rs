@@ -2,14 +2,15 @@
 //! provider-specific, while synced items land in the shared `media_items`
 //! table keyed by `(provider, provider_key)`.
 //!
-//! No registry/factory: with a single provider (Google) a direct type is
-//! simpler. The [`ImageOrigin`] port trait decouples the image cache from the
-//! concrete upstream transport so providers know nothing about caching and
-//! tests can drive the cache and HTTP stack with in-memory fakes.
+//! The [`ImageOrigin`] port trait decouples the image cache from concrete
+//! upstream transports so providers know nothing about caching and tests can
+//! drive the cache and HTTP stack with in-memory fakes.
 
+pub mod amazon;
 pub mod google;
 
 use std::str::FromStr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -24,18 +25,21 @@ use crate::error::AppError;
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
     Google,
+    Amazon,
 }
 
 impl ProviderKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Google => "google",
+            Self::Amazon => "amazon",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "google" => Some(Self::Google),
+            "amazon" => Some(Self::Amazon),
             _ => None,
         }
     }
@@ -248,6 +252,44 @@ pub trait ImageOrigin: Send + Sync {
         out: &mut (dyn AsyncWrite + Send + Unpin),
         cancel: &CancellationToken,
     ) -> Result<FetchMeta, OriginError>;
+}
+
+/// Dispatches [`ImageOrigin::fetch_image`] to the concrete provider matching
+/// `item.provider`.
+pub struct MultiProviderImageOrigin {
+    google: Arc<dyn ImageOrigin>,
+    amazon: Arc<dyn ImageOrigin>,
+}
+
+impl MultiProviderImageOrigin {
+    pub fn new(google: Arc<dyn ImageOrigin>, amazon: Arc<dyn ImageOrigin>) -> Self {
+        Self { google, amazon }
+    }
+}
+
+#[async_trait]
+impl ImageOrigin for MultiProviderImageOrigin {
+    async fn fetch_image(
+        &self,
+        item: &MediaRef,
+        size: SizeBucket,
+        max_bytes: u64,
+        out: &mut (dyn AsyncWrite + Send + Unpin),
+        cancel: &CancellationToken,
+    ) -> Result<FetchMeta, OriginError> {
+        match item.provider {
+            ProviderKind::Google => {
+                self.google
+                    .fetch_image(item, size, max_bytes, out, cancel)
+                    .await
+            }
+            ProviderKind::Amazon => {
+                self.amazon
+                    .fetch_image(item, size, max_bytes, out, cancel)
+                    .await
+            }
+        }
+    }
 }
 
 #[cfg(test)]

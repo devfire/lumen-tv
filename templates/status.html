@@ -68,7 +68,7 @@
 <div class="nav-links">
 <a href="/" aria-current="page">Status</a>
 <a href="/pair">Approve TV</a>
-<a href="/link">Link Google</a>
+<a href="/link">Link Account</a>
 </div>
 <form method="post" action="/logout">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -150,7 +150,7 @@
   <div class="card-header">
     <h2>Linked accounts</h2>
     <div class="actions">
-      <a class="btn btn-secondary btn-sm" href="/link">Link Google account</a>
+      <a class="btn btn-secondary btn-sm" href="/link">Link account</a>
       {% if !accounts.is_empty() && sync_available %}
       <form method="post" action="/sync" style="margin: 0;">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

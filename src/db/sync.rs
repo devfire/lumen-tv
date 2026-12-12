@@ -446,6 +446,19 @@ impl Db {
             }
         };
 
+        let account_provider: String =
+            match sqlx::query_scalar("SELECT provider FROM accounts WHERE id = ?")
+                .bind(account_id)
+                .fetch_optional(&mut *tx)
+                .await?
+            {
+                Some(p) => p,
+                None => {
+                    rollback_tx(tx).await;
+                    return Err(AppError::NotFound);
+                }
+            };
+
         let mut purged_cache_files: Vec<PurgedCacheFile> = Vec::new();
 
         for item in items {
@@ -455,8 +468,9 @@ impl Db {
                      width, height, size_bytes, taken_at, tz_offset, content_version, \
                      location_name, is_trashed, is_archived, is_favorite, is_locked, \
                      collection_key, sync_generation, updated_at \
-                 ) VALUES (?, 'google', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (account_id, provider_key) DO UPDATE SET \
+                     provider = excluded.provider, \
                      dedup_key = excluded.dedup_key, kind = excluded.kind, \
                      file_name = excluded.file_name, width = excluded.width, \
                      height = excluded.height, size_bytes = excluded.size_bytes, \
@@ -470,6 +484,7 @@ impl Db {
                      updated_at = excluded.updated_at",
             )
             .bind(account_id)
+            .bind(&account_provider)
             .bind(&item.media_key)
             .bind(&item.dedup_key)
             .bind(item.kind.as_str())

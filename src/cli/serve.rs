@@ -11,10 +11,16 @@ use lumen_tv::db::Db;
 use lumen_tv::error::AppError;
 use lumen_tv::http::web::{AdminAuth, GoogleAccountLinker};
 use lumen_tv::http::{AppState, serve};
+use lumen_tv::providers::MultiProviderImageOrigin;
+use lumen_tv::providers::amazon::AmazonImageOrigin;
+use lumen_tv::providers::amazon::api::AmazonApi;
 use lumen_tv::providers::google::api::GoogleApi;
 use lumen_tv::providers::google::auth::GoogleAuth;
 use lumen_tv::providers::google::{GoogleAuthCache, GoogleImageOrigin};
-use lumen_tv::sync_worker::{DEFAULT_CACHE_GC_INTERVAL, GoogleAccountSyncer, SyncWorker};
+use lumen_tv::sync_worker::{
+    AmazonAccountSyncer, DEFAULT_CACHE_GC_INTERVAL, GoogleAccountSyncer,
+    MultiProviderAccountSyncer, SyncWorker,
+};
 
 pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
     let cfg = Config::load(config_path)?;
@@ -31,19 +37,26 @@ pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
         }
         let auth = GoogleAuth::new()?;
         let api = GoogleApi::new()?;
+        let amazon_api = AmazonApi::new()?;
         let auth_cache = Arc::new(GoogleAuthCache::new(
             db.clone(),
             Arc::clone(&key),
             auth.clone(),
         ));
-        let origin = Arc::new(GoogleImageOrigin::with_auth_cache(
+        let google_origin = Arc::new(GoogleImageOrigin::with_auth_cache(
             db.clone(),
             Arc::clone(&auth_cache),
             api.clone(),
         ));
+        let amazon_origin = Arc::new(AmazonImageOrigin::new(
+            db.clone(),
+            Arc::clone(&key),
+            amazon_api.clone(),
+        ));
+        let origin = Arc::new(MultiProviderImageOrigin::new(google_origin, amazon_origin));
         let cache_dir = cfg.cache_dir();
         let cache = PassThroughCache::try_new(db.clone(), origin, cache_dir, cfg.cache().clone())?;
-        let syncer = Arc::new(
+        let google_syncer = Arc::new(
             GoogleAccountSyncer::with_auth_cache(
                 db.clone(),
                 Arc::clone(&key),
@@ -52,6 +65,15 @@ pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
             )
             .with_cache(cache.clone()),
         );
+        let amazon_syncer = Arc::new(
+            AmazonAccountSyncer::new(db.clone(), Arc::clone(&key), amazon_api.clone())
+                .with_cache(cache.clone()),
+        );
+        let syncer = Arc::new(MultiProviderAccountSyncer::new(
+            db.clone(),
+            google_syncer,
+            amazon_syncer,
+        ));
         let sync_worker = SyncWorker::new(
             db.clone(),
             syncer,
@@ -60,12 +82,15 @@ pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
         sync_worker.start_periodic();
         sync_worker.start_cache_janitor(cache.clone(), DEFAULT_CACHE_GC_INTERVAL);
 
-        let linker = Arc::new(GoogleAccountLinker::new(
-            db.clone(),
-            Arc::clone(&key),
-            auth,
-            Some(Arc::clone(&auth_cache)),
-        ));
+        let linker = Arc::new(
+            GoogleAccountLinker::new(
+                db.clone(),
+                Arc::clone(&key),
+                auth,
+                Some(Arc::clone(&auth_cache)),
+            )
+            .with_amazon_api(amazon_api),
+        );
         let mut state = AppState::new(db.clone(), cache)
             .with_sync_worker(sync_worker)
             .with_account_linker(linker)

@@ -74,6 +74,7 @@ pub(super) struct StatusTemplate<'a> {
 pub(super) struct LinkTemplate<'a> {
     pub(super) csrf_token: &'a str,
     pub(super) error: Option<&'a str>,
+    pub(super) amazon_error: Option<&'a str>,
     pub(super) linker_available: bool,
     pub(super) paired_device_count: usize,
 }

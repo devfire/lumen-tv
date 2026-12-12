@@ -1,10 +1,10 @@
 {% extends "base.html" %}
-{% block title %}Link Google Account — Lumen TV{% endblock %}
+{% block title %}Link Account — Lumen TV{% endblock %}
 {% block nav %}
 <div class="nav-links">
 <a href="/">Status</a>
 <a href="/pair">Approve TV</a>
-<a href="/link" aria-current="page">Link Google</a>
+<a href="/link" aria-current="page">Link Account</a>
 </div>
 <form method="post" action="/logout">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -13,10 +13,12 @@
 {% endblock %}
 {% block content %}
 <div class="page-head">
-  <h1>Link Google Photos</h1>
-  <p class="muted">Connect a Google account so its photos can flow to your TVs.</p>
+  <h1>Link Photo Account</h1>
+  <p class="muted">Connect a Google Photos or Amazon Photos account so its photos can flow to your TVs.</p>
 </div>
+
 <div class="card">
+  <h2>Google Photos</h2>
   {% match error %}
     {% when Some with (msg) %}
     <div class="banner banner-err">{{ msg }}</div>
@@ -49,10 +51,66 @@
       </label>
     </div>
     {% endif %}
-    <button type="submit">Link account</button>
+    <button type="submit">Link Google account</button>
   </form>
   {% else %}
-  <p class="empty-state">Google account linking is not configured on this server instance.</p>
+  <p class="empty-state">Account linking is not configured on this server instance.</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Amazon Photos</h2>
+  {% match amazon_error %}
+    {% when Some with (msg) %}
+    <div class="banner banner-err">{{ msg }}</div>
+    {% when None %}
+  {% endmatch %}
+  <ol class="steps">
+    <li>Sign in to <a href="https://www.amazon.com/photos"><code class="url-code">https://www.amazon.com/photos</code></a> (or your regional Amazon domain) in a desktop browser.</li>
+    <li>Open browser DevTools &rarr; <strong>Application</strong> (or Storage) &rarr; <strong>Cookies</strong> &rarr; <code>www.amazon.&lt;tld&gt;</code>.</li>
+    <li>Copy the values of <code>session-id</code>, <code>ubid-main</code> (or regional <code>ubid-acb*</code>), and <code>at-main</code> (or regional <code>at-acb*</code>) into the three fields below.</li>
+  </ol>
+
+  {% if linker_available %}
+  <form method="post" action="/link/amazon">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="amazon_email">Account email or label</label>
+    <input id="amazon_email" type="text" name="email" autocomplete="off" required placeholder="you@example.com">
+
+    <label for="amazon_tld">Amazon region</label>
+    <select id="amazon_tld" name="tld">
+      <option value="com" selected>amazon.com (US — ubid-main / at-main)</option>
+      <option value="ca">amazon.ca (Canada — ubid-acbca / at-acbca)</option>
+      <option value="co.uk">amazon.co.uk (UK — ubid-acbuk / at-acbuk)</option>
+      <option value="de">amazon.de (Germany — ubid-acbde / at-acbde)</option>
+      <option value="fr">amazon.fr (France — ubid-acbfr / at-acbfr)</option>
+      <option value="it">amazon.it (Italy — ubid-acbit / at-acbit)</option>
+      <option value="es">amazon.es (Spain — ubid-acbes / at-acbes)</option>
+      <option value="co.jp">amazon.co.jp (Japan — ubid-acbjp / at-acbjp)</option>
+      <option value="com.au">amazon.com.au (Australia — ubid-acbau / at-acbau)</option>
+    </select>
+
+    <label for="amazon_session_id"><code>session-id</code> cookie value</label>
+    <input id="amazon_session_id" type="text" name="session_id" autocomplete="off" spellcheck="false" required placeholder="133-1234567-1234567">
+
+    <label for="amazon_ubid"><code>ubid-main</code> (or <code>ubid-acb*</code>) cookie value</label>
+    <input id="amazon_ubid" type="text" name="ubid" autocomplete="off" spellcheck="false" required placeholder="133-1234567-1234567">
+
+    <label for="amazon_at"><code>at-main</code> (or <code>at-acb*</code>) cookie value</label>
+    <input id="amazon_at" type="text" name="at" autocomplete="off" spellcheck="false" required placeholder="Atza|...">
+
+    {% if paired_device_count > 0 %}
+    <div class="check-list">
+      <label class="check-row">
+        <input type="checkbox" name="link_all_devices" value="1" checked>
+        <span>Grant all {{ paired_device_count }} paired TV(s) access to this account</span>
+      </label>
+    </div>
+    {% endif %}
+    <button type="submit">Link Amazon account</button>
+  </form>
+  {% else %}
+  <p class="empty-state">Account linking is not configured on this server instance.</p>
   {% endif %}
 </div>
 {% endblock %}

@@ -3,11 +3,11 @@
 Self-hosted, single-household Rust backend proxy for an Android TV photo slideshow app.
 
 Lumen TV:
-- Holds your Google credentials encrypted at rest (ChaCha20-Poly1305) — TVs never see Google tokens or Google URLs.
-- Syncs your Google Photos library via the unofficial Google Photos mobile API (resumable initial sync + periodic delta sync).
+- Holds your Google Photos and Amazon Photos credentials encrypted at rest (ChaCha20-Poly1305) — TVs never see provider tokens, cookies, or upstream URLs.
+- Syncs your Google Photos library (resumable initial sync + periodic delta sync) and Amazon Photos library (resumable mark-and-sweep sync).
 - Serves a deterministic, deduplicated, stateless whole-library or per-album photo slideshow over a provider-neutral HTTP API.
 - Proxies image bytes through a local disk cache with TTL, stale-if-error grace, negative caching, LRU eviction, and bounded prefetch.
-- Includes a lightweight household admin web UI for linking Google accounts, approving TV pairings, and monitoring/triggering syncs.
+- Includes a lightweight household admin web UI for linking accounts, approving TV pairings, and monitoring/triggering syncs.
 
 > **Scope**: whole-library and per-album photo slideshows (photos only, excluding trashed, archived, and locked items, deduplicated by Google's `dedup_key`). No video or favorites filters.
 
@@ -116,6 +116,64 @@ Initial syncs are committed one page per SQLite transaction, so if interrupted t
 
 ---
 
+## Linking an Amazon Photos Account
+
+Lumen authenticates against Amazon Photos using three browser session cookies extracted from a logged-in desktop browser session, then encrypts and stores them at rest with ChaCha20-Poly1305.
+
+> **Use a laptop or desktop browser** for this step so you can copy cookies from DevTools.
+
+### Step 1: Obtain your Amazon Photos session cookies
+
+1. Sign in to Amazon Photos in a desktop browser:
+   - US: `https://www.amazon.com/photos`
+   - Regional: `amazon.ca`, `amazon.co.uk`, `amazon.de`, `amazon.fr`, `amazon.it`, `amazon.es`, `amazon.co.jp`, or `amazon.com.au`
+2. Open browser DevTools (`F12` or `Cmd+Opt+I`):
+   - **Chrome / Edge / Brave**: **Application** tab → **Cookies** → `https://www.amazon.<tld>`
+   - **Firefox**: **Storage** tab → **Cookies** → `https://www.amazon.<tld>`
+3. Copy the values of these three cookies:
+   - **`session-id`** (e.g. `133-1234567-1234567`)
+   - **`ubid-main`** (or your regional equivalent: `ubid-acbca`, `ubid-acbuk`, `ubid-acbde`, `ubid-acbfr`, `ubid-acbit`, `ubid-acbes`, `ubid-acbjp`, `ubid-acbau`)
+   - **`at-main`** (or your regional equivalent: `at-acbca`, `at-acbuk`, `at-acbde`, `at-acbfr`, `at-acbit`, `at-acbes`, `at-acbjp`, `at-acbau` — starts with `Atza|...`)
+
+Lumen accepts the cookies in any of these formats (both hyphenated and underscore keys such as `ubid_main` / `at_main` are accepted):
+- A `Cookie` header string: `session-id=...; ubid-main=...; at-main=...` (extra cookies in a pasted browser `Cookie` header are ignored)
+- A JSON object: `{"session-id": "...", "ubid-main": "...", "at-main": "..."}`
+- Newline-separated `key=value` pairs
+
+### Step 2: Link the account via CLI
+
+Pass the cookies via `LUMEN_AMAZON_COOKIES` rather than `--cookies` so secrets stay out of shell history. Add `--link-devices` to grant all existing paired TVs access immediately:
+
+```sh
+# Local binary
+export LUMEN_AMAZON_COOKIES='session-id=133-...; ubid-main=133-...; at-main=Atza|...'
+lumen amazon link --email you@example.com --link-devices
+
+# Docker Compose
+LUMEN_AMAZON_COOKIES='session-id=133-...; ubid-main=133-...; at-main=Atza|...' \
+  docker compose exec -T -e LUMEN_AMAZON_COOKIES lumen \
+  lumen amazon link --email you@example.com --link-devices
+```
+
+Lumen verifies the cookies against Amazon's `/drive/v1/account/usage` endpoint before saving. The regional domain (`com`, `ca`, `co.uk`, `de`, `fr`, `it`, `es`, `co.jp`, `com.au`) is inferred automatically from your `ubid-*`/`at-*` cookie names; you can override it with `--tld <tld>` if needed.
+
+### Syncing, re-linking, and unlinking
+
+- **Sync**: Once linked, the background sync worker syncs Amazon accounts automatically alongside Google accounts. To sync immediately from the CLI:
+  ```sh
+  lumen amazon sync
+  # or inside Docker Compose:
+  docker compose exec lumen lumen amazon sync
+  ```
+  Pages commit transactionally to SQLite (resuming from the last offset on interruption) and sweep deleted photos on completion.
+- **Expired cookies (`needs_relink`)**: Amazon browser cookies expire periodically. When an account enters `needs_relink`, grab fresh cookies from Amazon Photos in your browser and re-run `lumen amazon link --email <same-email>` to update the stored credentials in place.
+- **Unlink**: Permanently remove an Amazon account, its synced metadata, and its cached images:
+  ```sh
+  lumen amazon unlink <ACCOUNT_ID>
+  ```
+
+---
+
 ## Pairing a TV
 
 Pairing uses a device-code flow (codes expire after 10 minutes, are single-use, and lock after 5 failed guesses):
@@ -168,6 +226,7 @@ Lumen loads defaults → TOML config file (if present) → environment variable 
 | `LUMEN_SECRET_KEY` | *(none)* | Base64-encoded 32-byte master key. Falls back to `<data_dir>/secret.key` (fails closed if missing). |
 | `LUMEN_ADMIN_PASSWORD` | *(none)* | Password for the admin web UI. If unset, all admin routes fail closed with `503 Service Unavailable`. |
 | `LUMEN_OAUTH_TOKEN` | *(none)* | Single-use Google EmbeddedSetup cookie for `lumen google link` CLI. |
+| `LUMEN_AMAZON_COOKIES` | *(none)* | Amazon Photos session cookies (`session-id`, `ubid-*`, `at-*`) for `lumen amazon link` CLI. |
 | `RUST_LOG` | `info` | `tracing` log filter (e.g. `info`, `lumen_tv=debug`). |
 
 ### Example `config.toml`
@@ -207,6 +266,10 @@ lumen [--config <PATH>] <COMMAND>
 | `lumen serve` | Start the HTTP server (TV API, pairing, image proxy, admin web UI, background sync worker, and 10-minute cache janitor). |
 | `lumen google link` | Link a Google account using `LUMEN_OAUTH_TOKEN` (or `--oauth-token`). |
 | `lumen google sync [--account-id <ID>]` | Run an init or delta sync for all (or one) linked Google accounts. |
+| `lumen google unlink <ACCOUNT_ID>` | Permanently unlink a Google account and purge its metadata and cached images. |
+| `lumen amazon link --email <EMAIL> [--tld <TLD>] [--link-devices]` | Link or relink an Amazon Photos account using `LUMEN_AMAZON_COOKIES` (or `--cookies`). |
+| `lumen amazon sync [--account-id <ID>] [--resync]` | Sync all (or one) linked Amazon Photos accounts. |
+| `lumen amazon unlink <ACCOUNT_ID>` | Permanently unlink an Amazon Photos account and purge its metadata and cached images. |
 | `lumen pair approve <CODE> [--name <NAME>] [--account-id <ID>]` | Approve a pending TV pairing code from the CLI. |
 | `lumen cache gc` | Run offline cache GC (expired entries, missing files, LRU eviction over `cache.max_bytes`, orphan cleanup). |
 

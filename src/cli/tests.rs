@@ -135,4 +135,50 @@ fn pair_and_google_lifecycle_cli_subcommands_parse() {
             action: GoogleCommand::Unlink { account_id: 9 }
         }
     ));
+
+    let amz_link = Cli::try_parse_from([
+        "lumen",
+        "amazon",
+        "link",
+        "--email",
+        "a@example.com",
+        "--cookies",
+        "session-id=1; ubid-main=2; at-main=3",
+        "--tld",
+        "ca",
+        "--link-devices",
+    ])
+    .expect("amazon link");
+    assert!(matches!(
+        amz_link.command,
+        Command::Amazon {
+            action: super::args::AmazonCommand::Link {
+                ref email,
+                tld: Some(ref tld),
+                link_devices: true,
+                ..
+            }
+        } if email == "a@example.com" && tld == "ca"
+    ));
+
+    let amz_sync =
+        Cli::try_parse_from(["lumen", "amazon", "sync", "--resync"]).expect("amazon sync");
+    assert!(matches!(
+        amz_sync.command,
+        Command::Amazon {
+            action: super::args::AmazonCommand::Sync {
+                account_id: None,
+                resync: true,
+            }
+        }
+    ));
+
+    let amz_unlink =
+        Cli::try_parse_from(["lumen", "amazon", "unlink", "12"]).expect("amazon unlink");
+    assert!(matches!(
+        amz_unlink.command,
+        Command::Amazon {
+            action: super::args::AmazonCommand::Unlink { account_id: 12 }
+        }
+    ));
 }

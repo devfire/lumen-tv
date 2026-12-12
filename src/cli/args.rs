@@ -37,6 +37,11 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: GoogleCommand,
     },
+    /// Amazon Photos account commands.
+    Amazon {
+        #[command(subcommand)]
+        action: AmazonCommand,
+    },
     /// Local image cache maintenance commands.
     Cache {
         #[command(subcommand)]
@@ -110,6 +115,43 @@ pub(super) enum GoogleCommand {
         account_id: Option<i64>,
         /// Force a full mark-and-sweep resync (transitions Ready/Initializing
         /// accounts to needs_resync before syncing).
+        #[arg(long, alias = "full")]
+        resync: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum AmazonCommand {
+    /// Link an Amazon Photos account using browser session cookies
+    /// (`session-id`, `ubid-main`, `at-main`, or regional equivalents).
+    /// Prefer LUMEN_AMAZON_COOKIES over the flag so secrets stay out of shell history.
+    Link {
+        /// Account email or label identifying this Amazon Photos account.
+        #[arg(long)]
+        email: String,
+        /// Cookie header string, newline key=value pairs, or JSON object.
+        #[arg(long, env = "LUMEN_AMAZON_COOKIES", hide_env_values = true)]
+        cookies: Option<SecretText>,
+        /// Optional Amazon regional TLD override (e.g. com, ca, co.uk, de, fr, it, es, co.jp, com.au).
+        #[arg(long)]
+        tld: Option<String>,
+        /// Grant all existing paired TV devices access to this account.
+        #[arg(long)]
+        link_devices: bool,
+    },
+    /// Permanently unlink an Amazon Photos account and remove its synced
+    /// metadata and cached images.
+    Unlink {
+        /// Account id to unlink.
+        account_id: i64,
+    },
+    /// Sync linked Amazon Photos accounts and print counts.
+    /// Resumes from the last committed offset after a crash.
+    Sync {
+        /// Only sync this account id (default: all linked Amazon accounts).
+        #[arg(long)]
+        account_id: Option<i64>,
+        /// Force a full resync from offset 0.
         #[arg(long, alias = "full")]
         resync: bool,
     },

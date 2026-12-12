@@ -10,6 +10,9 @@ use crate::cache::PassThroughCache;
 use crate::crypto::MasterKey;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
+use crate::providers::ProviderKind;
+use crate::providers::amazon::api::AmazonApi;
+use crate::providers::amazon::sync::{AmazonLibrary, sync_amazon_account, sync_amazon_lifecycle};
 use crate::providers::google::GoogleAuthCache;
 use crate::providers::google::api::GoogleApi;
 use crate::providers::google::auth::GoogleAuth;
@@ -93,6 +96,87 @@ impl AccountSyncer for GoogleAccountSyncer {
             res
         })
         .await
+    }
+}
+
+/// Production [`AccountSyncer`] wired to Amazon Photos library sync.
+pub struct AmazonAccountSyncer {
+    db: Db,
+    master_key: Arc<MasterKey>,
+    api: AmazonApi,
+    cache: Option<PassThroughCache>,
+}
+
+impl AmazonAccountSyncer {
+    pub fn new(db: Db, master_key: Arc<MasterKey>, api: AmazonApi) -> Self {
+        Self {
+            db,
+            master_key,
+            api,
+            cache: None,
+        }
+    }
+
+    /// Attach the live disk cache so swept or trashed Amazon photos are
+    /// unlinked from disk immediately on sync page commit.
+    pub fn with_cache(mut self, cache: PassThroughCache) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+}
+
+#[async_trait]
+impl AccountSyncer for AmazonAccountSyncer {
+    async fn sync_account(
+        &self,
+        account_id: i64,
+        cancel: CancellationToken,
+    ) -> AppResult<SyncReport> {
+        let api = self.api.clone();
+        let db = self.db.clone();
+        let cache_purge = self.cache.clone().map(CachePurgeTarget::Live);
+        sync_amazon_lifecycle(&self.db, account_id, &self.master_key, |cookies| async move {
+            let source = AmazonLibrary::new(&api, &cookies);
+            sync_amazon_account(&db, &source, account_id, &cancel, cache_purge).await
+        })
+        .await
+    }
+}
+
+/// Dispatches [`AccountSyncer::sync_account`] by the account's stored
+/// [`ProviderKind`].
+pub struct MultiProviderAccountSyncer {
+    db: Db,
+    google: Arc<dyn AccountSyncer>,
+    amazon: Arc<dyn AccountSyncer>,
+}
+
+impl MultiProviderAccountSyncer {
+    pub fn new(
+        db: Db,
+        google: Arc<dyn AccountSyncer>,
+        amazon: Arc<dyn AccountSyncer>,
+    ) -> Self {
+        Self { db, google, amazon }
+    }
+}
+
+#[async_trait]
+impl AccountSyncer for MultiProviderAccountSyncer {
+    async fn sync_account(
+        &self,
+        account_id: i64,
+        cancel: CancellationToken,
+    ) -> AppResult<SyncReport> {
+        let account = self
+            .db
+            .get_account(account_id)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        match account.provider {
+            ProviderKind::Google => self.google.sync_account(account_id, cancel).await,
+            ProviderKind::Amazon => self.amazon.sync_account(account_id, cancel).await,
+        }
     }
 }
 

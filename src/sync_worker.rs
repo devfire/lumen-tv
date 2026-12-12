@@ -28,7 +28,10 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use syncer::{AccountSyncer, FixedJitter, GoogleAccountSyncer, JitterSource, RandomJitter};
+pub use syncer::{
+    AccountSyncer, AmazonAccountSyncer, FixedJitter, GoogleAccountSyncer, JitterSource,
+    MultiProviderAccountSyncer, RandomJitter,
+};
 pub use types::{DEFAULT_CACHE_GC_INTERVAL, SyncDrainReport, TriggerAllSummary, TriggerOutcome};
 
 use std::collections::{HashMap, HashSet};

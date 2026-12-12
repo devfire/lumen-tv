@@ -1,5 +1,6 @@
 //! CLI argument parsing and subcommand dispatch.
 
+mod amazon;
 mod args;
 mod cache;
 mod doctor;
@@ -34,6 +35,7 @@ pub async fn run() -> Result<(), AppError> {
         Command::Serve => serve::run(&config_path).await,
         Command::Pair { action } => pair::run(action, &config_path).await,
         Command::Google { action } => google::run(action, &config_path).await,
+        Command::Amazon { action } => amazon::run(action, &config_path).await,
         Command::Cache { action } => cache::run(action, &config_path).await,
     }
 }

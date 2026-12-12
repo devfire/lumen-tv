@@ -78,6 +78,7 @@ pub fn web_router() -> Router<AppState> {
         .route("/login", get(login::get_login).post(login::post_login))
         .route("/logout", post(login::post_logout))
         .route("/link", get(link::get_link).post(link::post_link))
+        .route("/link/amazon", post(link::post_link_amazon))
         .route("/pair", get(pair::get_pair).post(pair::post_pair))
         .route(
             "/devices/{id}/accounts",

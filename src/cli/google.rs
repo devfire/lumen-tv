@@ -7,6 +7,7 @@ use lumen_tv::config::Config;
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::Db;
 use lumen_tv::error::AppError;
+use lumen_tv::providers::ProviderKind;
 use lumen_tv::providers::google::api::GoogleApi;
 use lumen_tv::providers::google::auth::{AccountAuth, GoogleAuth};
 use lumen_tv::providers::google::link_google_account;
@@ -105,6 +106,7 @@ async fn sync(config_path: &Path, account_id: Option<i64>, resync: bool) -> Resu
         let accounts = db.list_accounts().await?;
         let accounts: Vec<_> = accounts
             .into_iter()
+            .filter(|a| a.provider == ProviderKind::Google)
             .filter(|a| account_id.is_none_or(|want| a.id == want))
             .collect();
         if accounts.is_empty() {

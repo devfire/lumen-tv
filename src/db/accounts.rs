@@ -141,7 +141,37 @@ impl Db {
         master_token: &SecretText,
         android_id: &str,
     ) -> AppResult<Account> {
-        let provider = ProviderKind::Google;
+        self.upsert_account_inner(
+            ProviderKind::Google,
+            key,
+            email,
+            master_token,
+            Some(android_id),
+        )
+        .await
+    }
+
+    /// Insert or refresh an Amazon Photos account for `email`, encrypting the
+    /// serialized cookie credentials under its row AAD and incrementing
+    /// `secret_generation`. Returns the stored row.
+    pub async fn upsert_amazon_account(
+        &self,
+        key: &MasterKey,
+        email: &str,
+        secret: &SecretText,
+    ) -> AppResult<Account> {
+        self.upsert_account_inner(ProviderKind::Amazon, key, email, secret, None)
+            .await
+    }
+
+    async fn upsert_account_inner(
+        &self,
+        provider: ProviderKind,
+        key: &MasterKey,
+        email: &str,
+        secret: &SecretText,
+        android_id: Option<&str>,
+    ) -> AppResult<Account> {
         let normalized_email = normalize_email(email);
         let mut tx = self.begin_immediate().await?;
 
@@ -177,7 +207,7 @@ impl Db {
         };
 
         let blob = key.encrypt(
-            master_token.expose().as_bytes(),
+            secret.expose().as_bytes(),
             &account_aad(account_id, provider),
         )?;
         sqlx::query(
