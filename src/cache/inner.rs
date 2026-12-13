@@ -200,11 +200,11 @@ impl Inner {
     }
 
     pub(super) fn adjust_approx_bytes(&self, added: u64, removed: u64) -> u64 {
-        // Closure always returns `Some`, so `fetch_update` always succeeds.
+        // Closure always returns `Some`, so `try_update` always succeeds.
         let mut updated = 0;
         let res = self
             .approx_bytes
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
                 let next = cur.saturating_add(added).saturating_sub(removed);
                 updated = next;
                 Some(next)
@@ -217,10 +217,10 @@ impl Inner {
         if removed == 0 {
             return;
         }
-        // Closure always returns `Some`, so `fetch_update` always succeeds.
+        // Closure always returns `Some`, so `try_update` always succeeds.
         let res = self
             .approx_bytes
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
                 Some(cur.saturating_sub(removed))
             });
         debug_assert!(res.is_ok());
