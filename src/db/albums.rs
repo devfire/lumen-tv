@@ -234,12 +234,14 @@ mod tests {
         let (db, account, other, device_id) = seed().await;
         let tokyo = insert_album(&db, account, "ALB1", "Tokyo").await;
         let _hidden = insert_album(&db, other, "ALB2", "Hidden").await;
-        // Two copies of one photo in ALB1 (dedup D1) + one other photo,
-        // one video copy (ineligible), one library copy outside the album.
+        // Two copies of one photo in ALB1 (dedup D1) + one other photo + one
+        // Google video (eligible), one `other` copy (ineligible), one library
+        // copy outside the album.
         let winner = insert_copy(&db, account, "k1", "D1", Some("ALB1"), "photo").await;
         let _dupe = insert_copy(&db, account, "k2", "D1", Some("ALB1"), "photo").await;
         let _other_photo = insert_copy(&db, account, "k3", "D2", Some("ALB1"), "photo").await;
         let _video = insert_copy(&db, account, "k4", "D3", Some("ALB1"), "video").await;
+        let _other_kind = insert_copy(&db, account, "k4b", "D3B", Some("ALB1"), "other").await;
         let _library = insert_copy(&db, account, "k5", "D4", Some("HOME"), "photo").await;
 
         let summaries = db
@@ -249,7 +251,7 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].album.id, tokyo);
         assert_eq!(summaries[0].album.title.as_deref(), Some("Tokyo"));
-        assert_eq!(summaries[0].eligible_count, 2);
+        assert_eq!(summaries[0].eligible_count, 3);
         assert_eq!(summaries[0].cover_media_id, Some(winner));
 
         let album = db
@@ -264,7 +266,7 @@ mod tests {
             .expect("scoped ids");
         tx.finish().await.expect("finish");
         ids.sort_unstable();
-        assert_eq!(ids.len(), 2);
+        assert_eq!(ids.len(), 3);
         assert!(ids.contains(&winner));
 
         // Album on an unlinked account is invisible.
@@ -289,11 +291,11 @@ mod tests {
         let (db, account, _other, device_id) = seed().await;
         let visible = insert_album(&db, account, "ALB_OK", "Visible").await;
         let _empty = insert_album(&db, account, "ALB_EMPTY", "Empty").await;
-        let _video_only = insert_album(&db, account, "ALB_VID", "Videos").await;
+        let _other_only = insert_album(&db, account, "ALB_OTHER", "Other").await;
         let _trashed_only = insert_album(&db, account, "ALB_TRASH", "Trashed").await;
 
         insert_copy(&db, account, "k_ok", "D_OK", Some("ALB_OK"), "photo").await;
-        insert_copy(&db, account, "k_vid", "D_VID", Some("ALB_VID"), "video").await;
+        insert_copy(&db, account, "k_other", "D_OTHER", Some("ALB_OTHER"), "other").await;
         let trashed_id =
             insert_copy(&db, account, "k_tr", "D_TR", Some("ALB_TRASH"), "photo").await;
         sqlx::query("UPDATE media_items SET is_trashed = 1 WHERE id = ?")

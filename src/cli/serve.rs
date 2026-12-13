@@ -16,7 +16,7 @@ use lumen_tv::providers::amazon::AmazonImageOrigin;
 use lumen_tv::providers::amazon::api::AmazonApi;
 use lumen_tv::providers::google::api::GoogleApi;
 use lumen_tv::providers::google::auth::GoogleAuth;
-use lumen_tv::providers::google::{GoogleAuthCache, GoogleImageOrigin};
+use lumen_tv::providers::google::{GoogleAuthCache, GoogleImageOrigin, GoogleVideoOrigin};
 use lumen_tv::sync_worker::{
     AmazonAccountSyncer, DEFAULT_CACHE_GC_INTERVAL, GoogleAccountSyncer,
     MultiProviderAccountSyncer, SyncWorker,
@@ -44,6 +44,11 @@ pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
             auth.clone(),
         ));
         let google_origin = Arc::new(GoogleImageOrigin::with_auth_cache(
+            db.clone(),
+            Arc::clone(&auth_cache),
+            api.clone(),
+        ));
+        let google_video_origin = Arc::new(GoogleVideoOrigin::with_auth_cache(
             db.clone(),
             Arc::clone(&auth_cache),
             api.clone(),
@@ -94,7 +99,8 @@ pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
         let mut state = AppState::new(db.clone(), cache)
             .with_sync_worker(sync_worker)
             .with_account_linker(linker)
-            .with_auth_cache(auth_cache);
+            .with_auth_cache(auth_cache)
+            .with_video_origin(google_video_origin);
         if let Some(admin_pw) = cfg.admin_password().cloned() {
             state = state.with_admin_auth(AdminAuth::from_master_key(&key, admin_pw));
         } else {

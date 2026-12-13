@@ -26,7 +26,7 @@ fn map_auth_error(err: AuthError) -> OriginError {
     }
 }
 
-fn validate_media_key(media_key: &str) -> Result<(), OriginError> {
+pub(super) fn validate_media_key(media_key: &str) -> Result<(), OriginError> {
     if media_key.is_empty()
         || media_key.len() > MAX_MEDIA_KEY_LEN
         || !media_key

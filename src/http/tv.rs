@@ -15,19 +15,22 @@ use axum::body::Body;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
-    AGE, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_RANGES, AGE, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    IF_NONE_MATCH, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use tokio_util::io::ReaderStream;
+use tokio_util::sync::CancellationToken;
 
 use crate::cache::CacheHit;
 use crate::db::albums::AlbumRecord;
 use crate::db::media::MediaRecord;
 use crate::error::{AppError, AppResult};
-use crate::providers::{MediaRef, SizeBucket};
+use crate::providers::google::api::validate_range_header;
+use crate::providers::{MediaKind, MediaRef, OriginError, SizeBucket, VideoStatus};
 use crate::slideshow::{self, SlideEntry};
 
 use super::transfer_log::{MeteredReader, NewImageTransfer};
@@ -83,12 +86,15 @@ pub struct MeAccount {
 #[derive(Debug, Serialize)]
 pub struct SlideItemDto {
     pub id: i64,
+    pub kind: MediaKind,
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub taken_at: i64,
     pub tz_offset: i64,
     pub location: Option<String>,
     pub image_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -184,14 +190,20 @@ fn parse_bucket(raw: Option<&str>) -> AppResult<SizeBucket> {
 }
 
 fn slide_item_dto(rec: &MediaRecord, bucket: SizeBucket) -> SlideItemDto {
+    let video_url = match rec.kind {
+        MediaKind::Video => Some(format!("/v1/media/{}/video", rec.id)),
+        MediaKind::Photo | MediaKind::Other => None,
+    };
     SlideItemDto {
         id: rec.id,
+        kind: rec.kind,
         width: rec.width,
         height: rec.height,
         taken_at: rec.taken_at,
         tz_offset: rec.tz_offset,
         location: rec.location_name.clone(),
         image_url: format!("/v1/media/{}/image?size={}", rec.id, bucket.as_str()),
+        video_url,
     }
 }
 
@@ -418,6 +430,107 @@ pub async fn get_media_image(
         })?,
     );
     resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(content_length));
+    Ok(resp)
+}
+
+fn map_video_origin_error(err: OriginError) -> AppError {
+    match err {
+        OriginError::NotFound => AppError::NotFound,
+        OriginError::NeedsRelink => AppError::NeedsRelink,
+        OriginError::Cancelled => AppError::Cancelled,
+        OriginError::InvalidContentType(ct) => {
+            AppError::Upstream(format!("video origin returned invalid content-type: {ct}"))
+        }
+        OriginError::TooLarge { max_bytes } => {
+            AppError::PayloadTooLarge(format!("video exceeded {max_bytes} bytes"))
+        }
+        OriginError::Upstream(msg) => AppError::Upstream(msg),
+    }
+}
+
+/// `GET /v1/media/{id}/video` — account-scoped Range-capable video stream at
+/// the highest transcoded resolution available from the provider.
+pub async fn get_media_video(
+    State(state): State<AppState>,
+    DeviceAuth(device): DeviceAuth,
+    path: Result<Path<i64>, PathRejection>,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let Path(media_id) = path.map_err(|e| AppError::BadRequest(e.body_text()))?;
+
+    let range = match headers.get(RANGE) {
+        None => None,
+        Some(raw) => {
+            let s = raw
+                .to_str()
+                .map_err(|_| AppError::BadRequest("Range header must be valid ASCII".to_string()))?;
+            let valid = validate_range_header(s)
+                .map_err(|_| AppError::BadRequest("invalid Range header".to_string()))?;
+            Some(valid)
+        }
+    };
+
+    let record = state
+        .db
+        .get_media_item(media_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if !record.is_slideshow_eligible() || record.kind != MediaKind::Video {
+        return Err(AppError::NotFound);
+    }
+    if !state
+        .db
+        .device_can_access_account(
+            crate::db::DeviceId(device.id),
+            crate::db::AccountId(record.account_id),
+        )
+        .await?
+    {
+        return Err(AppError::NotFound);
+    }
+
+    let Some(video_origin) = state.video_origin.as_ref() else {
+        return Err(AppError::NotFound);
+    };
+
+    let media_ref = MediaRef::from(&record);
+    let cancel = CancellationToken::new();
+    let stream = video_origin
+        .stream_video(&media_ref, range, &cancel)
+        .await
+        .map_err(map_video_origin_error)?;
+
+    let status = match stream.status {
+        VideoStatus::Ok => StatusCode::OK,
+        VideoStatus::PartialContent => StatusCode::PARTIAL_CONTENT,
+        VideoStatus::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
+    };
+
+    let mut resp = Response::new(Body::from_stream(ReaderStream::new(stream.reader)));
+    *resp.status_mut() = status;
+    let resp_headers = resp.headers_mut();
+    if let Some(ct) = stream.content_type {
+        resp_headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_str(&ct).map_err(|_| {
+                AppError::Internal("video content-type is not a valid HTTP header".to_string())
+            })?,
+        );
+    }
+    if let Some(len) = stream.content_length {
+        resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+    }
+    if let Some(cr) = stream.content_range
+        && let Ok(val) = HeaderValue::from_str(&cr)
+    {
+        resp_headers.insert(CONTENT_RANGE, val);
+    }
+    let accept_ranges = stream.accept_ranges.as_deref().unwrap_or("bytes");
+    if let Ok(val) = HeaderValue::from_str(accept_ranges) {
+        resp_headers.insert(ACCEPT_RANGES, val);
+    }
+    resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     Ok(resp)
 }
 

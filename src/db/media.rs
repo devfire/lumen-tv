@@ -44,21 +44,22 @@ pub struct MediaRecord {
 /// every combination of `(kind, is_trashed, is_archived, is_locked)`.
 macro_rules! slideshow_eligible_sql {
     () => {
-        "m.kind = 'photo' AND m.is_trashed = 0 AND m.is_archived = 0 AND m.is_locked = 0"
+        "(m.kind = 'photo' OR (m.kind = 'video' AND m.provider = 'google')) AND m.is_trashed = 0 AND m.is_archived = 0 AND m.is_locked = 0"
     };
 }
 pub(crate) use slideshow_eligible_sql;
 
 impl MediaRecord {
-    /// Whether this media item is eligible for slideshow playback and image
+    /// Whether this media item is eligible for slideshow playback and media
     /// serving (before device→account access checks and deduplication).
     #[must_use]
     pub fn is_slideshow_eligible(&self) -> bool {
-        let is_photo = match self.kind {
-            MediaKind::Photo => true,
-            MediaKind::Video | MediaKind::Other => false,
+        let supported_kind = match (self.kind, self.provider) {
+            (MediaKind::Photo, _) => true,
+            (MediaKind::Video, ProviderKind::Google) => true,
+            (MediaKind::Video, ProviderKind::Amazon) | (MediaKind::Other, _) => false,
         };
-        is_photo && !self.is_trashed && !self.is_archived && !self.is_locked
+        supported_kind && !self.is_trashed && !self.is_archived && !self.is_locked
     }
 }
 
@@ -410,13 +411,13 @@ mod tests {
         )
         .await;
 
-        // Excluded items: video, archived, locked, and unlinked account a2.
-        let _vid = insert_media(
+        // Excluded items: other kind, archived, locked, and unlinked account a2.
+        let _other = insert_media(
             &db,
             a1,
-            "k_vid",
-            "DV",
-            "video",
+            "k_other",
+            "DO",
+            "other",
             Some(1920),
             Some(1080),
             1,
@@ -603,8 +604,10 @@ mod tests {
                             .await
                             .expect("get media")
                             .expect("media exists");
-                        let should_be_eligible =
-                            kind == MediaKind::Photo && !is_trashed && !is_archived && !is_locked;
+                        let should_be_eligible = matches!(kind, MediaKind::Photo | MediaKind::Video)
+                            && !is_trashed
+                            && !is_archived
+                            && !is_locked;
                         assert_eq!(
                             rec.is_slideshow_eligible(),
                             should_be_eligible,
@@ -618,7 +621,7 @@ mod tests {
             }
         }
 
-        assert_eq!(expected_eligible_ids.len(), 1);
+        assert_eq!(expected_eligible_ids.len(), 2);
         let mut tx = db.begin_read().await.expect("begin_read");
         let sql_ids = tx
             .list_eligible_photo_ids(device.id)
@@ -630,7 +633,7 @@ mod tests {
             db.count_eligible_photos(device.id)
                 .await
                 .expect("count eligible"),
-            1
+            2
         );
     }
 }

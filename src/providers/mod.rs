@@ -15,7 +15,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::media::MediaRecord;
@@ -240,6 +240,67 @@ pub fn validate_image_content_type(raw: Option<&str>) -> Result<String, OriginEr
     Ok(media_type)
 }
 
+/// Validate and normalise an origin `Content-Type` header for streamed videos.
+///
+/// Accepts `video/*` media types only (parameters stripped, lowercase).
+pub fn validate_video_content_type(raw: Option<&str>) -> Result<String, OriginError> {
+    let raw = raw.ok_or_else(|| OriginError::InvalidContentType("<missing>".to_string()))?;
+    let media_type = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let Some(subtype) = media_type.strip_prefix("video/") else {
+        return Err(OriginError::InvalidContentType(media_type));
+    };
+    if subtype.is_empty()
+        || subtype.len() > 64
+        || !subtype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
+    {
+        return Err(OriginError::InvalidContentType(media_type));
+    }
+    Ok(media_type)
+}
+
+/// HTTP status returned by a [`VideoOrigin`] stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoStatus {
+    /// `200 OK` — full video body.
+    Ok,
+    /// `206 Partial Content` — byte range response.
+    PartialContent,
+    /// `416 Range Not Satisfiable` — client requested a range outside the file.
+    RangeNotSatisfiable,
+}
+
+/// Live streaming video response returned by [`VideoOrigin::stream_video`].
+pub struct VideoStream {
+    pub status: VideoStatus,
+    /// Normalised `video/*` media type (empty only for `RangeNotSatisfiable`).
+    pub content_type: Option<String>,
+    pub content_length: Option<u64>,
+    pub content_range: Option<String>,
+    pub accept_ranges: Option<String>,
+    pub reader: Box<dyn AsyncRead + Send + Unpin>,
+}
+
+/// Origin port for pass-through HTTP `Range`-capable video streaming.
+///
+/// Unlike [`ImageOrigin`], video streams bypass the photo disk cache and proxy
+/// byte ranges directly from the provider's transcoded stream CDN.
+#[async_trait]
+pub trait VideoOrigin: Send + Sync {
+    async fn stream_video(
+        &self,
+        item: &MediaRef,
+        range: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<VideoStream, OriginError>;
+}
+
 /// Origin port consumed by [`crate::cache::PassThroughCache`]. Implementations
 /// stream raw image bytes into `out` and never deal with caching.
 #[async_trait]
@@ -330,5 +391,22 @@ mod tests {
         assert!(validate_image_content_type(Some("image/svg+xml")).is_err());
         assert!(validate_image_content_type(Some("image/")).is_err());
         assert!(validate_image_content_type(Some("image/jpeg\r\nX-Injected: 1")).is_err());
+    }
+
+    #[test]
+    fn video_content_type_validation_accepts_video_and_rejects_non_video() {
+        assert_eq!(
+            validate_video_content_type(Some("VIDEO/MP4; codecs=\"avc1.640028\"")),
+            Ok("video/mp4".to_string())
+        );
+        assert_eq!(
+            validate_video_content_type(Some("video/webm")),
+            Ok("video/webm".to_string())
+        );
+        assert!(validate_video_content_type(None).is_err());
+        assert!(validate_video_content_type(Some("image/png")).is_err());
+        assert!(validate_video_content_type(Some("text/html")).is_err());
+        assert!(validate_video_content_type(Some("video/")).is_err());
+        assert!(validate_video_content_type(Some("video/mp4\r\nX-Injected: 1")).is_err());
     }
 }

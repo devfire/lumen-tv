@@ -21,12 +21,14 @@ mod body;
 mod library;
 mod retry;
 mod thumbnail;
+mod video;
 
 #[cfg(test)]
 mod tests;
 
 pub use retry::{RetryPolicy, parse_retry_after};
 pub use thumbnail::thumbnail_url;
+pub use video::{VideoQuality, VideoStreamAttempt, validate_range_header, video_url};
 
 use std::time::Duration;
 
@@ -63,9 +65,22 @@ pub fn http_client() -> AppResult<reqwest::Client> {
         .map_err(|e| AppError::Internal(format!("failed to build HTTP client: {e}")))
 }
 
+/// Build the HTTP client for streaming video CDN responses (no total request
+/// timeout so long videos stream cleanly; per-header and per-chunk timeouts
+/// are enforced explicitly, redirects disabled, gzip disabled for clean
+/// `Range` / `Content-Length` proxying).
+pub fn video_stream_http_client() -> AppResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| AppError::Internal(format!("failed to build video HTTP client: {e}")))
+}
+
 #[derive(Clone)]
 pub struct GoogleApi {
     client: reqwest::Client,
+    stream_client: reqwest::Client,
     endpoints: ApiEndpoints,
     retry_policy: RetryPolicy,
     library_retry_policy: RetryPolicy,
@@ -75,6 +90,7 @@ impl GoogleApi {
     pub fn new() -> AppResult<Self> {
         Ok(Self {
             client: http_client()?,
+            stream_client: video_stream_http_client()?,
             endpoints: ApiEndpoints::default(),
             retry_policy: RetryPolicy::default(),
             library_retry_policy: RetryPolicy::library_default(),
@@ -83,6 +99,7 @@ impl GoogleApi {
 
     pub fn with_parts(client: reqwest::Client, endpoints: ApiEndpoints) -> Self {
         Self {
+            stream_client: client.clone(),
             client,
             endpoints,
             retry_policy: RetryPolicy::default(),

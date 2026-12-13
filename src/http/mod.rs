@@ -34,6 +34,7 @@ use crate::crypto::sha256_hex;
 use crate::db::Db;
 use crate::db::devices::Device;
 use crate::error::{AppError, AppResult, UnauthorizedReason};
+use crate::providers::VideoOrigin;
 use crate::providers::google::GoogleAuthCache;
 use crate::sync_worker::{SyncDrainReport, SyncWorker};
 
@@ -64,6 +65,7 @@ pub struct AppStateInner {
     pub sync_worker: Option<SyncWorker>,
     pub account_linker: Option<Arc<dyn AccountLinker>>,
     pub auth_cache: Option<Arc<GoogleAuthCache>>,
+    pub video_origin: Option<Arc<dyn VideoOrigin>>,
     pub transfer_log: ImageTransferLog,
     draining: Arc<AtomicBool>,
 }
@@ -89,6 +91,7 @@ impl AppState {
                 sync_worker: None,
                 account_linker: None,
                 auth_cache: None,
+                video_origin: None,
                 transfer_log: ImageTransferLog::default(),
                 draining: Arc::new(AtomicBool::new(false)),
             }),
@@ -131,6 +134,10 @@ impl AppState {
 
     pub fn with_auth_cache(self, auth_cache: Arc<GoogleAuthCache>) -> Self {
         self.with_mut(|i| i.auth_cache = Some(auth_cache))
+    }
+
+    pub fn with_video_origin(self, origin: Arc<dyn VideoOrigin>) -> Self {
+        self.with_mut(|i| i.video_origin = Some(origin))
     }
 }
 
@@ -404,6 +411,7 @@ fn v1_router() -> Router<AppState> {
         .route("/slideshow/prev", get(tv::get_slideshow_prev))
         .route("/slideshow/peek", get(tv::get_slideshow_peek))
         .route("/media/{id}/image", get(tv::get_media_image))
+        .route("/media/{id}/video", get(tv::get_media_video))
         .merge(pair_routes)
         .fallback(v1_not_found)
         .method_not_allowed_fallback(v1_method_not_allowed)

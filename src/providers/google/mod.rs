@@ -15,6 +15,7 @@ pub mod wire;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::io::AsyncWrite;
@@ -24,9 +25,12 @@ use crate::crypto::{MasterKey, SecretText, sha256_hex};
 use crate::db::Db;
 use crate::db::accounts::{Account, AccountStatus};
 use crate::error::{AppError, AppResult};
-use crate::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
+use crate::providers::{
+    FetchMeta, ImageOrigin, MediaRef, OriginError, ProviderKind, SizeBucket, VideoOrigin,
+    VideoStream,
+};
 
-use self::api::GoogleApi;
+use self::api::{GoogleApi, VideoStreamAttempt};
 use self::auth::{AccountAuth, AuthError, GoogleAuth, generate_android_id};
 use self::sync::AccountCredentials;
 
@@ -362,6 +366,193 @@ impl ImageOrigin for GoogleImageOrigin {
             }
         }
         result
+    }
+}
+
+/// Maximum number of resolved signed Google video CDN URLs kept in memory.
+const MAX_CACHED_VIDEO_URLS: usize = 128;
+/// How long a resolved `*.googlevideo.com` URL is reused across consecutive
+/// `Range` requests (well below Google's ~2h `expire` window).
+const VIDEO_URL_CACHE_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VideoUrlCacheKey {
+    account_id: i64,
+    provider_key: String,
+    content_version: u64,
+}
+
+struct CachedVideoUrl {
+    signed_url: String,
+    expires_at: Instant,
+    last_used: Instant,
+}
+
+/// Production [`VideoOrigin`] backed by Google Photos' transcoded MP4 stream
+/// endpoint (`=k-sg-m{37|22|18}-iv{cv}`), picking the highest available
+/// resolution and caching resolved CDN URLs in memory for fast `Range` seeks.
+pub struct GoogleVideoOrigin {
+    db: Db,
+    auth_cache: Arc<GoogleAuthCache>,
+    api: GoogleApi,
+    url_cache: Mutex<HashMap<VideoUrlCacheKey, CachedVideoUrl>>,
+}
+
+impl GoogleVideoOrigin {
+    pub fn with_auth_cache(db: Db, auth_cache: Arc<GoogleAuthCache>, api: GoogleApi) -> Self {
+        Self {
+            db,
+            auth_cache,
+            api,
+            url_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get_cached_url(&self, key: &VideoUrlCacheKey) -> Option<String> {
+        let now = Instant::now();
+        let mut map = self.url_cache.lock().ok()?;
+        let entry = map.get_mut(key)?;
+        if entry.expires_at <= now {
+            map.remove(key);
+            return None;
+        }
+        entry.last_used = now;
+        Some(entry.signed_url.clone())
+    }
+
+    fn insert_cached_url(&self, key: VideoUrlCacheKey, signed_url: String) {
+        let now = Instant::now();
+        let Ok(mut map) = self.url_cache.lock() else {
+            return;
+        };
+        map.retain(|_, entry| entry.expires_at > now);
+        if map.len() >= MAX_CACHED_VIDEO_URLS
+            && !map.contains_key(&key)
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+        map.insert(
+            key,
+            CachedVideoUrl {
+                signed_url,
+                expires_at: now + VIDEO_URL_CACHE_TTL,
+                last_used: now,
+            },
+        );
+    }
+
+    fn remove_cached_url(&self, key: &VideoUrlCacheKey) {
+        if let Ok(mut map) = self.url_cache.lock() {
+            map.remove(key);
+        }
+    }
+
+    async fn resolve_and_cache(
+        &self,
+        item: &MediaRef,
+        cache_key: &VideoUrlCacheKey,
+        cancel: &CancellationToken,
+    ) -> Result<String, OriginError> {
+        let (account_auth, secret_generation) =
+            self.auth_cache.get_active_account(item.account_id).await?;
+        let result = self
+            .api
+            .resolve_video_stream_url(
+                &account_auth,
+                &item.provider_key,
+                item.width,
+                item.height,
+                item.content_version,
+                cancel,
+            )
+            .await;
+        if matches!(result, Err(OriginError::NeedsRelink)) {
+            self.auth_cache
+                .invalidate_account_if_generation(item.account_id, secret_generation);
+            match self
+                .db
+                .set_account_status_if_generation(
+                    item.account_id,
+                    secret_generation,
+                    AccountStatus::NeedsRelink,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::info!(
+                        account_id = item.account_id,
+                        secret_generation,
+                        "ignoring stale needs_relink from video resolve after concurrent relink"
+                    );
+                }
+                Err(db_err) => {
+                    tracing::warn!(
+                        account_id = item.account_id,
+                        error = %db_err,
+                        "failed to persist needs_relink status after video resolve"
+                    );
+                }
+            }
+        }
+        let (signed_url, quality) = result?;
+        tracing::debug!(
+            media_id = item.media_id,
+            account_id = item.account_id,
+            quality = quality.itag(),
+            "resolved Google video stream URL"
+        );
+        self.insert_cached_url(cache_key.clone(), signed_url.clone());
+        Ok(signed_url)
+    }
+}
+
+#[async_trait]
+impl VideoOrigin for GoogleVideoOrigin {
+    async fn stream_video(
+        &self,
+        item: &MediaRef,
+        range: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<VideoStream, OriginError> {
+        if item.provider != ProviderKind::Google {
+            return Err(OriginError::NotFound);
+        }
+        let cache_key = VideoUrlCacheKey {
+            account_id: item.account_id,
+            provider_key: item.provider_key.clone(),
+            content_version: item.content_version,
+        };
+
+        if let Some(cached_url) = self.get_cached_url(&cache_key) {
+            match self
+                .api
+                .open_video_stream(&cached_url, range, cancel)
+                .await?
+            {
+                VideoStreamAttempt::Stream(stream) => return Ok(stream),
+                VideoStreamAttempt::ExpiredOrMissing => {
+                    self.remove_cached_url(&cache_key);
+                }
+            }
+        }
+
+        let signed_url = self.resolve_and_cache(item, &cache_key, cancel).await?;
+        match self
+            .api
+            .open_video_stream(&signed_url, range, cancel)
+            .await?
+        {
+            VideoStreamAttempt::Stream(stream) => Ok(stream),
+            VideoStreamAttempt::ExpiredOrMissing => {
+                self.remove_cached_url(&cache_key);
+                Err(OriginError::NotFound)
+            }
+        }
     }
 }
 
