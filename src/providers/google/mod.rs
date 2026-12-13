@@ -423,9 +423,7 @@ impl GoogleVideoOrigin {
         let now = Instant::now();
         let mut map = self.url_cache.lock().ok()?;
         let entry = map.get_mut(key)?;
-        if entry.expires_at <= now
-            || expected_generation.is_some_and(|generation| generation != entry.secret_generation)
-        {
+        if entry.expires_at <= now || expected_generation != Some(entry.secret_generation) {
             map.remove(key);
             return None;
         }
@@ -1305,6 +1303,110 @@ mod tests {
             last_error.len() < 160,
             "stored last_error must be truncated, got len {}",
             last_error.len()
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn video_url_cache_evicts_after_auth_cache_invalidation() {
+        let db = Db::open_in_memory().await.expect("db");
+        db.migrate().await.expect("migrate");
+        let key = Arc::new(MasterKey::generate().expect("key"));
+        let acct = db
+            .upsert_google_account(
+                &key,
+                "alice@example.com",
+                &SecretText::new("master-tok"),
+                "0123456789abcdef",
+            )
+            .await
+            .expect("seed");
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bearer"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("Auth=bearer-1\nExpiry={FUTURE_EXPIRY}\n")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cdn_url = format!("{}/cdn/video.mp4?sig=abc", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/gpa/VID1=k-sg-m22"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", cdn_url.as_str()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/cdn/video.mp4"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "video/mp4")
+                    .set_body_bytes(b"mp4-bytes".to_vec()),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = http_client().expect("client");
+        let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
+        let api = GoogleApi::with_parts(
+            client.clone(),
+            client,
+            ApiEndpoints {
+                library: format!("{}/library", server.uri()),
+                thumbnail_base: format!("{}/gpa", server.uri()),
+            },
+        );
+        let auth_cache = Arc::new(GoogleAuthCache::new(db.clone(), Arc::clone(&key), auth));
+        let origin = GoogleVideoOrigin::with_auth_cache(Arc::clone(&auth_cache), api);
+
+        let media = MediaRef {
+            media_id: 1,
+            account_id: acct.id,
+            provider: ProviderKind::Google,
+            provider_key: "VID1".to_string(),
+            content_version: 0,
+            width: Some(1280),
+            height: Some(720),
+        };
+        let cancel = CancellationToken::new();
+
+        // First call resolves the 302 redirect and caches the signed CDN URL.
+        origin
+            .stream_video(&media, None, &cancel)
+            .await
+            .expect("initial stream");
+        // Second call hits the URL cache without re-resolving (302 mock expects 1).
+        origin
+            .stream_video(&media, None, &cancel)
+            .await
+            .expect("cached stream");
+
+        // Invalidate the account in auth_cache and mark it NeedsRelink in DB
+        // (matching relink/removal/NeedsRelink invalidation).
+        db.set_account_status_if_generation(
+            acct.id,
+            acct.secret_generation,
+            AccountStatus::NeedsRelink,
+        )
+        .await
+        .expect("mark needs_relink");
+        auth_cache.invalidate_account(acct.id);
+
+        // Must NOT serve the stale cached CDN URL (CDN mock expects exactly 2).
+        let err = origin
+            .stream_video(&media, None, &cancel)
+            .await
+            .err()
+            .expect("invalidated account must not serve cached video URL");
+        assert!(
+            matches!(err, OriginError::NeedsRelink),
+            "expected NeedsRelink after invalidation, got {err:?}"
         );
         server.verify().await;
     }
