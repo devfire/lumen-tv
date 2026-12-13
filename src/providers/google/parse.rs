@@ -261,25 +261,55 @@ enum Deletion {
     Collection(String),
 }
 
+fn describe_wire_fields(fields: &Fields) -> String {
+    let mut parts = Vec::with_capacity(fields.len());
+    for (num, val) in fields {
+        let desc = match val {
+            Wire::Varint(_) => format!("{num}:varint"),
+            Wire::Fixed64(_) => format!("{num}:fixed64"),
+            Wire::Len(raw) => format!("{num}:len({})", raw.len()),
+            Wire::Fixed32(_) => format!("{num}:fixed32"),
+        };
+        parts.push(desc);
+    }
+    parts.join(", ")
+}
+
 fn parse_deletion_key(raw: &[u8], depth: usize) -> WireResult<Option<Deletion>> {
     let d = parse_fields(raw).map_err(|e| WireError::MalformedDeletion(Box::new(e)))?;
-    let kind = nested_varint(&d, &[1, 1], depth)
+    let Some(inner) = sub_fields(&d, 1, depth.saturating_add(1))
         .map_err(|e| WireError::MalformedDeletion(Box::new(e)))?
-        .unwrap_or(0);
+    else {
+        return Ok(None);
+    };
+    let kind = get_varint(&inner, 1).unwrap_or(0);
+    let target_depth = depth.saturating_add(2);
     match kind {
-        1 => {
-            let key = nested_string(&d, &[1, 2, 1], depth)
-                .map_err(|e| WireError::MalformedDeletion(Box::new(e)))?
-                .filter(|k| !k.is_empty())
-                .ok_or(WireError::MissingDeletionKey)?;
-            Ok(Some(Deletion::Media(key)))
-        }
-        2 => {
-            let key = nested_string(&d, &[1, 2, 1], depth)
-                .map_err(|e| WireError::MalformedDeletion(Box::new(e)))?
-                .filter(|k| !k.is_empty())
-                .ok_or(WireError::MissingDeletionKey)?;
-            Ok(Some(Deletion::Collection(key)))
+        1 | 2 => {
+            let sub2 = sub_fields(&inner, 2, target_depth)
+                .map_err(|e| WireError::MalformedDeletion(Box::new(e)))?;
+            let key = sub2
+                .as_ref()
+                .and_then(|f| get_string(f, 1))
+                .filter(|k| !k.is_empty());
+            match (kind, key) {
+                (1, Some(k)) => Ok(Some(Deletion::Media(k))),
+                (2, Some(k)) => Ok(Some(Deletion::Collection(k))),
+                _ => {
+                    let inner_shape = describe_wire_fields(&inner);
+                    let sub2_shape = sub2
+                        .as_ref()
+                        .map(describe_wire_fields)
+                        .unwrap_or_default();
+                    tracing::warn!(
+                        kind,
+                        inner_fields = %inner_shape,
+                        sub2_fields = %sub2_shape,
+                        "skipping deletion entry without key at field 1.2.1"
+                    );
+                    Ok(None)
+                }
+            }
         }
         _ => Ok(None),
     }
@@ -289,8 +319,10 @@ fn parse_deletion_key(raw: &[u8], depth: usize) -> WireResult<Option<Deletion>> 
 /// collections, `1.6` sync, `1.7` trigger (==2), `1.9` deletions (`1.1`
 /// type==1 -> media `1.2.1` key, type==2 -> collection `1.2.1` key).
 ///
-/// Any unparsable deletion entry fails the entire page so the caller does not
-/// advance the sync token past a deletion that was never applied.
+/// Any wire-corrupt deletion entry fails the entire page so the caller does not
+/// advance the sync token past a corrupt response; valid protobuf deletion
+/// entries that lack a key at `1.2.1` are logged and skipped so sync cannot
+/// wedge on alternate server schemas.
 pub fn parse_library_page(body: &[u8]) -> WireResult<LibraryPage> {
     let root = parse_fields(body)?;
     let inner = sub_fields(&root, 1, 1)?.ok_or(WireError::MissingTemplateField)?;
@@ -620,7 +652,8 @@ mod tests {
             .expect_err("malformed deletion target must fail page");
         assert!(matches!(err, WireError::MalformedDeletion(_)), "{err:?}");
 
-        // 4. Type==1 deletion with missing or empty media_key.
+        // 4. Well-formed deletion entries without a key at 1.2.1 (missing or empty,
+        // for either media=1 or collection=2) are skipped rather than wedging sync.
         let empty_key = msg(vec![len_field(
             1,
             msg(vec![
@@ -628,15 +661,28 @@ mod tests {
                 len_field(2, msg(vec![len_field(1, Vec::new())])),
             ]),
         )]);
-        assert_eq!(
-            parse_library_page(&wrap(vec![empty_key])),
-            Err(WireError::MissingDeletionKey)
-        );
-        let missing_key = msg(vec![len_field(1, msg(vec![var_field(1, 1)]))]);
-        assert_eq!(
-            parse_library_page(&wrap(vec![missing_key])),
-            Err(WireError::MissingDeletionKey)
-        );
+        let page =
+            parse_library_page(&wrap(vec![empty_key])).expect("empty media deletion key is skipped");
+        assert_eq!(page.deletions, vec!["DEADKEY".to_string()]);
+        assert!(page.collection_deletions.is_empty());
+
+        let missing_media_key = msg(vec![len_field(1, msg(vec![var_field(1, 1)]))]);
+        let page = parse_library_page(&wrap(vec![missing_media_key]))
+            .expect("missing media deletion key is skipped");
+        assert_eq!(page.deletions, vec!["DEADKEY".to_string()]);
+        assert!(page.collection_deletions.is_empty());
+
+        let missing_coll_key = msg(vec![len_field(
+            1,
+            msg(vec![
+                var_field(1, 2),
+                len_field(3, msg(vec![len_field(1, b"ALT_FIELD".to_vec())])),
+            ]),
+        )]);
+        let page = parse_library_page(&wrap(vec![missing_coll_key]))
+            .expect("collection deletion without 1.2.1 is skipped");
+        assert_eq!(page.deletions, vec!["DEADKEY".to_string()]);
+        assert!(page.collection_deletions.is_empty());
 
         // 5. Unknown deletion kind (not media=1 or collection=2) is ignored even
         // if field 2 has unrelated bytes.

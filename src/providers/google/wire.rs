@@ -46,8 +46,6 @@ pub enum WireError {
     MalformedItem,
     #[error("malformed deletion entry: {0}")]
     MalformedDeletion(#[source] Box<WireError>),
-    #[error("deletion entry without media_key (field 1.2.1)")]
-    MissingDeletionKey,
     #[error("unsupported wire type {0} (groups/invalid)")]
     UnsupportedWireType(u8),
     #[error("proto nesting too deep")]
