@@ -294,3 +294,110 @@ async fn transfer_log_tracks_per_tv_delivery_escapes_xss_and_feeds_json_api() {
         "application/javascript; charset=utf-8"
     );
 }
+
+#[tokio::test]
+async fn transfer_log_marks_completed_over_real_http1_socket() {
+    let dir = TestDir::new("lumen-transfer-log-http1");
+    let db = Db::open_in_memory().await.expect("db");
+    db.migrate().await.expect("migrate");
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let master = MasterKey::generate().expect("master");
+    // Use a payload larger than ReaderStream's default 4 KiB buffer and not a
+    // multiple of 4 KiB, matching real JPEG transfers.
+    let payload = vec![0xCDu8; 25_000];
+    let cache = PassThroughCache::with_clock(
+        db.clone(),
+        Arc::new(StaticOrigin(payload.clone())),
+        dir.path().to_path_buf(),
+        CacheConfig::default(),
+        clock.clone(),
+    );
+    let state = AppState::new(db, cache);
+
+    let acct = state
+        .db
+        .upsert_google_account(
+            &master,
+            "http1@example.com",
+            &SecretText::new("master-tok"),
+            "android-http1",
+        )
+        .await
+        .expect("acct");
+    sqlx::query(
+        "INSERT INTO media_items (account_id, provider, provider_key, dedup_key, kind, width, height, content_version, taken_at, tz_offset) \
+         VALUES (?, 'google', 'pk-http1-1', 'dk-http1-1', 'photo', 3840, 2160, 1, 1700000000000, 0)",
+    )
+    .bind(acct.id)
+    .execute(state.db.pool())
+    .await
+    .expect("seed media");
+    let media_id: i64 =
+        sqlx::query_scalar("SELECT id FROM media_items WHERE provider_key = 'pk-http1-1'")
+            .fetch_one(state.db.pool())
+            .await
+            .expect("media id");
+
+    let (_tv, tv_token) = state
+        .db
+        .create_device_direct("Nvidia Shield", &[acct.id], clock.now_ms())
+        .await
+        .expect("tv");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let shutdown = CancellationToken::new();
+    let server_shutdown = shutdown.clone();
+    let server_state = state.clone();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, router(server_state))
+            .with_graceful_shutdown(server_shutdown.cancelled_owned())
+            .await
+            .expect("serve");
+    });
+
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/v1/media/{media_id}/image?size=4k");
+
+    // Fetch twice (MISS then HIT) over real HTTP/1.1 where Hyper stops polling
+    // the body as soon as Content-Length bytes are written.
+    for _ in 0..2 {
+        let resp = client
+            .get(&url)
+            .header(AUTHORIZATION, format!("Bearer {}", tv_token.expose()))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.bytes().await.expect("bytes");
+        assert_eq!(bytes.len(), payload.len());
+    }
+
+    // Give Hyper a moment to drop the completed response body after flushing.
+    let snap = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let snap = state.transfer_log.snapshot(None);
+            if snap.entries.len() == 2 {
+                return snap;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("two entries recorded");
+
+    assert_eq!(snap.entries.len(), 2);
+    for entry in &snap.entries {
+        assert!(
+            entry.completed,
+            "full HTTP/1.1 Content-Length transfer must be marked completed, got: {entry:?}"
+        );
+        assert_eq!(entry.bytes_sent, u64::try_from(payload.len()).unwrap());
+        assert_eq!(entry.file_bytes, u64::try_from(payload.len()).unwrap());
+    }
+
+    shutdown.cancel();
+    server_task.await.expect("server exit");
+}

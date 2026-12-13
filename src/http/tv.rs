@@ -402,7 +402,7 @@ pub async fn get_media_image(
     let device_name = device.name;
     let cache_status = hit.status;
 
-    let metered = MeteredReader::new(file, move |metrics| {
+    let metered = MeteredReader::with_expected_bytes(file, content_length, move |metrics| {
         let duration_us = u64::try_from(metrics.elapsed.as_micros()).unwrap_or(u64::MAX);
         transfer_log.record(NewImageTransfer {
             timestamp_ms: clock.now_ms(),

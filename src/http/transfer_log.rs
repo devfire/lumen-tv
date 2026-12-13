@@ -205,6 +205,7 @@ where
     F: FnOnce(TransferMetrics),
 {
     inner: R,
+    expected_bytes: Option<u64>,
     started_at: Option<Instant>,
     bytes_sent: u64,
     completed: bool,
@@ -218,6 +219,26 @@ where
     pub fn new(inner: R, on_finish: F) -> Self {
         Self {
             inner,
+            expected_bytes: None,
+            started_at: None,
+            bytes_sent: 0,
+            completed: false,
+            on_finish: Some(on_finish),
+        }
+    }
+
+    /// Create a [`MeteredReader`] with a known `expected_bytes` length (for
+    /// example a response with an explicit `Content-Length` header).
+    ///
+    /// Hyper's HTTP/1.1 `Content-Length` body encoder stops polling the stream
+    /// and drops the reader as soon as `expected_bytes` have been yielded,
+    /// without issuing a trailing `poll_read` to observe EOF (`0` bytes). When
+    /// `expected_bytes > 0` and at least that many bytes were read before drop,
+    /// the transfer is still recorded as `completed: true`.
+    pub fn with_expected_bytes(inner: R, expected_bytes: u64, on_finish: F) -> Self {
+        Self {
+            inner,
+            expected_bytes: Some(expected_bytes),
             started_at: None,
             bytes_sent: 0,
             completed: false,
@@ -226,6 +247,13 @@ where
     }
 
     fn emit_if_pending(&mut self) {
+        if !self.completed
+            && self
+                .expected_bytes
+                .is_some_and(|expected| expected > 0 && self.bytes_sent >= expected)
+        {
+            self.completed = true;
+        }
         if !self.completed && self.bytes_sent == 0 {
             self.on_finish = None;
             return;
@@ -392,6 +420,53 @@ mod tests {
         let unpolled = MeteredReader::new(Cursor::new(vec![9u8; 1024]), move |m| {
             rec_clone.lock().unwrap().push(m);
         });
+        drop(unpolled);
+        assert_eq!(recorded.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn metered_reader_with_expected_bytes_marks_complete_without_eof_poll() {
+        let recorded: Arc<Mutex<Vec<TransferMetrics>>> = Arc::new(Mutex::new(Vec::new()));
+
+        // 1. Reading exact expected_bytes then dropping without a trailing
+        //    EOF poll (Hyper's Content-Length behavior) reports completed=true.
+        let rec_clone = Arc::clone(&recorded);
+        let mut exact =
+            MeteredReader::with_expected_bytes(Cursor::new(vec![1u8; 4096]), 4096, move |m| {
+                rec_clone.lock().unwrap().push(m);
+            });
+        let mut buf = [0u8; 4096];
+        exact.read_exact(&mut buf).await.unwrap();
+        drop(exact);
+        {
+            let metrics = recorded.lock().unwrap();
+            assert_eq!(metrics.len(), 1);
+            assert_eq!(metrics[0].bytes_sent, 4096);
+            assert!(metrics[0].completed);
+        }
+
+        // 2. Partial read + drop before expected_bytes still reports completed=false.
+        let rec_clone = Arc::clone(&recorded);
+        let mut partial =
+            MeteredReader::with_expected_bytes(Cursor::new(vec![2u8; 4096]), 4096, move |m| {
+                rec_clone.lock().unwrap().push(m);
+            });
+        let mut small = [0u8; 512];
+        partial.read_exact(&mut small).await.unwrap();
+        drop(partial);
+        {
+            let metrics = recorded.lock().unwrap();
+            assert_eq!(metrics.len(), 2);
+            assert_eq!(metrics[1].bytes_sent, 512);
+            assert!(!metrics[1].completed);
+        }
+
+        // 3. Unpolled drop (HTTP HEAD) with expected_bytes still does not emit.
+        let rec_clone = Arc::clone(&recorded);
+        let unpolled =
+            MeteredReader::with_expected_bytes(Cursor::new(vec![3u8; 4096]), 4096, move |m| {
+                rec_clone.lock().unwrap().push(m);
+            });
         drop(unpolled);
         assert_eq!(recorded.lock().unwrap().len(), 2);
     }
