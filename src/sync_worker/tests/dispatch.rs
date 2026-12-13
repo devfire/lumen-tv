@@ -175,7 +175,10 @@ async fn shutdown_abort_resets_stale_syncing_status_without_touching_needs_relin
         AccountStatus::Syncing
     );
 
-    tokio::time::pause();
+    // No paused Tokio time: the hanging syncer never finishes, so the
+    // deadline expiry below is guaranteed in real time too. Pausing would
+    // let auto-advance fire sqlx's acquire timer under parallel-suite
+    // load (Db(PoolTimedOut) on the queries after shutdown).
     let report = worker
         .shutdown_until(tokio::time::Instant::now() + Duration::from_millis(200))
         .await;
