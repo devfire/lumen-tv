@@ -9,7 +9,7 @@ use crate::error::{AppError, AppResult};
 use super::super::auth::AccountAuth;
 use super::super::parse::{LibraryPage, parse_library_page};
 use super::super::wire::patch_token;
-use super::body::{ReadCappedError, read_capped};
+use super::body::{ReadCappedError, error_body_detail, read_capped};
 use super::retry::{
     BackoffOutcome, BearerError, BearerRefreshState, CancellableTimeout, is_retryable_status,
     remaining_until, retry_after_header, run_cancellable_timeout, sleep_within_deadline,
@@ -128,7 +128,6 @@ impl GoogleApi {
                 self.client
                     .post(&self.endpoints.library)
                     .timeout(remaining)
-                    .header("accept-encoding", "gzip")
                     .header("Accept-Language", "en_US")
                     .header("content-type", "application/x-protobuf")
                     .header("User-Agent", PHOTOS_USER_AGENT)
@@ -208,26 +207,8 @@ impl GoogleApi {
                         "library RPC still unauthorized after bearer refresh".to_string(),
                     ));
                 }
-                let detail = match read_capped(
-                    resp,
-                    MAX_LIBRARY_BODY,
-                    deadline,
-                    policy.per_attempt_timeout,
-                    cancel,
-                )
-                .await
-                {
-                    Ok(bytes) => format!("{} bytes", bytes.len()),
-                    Err(ReadCappedError::TooLarge) => {
-                        return Err(AppError::Upstream(format!(
-                            "response exceeded the {MAX_LIBRARY_BODY}-byte cap"
-                        )));
-                    }
-                    Err(ReadCappedError::Cancelled) => return Err(AppError::Cancelled),
-                    Err(ReadCappedError::Timeout | ReadCappedError::Transport(_)) => {
-                        "unreadable body".to_string()
-                    }
-                };
+                let detail =
+                    error_body_detail(resp, deadline, policy.per_attempt_timeout, cancel).await?;
                 let msg = format!(
                     "library RPC returned HTTP {status} ({detail}); token may be stale/revoked or RPC shape changed"
                 );

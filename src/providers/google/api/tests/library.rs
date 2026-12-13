@@ -7,6 +7,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use crate::error::AppError;
 
 use super::super::RetryPolicy;
+use super::super::body::MAX_ERROR_BODY;
 use super::{FUTURE_EXPIRY, fast_policy, minimal_library_page_bytes, mount_bearer, setup_api};
 
 #[tokio::test]
@@ -194,6 +195,94 @@ async fn post_library_maps_400_and_410_with_token_to_sync_token_rejected() {
     assert!(
         matches!(err, AppError::Upstream(_)),
         "expected Upstream for empty token, got {err:?}"
+    );
+    server.verify().await;
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Wrap `payload` (<= 65535 bytes) in a valid RFC 1952 gzip frame using a
+/// single stored DEFLATE block (RFC 1951).
+fn gzip_stored(payload: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(payload.len()).expect("test payload fits in one stored block");
+    let nlen = !len;
+    let crc = crc32_ieee(payload);
+    let isize_val = u32::from(len);
+
+    let mut out = Vec::with_capacity(10 + 5 + payload.len() + 8);
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+    out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&nlen.to_le_bytes());
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&isize_val.to_le_bytes());
+    out
+}
+
+#[tokio::test]
+async fn post_library_decompresses_gzip_response() {
+    let server = MockServer::start().await;
+    mount_bearer(&server, "tok", 1).await;
+
+    let compressed = gzip_stored(&minimal_library_page_bytes("sync-gzip-ok"));
+    Mock::given(method("POST"))
+        .and(path("/library"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .set_body_bytes(compressed),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (api, auth) = setup_api(&server, fast_policy()).await;
+    let cancel = CancellationToken::new();
+    let page = api
+        .library_state(&auth, "", &cancel)
+        .await
+        .expect("gzipped library response must decompress and parse");
+    assert_eq!(page.sync_token, "sync-gzip-ok");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn post_library_error_response_is_bounded_by_diagnostic_cap() {
+    let server = MockServer::start().await;
+    mount_bearer(&server, "tok", 1).await;
+
+    Mock::given(method("POST"))
+        .and(path("/library"))
+        .respond_with(ResponseTemplate::new(403).set_body_string("z".repeat(MAX_ERROR_BODY + 1)))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (api, auth) = setup_api(&server, fast_policy()).await;
+    let cancel = CancellationToken::new();
+    let err = api
+        .library_state(&auth, "", &cancel)
+        .await
+        .expect_err("403 must fail");
+    assert!(matches!(err, AppError::Upstream(_)), "unexpected: {err:?}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("403 Forbidden")
+            && msg.contains(&format!(
+                "body exceeds the {MAX_ERROR_BODY}-byte diagnostic cap"
+            )),
+        "expected bounded 16 KiB diagnostic cap message, got: {msg}"
     );
     server.verify().await;
 }

@@ -1028,4 +1028,76 @@ mod tests {
         );
         server.verify().await;
     }
+
+    #[tokio::test]
+    async fn sync_unknown_auth_error_code_persists_sanitized_last_error() {
+        use crate::sync_worker::{AccountSyncer, GoogleAccountSyncer};
+
+        let db = Db::open_in_memory().await.expect("db");
+        db.migrate().await.expect("migrate");
+        let key = Arc::new(MasterKey::generate().expect("key"));
+        let acct = db
+            .upsert_google_account(
+                &key,
+                "alice@example.com",
+                &SecretText::new("master-tok"),
+                "0123456789abcdef",
+            )
+            .await
+            .expect("seed");
+
+        let server = MockServer::start().await;
+        let raw_code = format!("Evil\x1b[2J\t\x00Code{}", "A".repeat(128));
+        Mock::given(method("POST"))
+            .and(path("/bearer"))
+            .respond_with(ResponseTemplate::new(403).set_body_string(format!("Error={raw_code}\n")))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = http_client().expect("client");
+        let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
+        let api = GoogleApi::with_parts(
+            client,
+            ApiEndpoints {
+                library: format!("{}/library", server.uri()),
+                thumbnail_base: format!("{}/gpa", server.uri()),
+            },
+        );
+        let auth_cache = Arc::new(GoogleAuthCache::new(db.clone(), Arc::clone(&key), auth));
+        let syncer = GoogleAccountSyncer::with_auth_cache(
+            db.clone(),
+            Arc::clone(&key),
+            Arc::clone(&auth_cache),
+            api,
+        );
+
+        let err = syncer
+            .sync_account(acct.id, CancellationToken::new())
+            .await
+            .expect_err("auth error must fail sync");
+        assert!(matches!(err, AppError::Upstream(_)), "unexpected: {err:?}");
+
+        let last_error: Option<String> =
+            sqlx::query_scalar("SELECT last_error FROM sync_state WHERE account_id = ?")
+                .bind(acct.id)
+                .fetch_one(db.pool())
+                .await
+                .expect("last_error");
+        let last_error = last_error.expect("last_error must be recorded");
+        assert!(
+            !last_error.chars().any(char::is_control),
+            "stored last_error must not contain control characters: {last_error:?}"
+        );
+        assert!(
+            last_error.contains("Evil__2J__Code"),
+            "expected sanitized error code in last_error, got: {last_error:?}"
+        );
+        assert!(
+            last_error.len() < 160,
+            "stored last_error must be truncated, got len {}",
+            last_error.len()
+        );
+        server.verify().await;
+    }
 }

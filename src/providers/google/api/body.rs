@@ -5,6 +5,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::error::AppError;
 use crate::providers::OriginError;
 
 use super::retry::{CancellableTimeout, remaining_until, run_cancellable_timeout};
@@ -53,6 +54,22 @@ pub(super) async fn read_capped(
     Ok(body)
 }
 
+/// Returned by [`error_body_detail`] when the request is cancelled while
+/// reading a diagnostic error body.
+pub(super) struct Cancelled;
+
+impl From<Cancelled> for OriginError {
+    fn from(_: Cancelled) -> Self {
+        Self::Cancelled
+    }
+}
+
+impl From<Cancelled> for AppError {
+    fn from(_: Cancelled) -> Self {
+        Self::Cancelled
+    }
+}
+
 /// Read a failed response body for the error message, never letting a slow or
 /// oversized error body delay the failure past the request deadline.
 pub(super) async fn error_body_detail(
@@ -60,14 +77,14 @@ pub(super) async fn error_body_detail(
     deadline: Instant,
     per_attempt_timeout: Duration,
     cancel: &CancellationToken,
-) -> Result<String, OriginError> {
+) -> Result<String, Cancelled> {
     Ok(
         match read_capped(resp, MAX_ERROR_BODY, deadline, per_attempt_timeout, cancel).await {
             Ok(bytes) => body_excerpt(&bytes),
             Err(ReadCappedError::TooLarge) => {
                 format!("body exceeds the {MAX_ERROR_BODY}-byte diagnostic cap")
             }
-            Err(ReadCappedError::Cancelled) => return Err(OriginError::Cancelled),
+            Err(ReadCappedError::Cancelled) => return Err(Cancelled),
             Err(ReadCappedError::Timeout | ReadCappedError::Transport(_)) => {
                 "unreadable body".to_string()
             }

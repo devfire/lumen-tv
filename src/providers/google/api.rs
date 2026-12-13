@@ -58,6 +58,7 @@ pub fn http_client() -> AppResult<reqwest::Client> {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(60))
+        .gzip(true)
         .build()
         .map_err(|e| AppError::Internal(format!("failed to build HTTP client: {e}")))
 }

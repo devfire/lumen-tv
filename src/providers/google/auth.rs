@@ -39,6 +39,8 @@ const AUTH_USER_AGENT: &str = "GoogleAuth/1.4 (Pixel XL PQ2A.190205.001); gzip";
 
 /// Auth responses are tiny `key=value` documents; anything bigger is wrong.
 const MAX_AUTH_BODY: usize = 64 * 1024;
+/// Maximum length kept for an unknown upstream `Error=` code.
+const MAX_ERROR_CODE_LEN: usize = 64;
 /// Treat a bearer as stale this long before its nominal expiry.
 const EXPIRY_SKEW_SECS: i64 = 60;
 
@@ -407,12 +409,37 @@ fn find_kv_value<'a>(body: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
         .last()
 }
 
+/// Sanitize an unknown upstream `Error=` code: truncate to `MAX_ERROR_CODE_LEN`
+/// characters and replace anything outside `[A-Za-z0-9_.-]` with `_` so
+/// untrusted remote text cannot inject control characters or arbitrary strings
+/// into logs, `sync_state.last_error`, or the admin UI.
+fn sanitize_error_code(raw: &str) -> String {
+    raw.chars()
+        .take(MAX_ERROR_CODE_LEN)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 fn map_google_error(code: &str) -> AuthError {
     match code {
         "BadAuthentication" => AuthError::BadAuthentication,
         "NeedsBrowser" => AuthError::NeedsBrowser,
         "MissingDroidguard" => AuthError::MissingDroidguard,
-        other => AuthError::OtherCode(other.to_string()),
+        other => {
+            let sanitized = sanitize_error_code(other);
+            tracing::warn!(
+                error_code = %sanitized,
+                raw_len = other.len(),
+                "Google auth returned unknown error code"
+            );
+            AuthError::OtherCode(sanitized)
+        }
     }
 }
 
@@ -844,5 +871,35 @@ mod tests {
             .expect("second refresh");
         assert_eq!(newer.expose(), "newer-tok");
         assert_eq!(server.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn unknown_error_code_is_sanitized_and_truncated() {
+        let server = MockServer::start().await;
+        let raw_code = format!(
+            "Bad\x1b[31m\t\x00<script>alert(1)</script>{}",
+            "X".repeat(200)
+        );
+        Mock::given(method("POST"))
+            .and(path("/bearer"))
+            .respond_with(ResponseTemplate::new(403).set_body_string(format!("Error={raw_code}\n")))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let auth = auth_for(&server).await;
+        let err = auth
+            .mint_bearer("a@b.c", &SecretText::new("master"), "0123456789abcdef")
+            .await
+            .expect_err("unknown error code must fail");
+        let expected = format!("Bad__31m___script_alert_1___script_{}", "X".repeat(29));
+        assert_eq!(expected.len(), MAX_ERROR_CODE_LEN);
+        assert_eq!(err, AuthError::OtherCode(expected));
+        assert!(
+            !err.to_string().chars().any(char::is_control),
+            "Display output must not contain control characters: {:?}",
+            err.to_string()
+        );
+        server.verify().await;
     }
 }
