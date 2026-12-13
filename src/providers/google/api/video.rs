@@ -156,7 +156,10 @@ pub(super) fn validate_video_redirect_url(
         ));
     };
 
-    if parsed.scheme() == "https" && is_allowed_googlevideo_host(host) {
+    if parsed.scheme() == "https"
+        && parsed.port_or_known_default() == Some(443)
+        && is_allowed_googlevideo_host(host)
+    {
         return Ok(parsed.to_string());
     }
 
@@ -213,9 +216,10 @@ impl GoogleApi {
         cancel: &CancellationToken,
     ) -> Result<(String, VideoQuality), OriginError> {
         let tiers = VideoQuality::preference_order(width, height);
+        let deadline = Instant::now() + self.retry_policy.overall_deadline;
         for &quality in tiers {
             match self
-                .resolve_video_tier(auth, media_key, quality, content_version, cancel)
+                .resolve_video_tier(auth, media_key, quality, content_version, deadline, cancel)
                 .await
             {
                 Ok(signed_url) => return Ok((signed_url, quality)),
@@ -232,6 +236,7 @@ impl GoogleApi {
         media_key: &str,
         quality: VideoQuality,
         content_version: u64,
+        deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<String, OriginError> {
         let url = video_url(
@@ -242,7 +247,6 @@ impl GoogleApi {
         )?;
         let policy = self.retry_policy;
         let max_attempts = policy.max_attempts.max(1);
-        let deadline = Instant::now() + policy.overall_deadline;
         let mut bearer_state = BearerRefreshState::new();
         let mut attempt = 0usize;
 
@@ -329,9 +333,6 @@ impl GoogleApi {
                 }
                 return Err(OriginError::NeedsRelink);
             }
-            if status == reqwest::StatusCode::FORBIDDEN {
-                return Err(OriginError::NeedsRelink);
-            }
             if status == reqwest::StatusCode::NOT_FOUND {
                 return Err(OriginError::NotFound);
             }
@@ -345,9 +346,8 @@ impl GoogleApi {
             }
 
             if is_retryable_status(status) && attempt + 1 < max_attempts {
-                let delay = retry_after_header(&resp)
-                    .map(|ra| ra.min(policy.max_delay))
-                    .unwrap_or_else(|| policy.backoff_delay(attempt));
+                let delay =
+                    retry_after_header(&resp).unwrap_or_else(|| policy.backoff_delay(attempt));
                 match sleep_within_deadline(delay, deadline, cancel).await {
                     BackoffOutcome::Slept => {
                         attempt += 1;
@@ -567,6 +567,13 @@ mod tests {
                 THUMBNAIL_BASE
             )
             .is_ok()
+        );
+        assert!(
+            validate_video_redirect_url(
+                "https://rr1---sn-5uaeznel.googlevideo.com:8443/videoplayback?id=1",
+                THUMBNAIL_BASE
+            )
+            .is_err()
         );
         assert!(
             validate_video_redirect_url(

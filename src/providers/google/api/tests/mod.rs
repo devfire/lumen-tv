@@ -29,6 +29,7 @@ pub(super) async fn setup_api(
         "0123456789abcdef".to_string(),
     );
     let api = GoogleApi::with_parts(
+        client.clone(),
         client,
         ApiEndpoints {
             library: format!("{}/library", server.uri()),

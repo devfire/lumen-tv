@@ -268,6 +268,7 @@ async fn google_video_streams_highest_available_tier_with_range_and_auth_strippi
     let auth_cache = Arc::new(GoogleAuthCache::new(db.clone(), Arc::clone(&key), auth));
     let api = GoogleApi::with_parts(
         mock_http_client(),
+        mock_http_client(),
         ApiEndpoints {
             library: format!("{}/library", mock.uri()),
             thumbnail_base: format!("{}/gpa", mock.uri()),

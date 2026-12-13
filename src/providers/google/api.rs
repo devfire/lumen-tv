@@ -97,9 +97,13 @@ impl GoogleApi {
         })
     }
 
-    pub fn with_parts(client: reqwest::Client, endpoints: ApiEndpoints) -> Self {
+    pub fn with_parts(
+        client: reqwest::Client,
+        stream_client: reqwest::Client,
+        endpoints: ApiEndpoints,
+    ) -> Self {
         Self {
-            stream_client: client.clone(),
+            stream_client,
             client,
             endpoints,
             retry_policy: RetryPolicy::default(),
