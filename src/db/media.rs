@@ -219,28 +219,6 @@ impl Db {
         get_media_item_exec(&self.read_pool, media_id).await
     }
 
-    /// Fetch media records for a small set of row ids (bound parameters only).
-    pub async fn get_media_items_by_ids(&self, ids: &[i64]) -> AppResult<Vec<MediaRecord>> {
-        get_media_items_by_ids_exec(&self.read_pool, ids).await
-    }
-
-    /// Return the row ids of all eligible deduplicated photos visible to
-    /// `device_id` (one representative per `(account_id, dedup_key)` group).
-    pub async fn list_eligible_photo_ids(&self, device_id: i64) -> AppResult<Vec<i64>> {
-        list_eligible_photo_ids_scoped_exec(&self.read_pool, device_id, None).await
-    }
-
-    /// Like [`Self::list_eligible_photo_ids`], optionally restricted to the
-    /// copies belonging to one album (membership = `collection_key` match
-    /// within the album's account).
-    pub async fn list_eligible_photo_ids_in_album(
-        &self,
-        device_id: i64,
-        album: &super::albums::AlbumRecord,
-    ) -> AppResult<Vec<i64>> {
-        list_eligible_photo_ids_scoped_exec(&self.read_pool, device_id, Some(album)).await
-    }
-
     /// Exact count of eligible deduplicated photos visible to `device_id`.
     pub async fn count_eligible_photos(&self, device_id: i64) -> AppResult<u64> {
         let generation = self.library_generation().await?;
@@ -490,7 +468,9 @@ mod tests {
         )
         .await;
 
-        let mut ids = db.list_eligible_photo_ids(device.id).await.expect("list");
+        let mut tx = db.begin_read().await.expect("begin_read");
+        let mut ids = tx.list_eligible_photo_ids(device.id).await.expect("list");
+        tx.finish().await.expect("finish");
         ids.sort();
         let mut expected = vec![d1_winner, d2_winner, d3_winner];
         expected.sort();
@@ -573,10 +553,12 @@ mod tests {
             .execute(db.pool())
             .await
             .expect("enable check");
-        let err = db
+        let mut tx = db.begin_read().await.expect("begin_read");
+        let err = tx
             .get_media_items_by_ids(&[video_id])
             .await
             .expect_err("unknown kind must fail");
+        tx.finish().await.expect("finish");
         assert!(
             matches!(err, AppError::Internal(ref msg) if msg.contains("unknown media kind")),
             "unexpected error: {err:?}"
@@ -637,10 +619,12 @@ mod tests {
         }
 
         assert_eq!(expected_eligible_ids.len(), 1);
-        let sql_ids = db
+        let mut tx = db.begin_read().await.expect("begin_read");
+        let sql_ids = tx
             .list_eligible_photo_ids(device.id)
             .await
             .expect("list eligible");
+        tx.finish().await.expect("finish");
         assert_eq!(sql_ids, expected_eligible_ids);
         assert_eq!(
             db.count_eligible_photos(device.id)

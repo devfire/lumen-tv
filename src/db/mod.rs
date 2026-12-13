@@ -1035,13 +1035,15 @@ mod tests {
         tx.finish().await.expect("finish read tx");
 
         // After closing the read transaction, new queries observe the committed changes.
+        let mut post_tx = reader_db.begin_read().await.expect("post-tx begin_read");
         assert!(
-            reader_db
+            post_tx
                 .list_eligible_photo_ids(device.id)
                 .await
                 .expect("post-tx list")
                 .is_empty()
         );
+        post_tx.finish().await.expect("post-tx finish");
         assert!(
             reader_db
                 .get_media_item(p1)

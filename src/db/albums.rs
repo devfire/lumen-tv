@@ -5,7 +5,9 @@
 //! like the whole-library slideshow (one representative per
 //! `(account_id, dedup_key)` group).
 
-use sqlx::Row;
+use std::sync::Arc;
+
+use sqlx::{Row, SqliteExecutor};
 
 use crate::error::AppResult;
 
@@ -46,6 +48,63 @@ fn album_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<AlbumRecord> {
     })
 }
 
+async fn list_albums_for_device_exec<'e, E>(
+    executor: E,
+    device_id: super::DeviceId,
+) -> AppResult<Vec<AlbumSummary>>
+where
+    E: SqliteExecutor<'e>,
+{
+    let rows = sqlx::query(concat!(
+        "WITH ranked AS ( \
+             SELECT \
+                 m.id, m.account_id, m.collection_key, \
+                 ROW_NUMBER() OVER ( \
+                     PARTITION BY m.account_id, m.collection_key, \
+                         CASE WHEN m.dedup_key = '' THEN m.provider_key ELSE m.dedup_key END \
+                     ORDER BY \
+                         m.content_version DESC, \
+                         (COALESCE(m.width, 0) * COALESCE(m.height, 0)) DESC, \
+                         m.id ASC \
+                 ) AS rn \
+             FROM media_items m \
+             INNER JOIN device_accounts da \
+                 ON da.account_id = m.account_id AND da.device_id = ? \
+             WHERE m.collection_key IS NOT NULL \
+               AND ",
+        slideshow_eligible_sql!(),
+        " \
+         ) \
+         SELECT a.id, a.account_id, a.provider_key, a.title, a.item_count, \
+                a.collection_type, \
+                COUNT(r.id) AS eligible_count, \
+                MIN(r.id) AS cover_media_id \
+         FROM albums a \
+         INNER JOIN device_accounts da \
+             ON da.account_id = a.account_id AND da.device_id = ? \
+         LEFT JOIN ranked r \
+             ON r.account_id = a.account_id \
+            AND r.collection_key = a.provider_key AND r.rn = 1 \
+         GROUP BY a.id \
+         HAVING COUNT(r.id) > 0 \
+         ORDER BY (a.title IS NULL OR a.title = ''), a.title, a.id"
+    ))
+    .bind(device_id.get())
+    .bind(device_id.get())
+    .fetch_all(executor)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let eligible: i64 = row.try_get("eligible_count")?;
+            Ok(AlbumSummary {
+                album: album_from_row(row)?,
+                eligible_count: u64::try_from(eligible.max(0)).unwrap_or(0),
+                cover_media_id: row.try_get("cover_media_id")?,
+            })
+        })
+        .collect()
+}
+
 impl Db {
     /// Fetch one album visible to `device_id` (via `device_accounts`), or
     /// `None` if it does not exist or is not linked to the device.
@@ -72,58 +131,34 @@ impl Db {
     /// List all albums visible to `device_id` that have at least one eligible
     /// slideshow photo, ordered by title, each with its eligible deduplicated
     /// photo count and a deterministic cover (lowest representative media id).
+    ///
+    /// Results are cached per `(device_id, library_generation)` in
+    /// `self.slideshow_cache`; cache misses pin a single WAL read snapshot so
+    /// the generation and window-sort query reflect the exact same state.
     pub async fn list_albums_for_device(
         &self,
         device_id: super::DeviceId,
     ) -> AppResult<Vec<AlbumSummary>> {
-        let rows = sqlx::query(concat!(
-            "WITH ranked AS ( \
-                 SELECT \
-                     m.id, m.account_id, m.collection_key, \
-                     ROW_NUMBER() OVER ( \
-                         PARTITION BY m.account_id, m.collection_key, \
-                             CASE WHEN m.dedup_key = '' THEN m.provider_key ELSE m.dedup_key END \
-                         ORDER BY \
-                             m.content_version DESC, \
-                             (COALESCE(m.width, 0) * COALESCE(m.height, 0)) DESC, \
-                             m.id ASC \
-                     ) AS rn \
-                 FROM media_items m \
-                 INNER JOIN device_accounts da \
-                     ON da.account_id = m.account_id AND da.device_id = ? \
-                 WHERE m.collection_key IS NOT NULL \
-                   AND ",
-            slideshow_eligible_sql!(),
-            " \
-             ) \
-             SELECT a.id, a.account_id, a.provider_key, a.title, a.item_count, \
-                    a.collection_type, \
-                    COUNT(r.id) AS eligible_count, \
-                    MIN(r.id) AS cover_media_id \
-             FROM albums a \
-             INNER JOIN device_accounts da \
-                 ON da.account_id = a.account_id AND da.device_id = ? \
-             LEFT JOIN ranked r \
-                 ON r.account_id = a.account_id \
-                AND r.collection_key = a.provider_key AND r.rn = 1 \
-             GROUP BY a.id \
-             HAVING COUNT(r.id) > 0 \
-             ORDER BY (a.title IS NULL OR a.title = ''), a.title, a.id"
-        ))
-        .bind(device_id.get())
-        .bind(device_id.get())
-        .fetch_all(&self.read_pool)
-        .await?;
-        rows.iter()
-            .map(|row| {
-                let eligible: i64 = row.try_get("eligible_count")?;
-                Ok(AlbumSummary {
-                    album: album_from_row(row)?,
-                    eligible_count: u64::try_from(eligible.max(0)).unwrap_or(0),
-                    cover_media_id: row.try_get("cover_media_id")?,
-                })
-            })
-            .collect()
+        let fast_gen = self.library_generation().await?;
+        if let Some(cached) = self.slideshow_cache.get_albums(device_id.get(), fast_gen) {
+            return Ok(cached.to_vec());
+        }
+
+        let mut tx = self.begin_read().await?;
+        let generation = tx.library_generation().await?;
+        if generation != fast_gen
+            && let Some(cached) = self.slideshow_cache.get_albums(device_id.get(), generation)
+        {
+            tx.finish().await?;
+            return Ok(cached.to_vec());
+        }
+        let summaries = list_albums_for_device_exec(&mut *tx.tx, device_id).await?;
+        tx.finish().await?;
+
+        let cached: Arc<[AlbumSummary]> = summaries.clone().into();
+        self.slideshow_cache
+            .insert_albums(device_id.get(), generation, cached);
+        Ok(summaries)
     }
 }
 
@@ -222,10 +257,12 @@ mod tests {
             .await
             .expect("get")
             .expect("visible album");
-        let mut ids = db
+        let mut tx = db.begin_read().await.expect("begin_read");
+        let mut ids = tx
             .list_eligible_photo_ids_in_album(device_id, &album)
             .await
             .expect("scoped ids");
+        tx.finish().await.expect("finish");
         ids.sort_unstable();
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&winner));
@@ -273,5 +310,62 @@ mod tests {
         assert_eq!(summaries[0].album.id, visible);
         assert_eq!(summaries[0].eligible_count, 1);
         assert!(summaries[0].cover_media_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn list_albums_for_device_caches_by_generation_and_invalidates_on_mutations() {
+        let (db, account, _other, device_id) = seed().await;
+        let album_id = insert_album(&db, account, "ALB1", "Tokyo").await;
+        let photo_id = insert_copy(&db, account, "k1", "D1", Some("ALB1"), "photo").await;
+        let dev = crate::db::DeviceId(device_id);
+
+        // First call populates the cache (1 miss, 0 hits).
+        let first = db.list_albums_for_device(dev).await.expect("first");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].album.title.as_deref(), Some("Tokyo"));
+        assert_eq!(db.slideshow_cache.album_stats(), (0, 1, 1));
+
+        // Second call at the same generation is a cache hit.
+        let second = db.list_albums_for_device(dev).await.expect("second");
+        assert_eq!(second, first);
+        assert_eq!(db.slideshow_cache.album_stats(), (1, 1, 1));
+
+        // Unchanged resync bookkeeping (sync_generation / updated_at) must not
+        // bump library_generation or invalidate the album cache.
+        let gen_before = db.library_generation().await.expect("gen before");
+        sqlx::query("UPDATE albums SET sync_generation = 2, updated_at = 999 WHERE id = ?")
+            .bind(album_id)
+            .execute(db.pool())
+            .await
+            .expect("touch sync_generation");
+        assert_eq!(
+            db.library_generation().await.expect("gen after"),
+            gen_before
+        );
+        let third = db.list_albums_for_device(dev).await.expect("third");
+        assert_eq!(third, first);
+        assert_eq!(db.slideshow_cache.album_stats(), (2, 1, 1));
+
+        // Renaming the album bumps library_generation and refreshes the cached title.
+        sqlx::query("UPDATE albums SET title = 'Kyoto' WHERE id = ?")
+            .bind(album_id)
+            .execute(db.pool())
+            .await
+            .expect("rename album");
+        assert!(db.library_generation().await.expect("gen renamed") > gen_before);
+        let renamed = db.list_albums_for_device(dev).await.expect("renamed");
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].album.title.as_deref(), Some("Kyoto"));
+        assert_eq!(db.slideshow_cache.album_stats(), (2, 2, 1));
+
+        // Changing album membership on media_items also invalidates the cache.
+        sqlx::query("UPDATE media_items SET is_trashed = 1 WHERE id = ?")
+            .bind(photo_id)
+            .execute(db.pool())
+            .await
+            .expect("trash photo");
+        let after_trash = db.list_albums_for_device(dev).await.expect("after trash");
+        assert!(after_trash.is_empty());
+        assert_eq!(db.slideshow_cache.album_stats(), (2, 3, 1));
     }
 }

@@ -461,6 +461,9 @@ impl Db {
 
         let mut purged_cache_files: Vec<PurgedCacheFile> = Vec::new();
 
+        // `file_name`, `size_bytes`, and `is_favorite` are intentionally
+        // mirrored from providers for future filtering/admin inspection even
+        // though current slideshow read queries do not select them.
         for item in items {
             sqlx::query(
                 "INSERT INTO media_items ( \

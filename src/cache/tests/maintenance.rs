@@ -229,7 +229,6 @@ async fn path_traversal_in_db_entry_is_rejected_and_refetched() {
     db.upsert_cache_entry(&CacheEntry {
         key: key.clone(),
         account_id: Some(acct),
-        provider: Some("google".to_string()),
         provider_key: Some("MK_EVIL".to_string()),
         path: Some("../../etc/passwd".to_string()),
         bytes: 100,

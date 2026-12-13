@@ -45,7 +45,6 @@ impl NegativeKind {
 pub struct CacheEntry {
     pub key: String,
     pub account_id: Option<i64>,
-    pub provider: Option<String>,
     pub provider_key: Option<String>,
     /// `None` marks a negative entry (see `negative_kind`).
     pub path: Option<String>,
@@ -70,7 +69,6 @@ fn cache_entry_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<CacheEntry> 
     Ok(CacheEntry {
         key: row.try_get("key")?,
         account_id: row.try_get("account_id")?,
-        provider: row.try_get("provider")?,
         provider_key: row.try_get("provider_key")?,
         path: row.try_get("path")?,
         bytes: row.try_get("bytes")?,
@@ -85,7 +83,7 @@ fn cache_entry_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<CacheEntry> 
 impl Db {
     pub async fn get_cache_entry(&self, key: &str) -> AppResult<Option<CacheEntry>> {
         let row = sqlx::query(
-            "SELECT key, account_id, provider, provider_key, path, bytes, content_type, etag, \
+            "SELECT key, account_id, provider_key, path, bytes, content_type, etag, \
                     negative_kind, fetched_at, last_access \
              FROM cache_entries WHERE key = ?",
         )
@@ -99,18 +97,17 @@ impl Db {
     pub async fn upsert_cache_entry(&self, entry: &CacheEntry) -> AppResult<()> {
         sqlx::query(
             "INSERT INTO cache_entries \
-             (key, account_id, provider, provider_key, path, bytes, content_type, etag, \
+             (key, account_id, provider_key, path, bytes, content_type, etag, \
               negative_kind, fetched_at, last_access) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(key) DO UPDATE SET account_id = excluded.account_id, \
-               provider = excluded.provider, provider_key = excluded.provider_key, \
+               provider_key = excluded.provider_key, \
                path = excluded.path, bytes = excluded.bytes, content_type = excluded.content_type, \
                etag = excluded.etag, negative_kind = excluded.negative_kind, \
                fetched_at = excluded.fetched_at, last_access = excluded.last_access",
         )
         .bind(&entry.key)
         .bind(entry.account_id)
-        .bind(&entry.provider)
         .bind(&entry.provider_key)
         .bind(&entry.path)
         .bind(entry.bytes)
@@ -129,25 +126,23 @@ impl Db {
         &self,
         key: &str,
         account_id: i64,
-        provider: Option<&str>,
         provider_key: Option<&str>,
         kind: NegativeKind,
         now_ms: i64,
     ) -> AppResult<()> {
         sqlx::query(
             "INSERT INTO cache_entries \
-             (key, account_id, provider, provider_key, path, bytes, content_type, etag, \
+             (key, account_id, provider_key, path, bytes, content_type, etag, \
               negative_kind, fetched_at, last_access) \
-             VALUES (?, ?, ?, ?, NULL, 0, NULL, NULL, ?, ?, ?) \
+             VALUES (?, ?, ?, NULL, 0, NULL, NULL, ?, ?, ?) \
              ON CONFLICT(key) DO UPDATE SET account_id = excluded.account_id, \
-               provider = excluded.provider, provider_key = excluded.provider_key, \
+               provider_key = excluded.provider_key, \
                path = NULL, bytes = 0, content_type = NULL, etag = NULL, \
                negative_kind = excluded.negative_kind, \
                fetched_at = excluded.fetched_at, last_access = excluded.last_access",
         )
         .bind(key)
         .bind(account_id)
-        .bind(provider)
         .bind(provider_key)
         .bind(kind.as_str())
         .bind(now_ms)
@@ -160,14 +155,6 @@ impl Db {
     pub async fn touch_cache_entry(&self, key: &str, now_ms: i64) -> AppResult<()> {
         sqlx::query("UPDATE cache_entries SET last_access = ? WHERE key = ?")
             .bind(now_ms)
-            .bind(key)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn delete_cache_entry(&self, key: &str) -> AppResult<()> {
-        sqlx::query("DELETE FROM cache_entries WHERE key = ?")
             .bind(key)
             .execute(&self.pool)
             .await?;
@@ -201,7 +188,7 @@ impl Db {
     /// All entries, least-recently-accessed first (eviction order).
     pub async fn list_cache_entries_lru(&self) -> AppResult<Vec<CacheEntry>> {
         let rows = sqlx::query(
-            "SELECT key, account_id, provider, provider_key, path, bytes, content_type, etag, \
+            "SELECT key, account_id, provider_key, path, bytes, content_type, etag, \
                     negative_kind, fetched_at, last_access \
              FROM cache_entries ORDER BY last_access ASC, key ASC",
         )
@@ -295,7 +282,6 @@ mod tests {
         let entry = CacheEntry {
             key: "k1".to_string(),
             account_id: None,
-            provider: None,
             provider_key: None,
             path: Some("aa/bb/k1-etag1.jpg".to_string()),
             bytes: 123,
@@ -349,7 +335,6 @@ mod tests {
         db.upsert_negative_cache_entry(
             "k_neg",
             acct,
-            Some("google"),
             Some("MK_NEG"),
             NegativeKind::TooLarge,
             2_000,
@@ -408,7 +393,6 @@ mod tests {
             db.upsert_cache_entry(&CacheEntry {
                 key: key.to_string(),
                 account_id: Some(acct),
-                provider: Some("google".to_string()),
                 provider_key: provider_key.map(str::to_string),
                 path: Some(format!("aa/bb/{key}.jpg")),
                 bytes: 42,

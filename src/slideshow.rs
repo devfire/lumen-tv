@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::db::albums::AlbumRecord;
+use crate::db::albums::{AlbumRecord, AlbumSummary};
 use crate::db::devices::Device;
 use crate::db::media::MediaRecord;
 use crate::db::{Db, ReadTx};
@@ -25,6 +25,8 @@ pub const PREFETCH_LOOKAHEAD: usize = 3;
 /// Maximum number of cached ordered id lists (whole-library + per-album across
 /// devices) retained in memory at once.
 const MAX_CACHED_LISTS: usize = 64;
+/// Maximum number of cached per-device album summary lists retained at once.
+const MAX_CACHED_ALBUM_LISTS: usize = 64;
 /// Soft upper bound on total cached photo IDs (~16 MiB of `i64`s).
 const MAX_CACHED_IDS: usize = 2_000_000;
 
@@ -51,9 +53,16 @@ struct CacheEntry {
     last_used: u64,
 }
 
+struct AlbumCacheEntry {
+    generation: i64,
+    albums: Arc<[AlbumSummary]>,
+    last_used: u64,
+}
+
 #[derive(Default)]
 struct SlideshowCacheInner {
     entries: HashMap<CacheKey, CacheEntry>,
+    albums: HashMap<i64, AlbumCacheEntry>,
     total_ids: usize,
     tick: u64,
     max_seen_generation: i64,
@@ -61,6 +70,10 @@ struct SlideshowCacheInner {
     hits: u64,
     #[cfg(test)]
     misses: u64,
+    #[cfg(test)]
+    album_hits: u64,
+    #[cfg(test)]
+    album_misses: u64,
 }
 
 /// Bounded in-memory cache of pre-sorted eligible photo ID lists per
@@ -132,6 +145,16 @@ impl SlideshowCache {
             .map(|entry| entry.ordered_ids.len())
     }
 
+    fn advance_generation(inner: &mut SlideshowCacheInner, generation: i64) {
+        if generation > inner.max_seen_generation {
+            inner.max_seen_generation = generation;
+            let max_gen = inner.max_seen_generation;
+            inner.entries.retain(|_, entry| entry.generation >= max_gen);
+            inner.albums.retain(|_, entry| entry.generation >= max_gen);
+            inner.total_ids = inner.entries.values().map(|e| e.ordered_ids.len()).sum();
+        }
+    }
+
     fn insert(
         &self,
         device_id: i64,
@@ -146,12 +169,7 @@ impl SlideshowCache {
         }
         let key = CacheKey { device_id, scope };
 
-        if generation > inner.max_seen_generation {
-            inner.max_seen_generation = generation;
-            let max_gen = inner.max_seen_generation;
-            inner.entries.retain(|_, entry| entry.generation >= max_gen);
-            inner.total_ids = inner.entries.values().map(|e| e.ordered_ids.len()).sum();
-        }
+        Self::advance_generation(&mut inner, generation);
 
         if let Some(old) = inner.entries.remove(&key) {
             inner.total_ids = inner.total_ids.saturating_sub(old.ordered_ids.len());
@@ -189,10 +207,83 @@ impl SlideshowCache {
         );
     }
 
+    /// Return the cached album summaries for `device_id` if present at
+    /// `generation`.
+    pub(crate) fn get_albums(
+        &self,
+        device_id: i64,
+        generation: i64,
+    ) -> Option<Arc<[AlbumSummary]>> {
+        let mut inner = self.lock();
+        if let Some(entry) = inner.albums.get(&device_id)
+            && entry.generation == generation
+        {
+            let albums = Arc::clone(&entry.albums);
+            inner.tick = inner.tick.saturating_add(1);
+            let tick = inner.tick;
+            if let Some(entry) = inner.albums.get_mut(&device_id) {
+                entry.last_used = tick;
+            }
+            #[cfg(test)]
+            {
+                inner.album_hits = inner.album_hits.saturating_add(1);
+            }
+            return Some(albums);
+        }
+        #[cfg(test)]
+        {
+            inner.album_misses = inner.album_misses.saturating_add(1);
+        }
+        None
+    }
+
+    pub(crate) fn insert_albums(
+        &self,
+        device_id: i64,
+        generation: i64,
+        albums: Arc<[AlbumSummary]>,
+    ) {
+        let mut inner = self.lock();
+        if generation < inner.max_seen_generation {
+            return;
+        }
+        Self::advance_generation(&mut inner, generation);
+
+        inner.albums.remove(&device_id);
+        while inner.albums.len() >= MAX_CACHED_ALBUM_LISTS {
+            let Some(lru_key) = inner
+                .albums
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(&k, _)| k)
+            else {
+                break;
+            };
+            inner.albums.remove(&lru_key);
+        }
+
+        inner.tick = inner.tick.saturating_add(1);
+        let last_used = inner.tick;
+        inner.albums.insert(
+            device_id,
+            AlbumCacheEntry {
+                generation,
+                albums,
+                last_used,
+            },
+        );
+    }
+
     #[cfg(test)]
     fn stats(&self) -> (u64, u64, usize) {
         let inner = self.lock();
         (inner.hits, inner.misses, inner.entries.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn album_stats(&self) -> (u64, u64, usize) {
+        let inner = self.lock();
+        (inner.album_hits, inner.album_misses, inner.albums.len())
     }
 }
 

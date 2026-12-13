@@ -67,7 +67,6 @@ pub(super) async fn download_and_commit(
     let entry = CacheEntry {
         key: key.to_string(),
         account_id: Some(item.account_id),
-        provider: Some(item.provider.as_str().to_string()),
         provider_key: Some(item.provider_key.clone()),
         path: Some(committed.rel_path.clone()),
         bytes: i64::try_from(committed.bytes_written).unwrap_or(i64::MAX),
@@ -274,7 +273,6 @@ async fn record_negative_and_remove_stale(
             .upsert_negative_cache_entry(
                 key,
                 item.account_id,
-                Some(item.provider.as_str()),
                 Some(item.provider_key.as_str()),
                 kind,
                 now,
