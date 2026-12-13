@@ -23,7 +23,6 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use tokio_util::io::ReaderStream;
-use tokio_util::sync::CancellationToken;
 
 use crate::cache::CacheHit;
 use crate::db::albums::AlbumRecord;
@@ -461,9 +460,9 @@ pub async fn get_media_video(
     let range = match headers.get(RANGE) {
         None => None,
         Some(raw) => {
-            let s = raw
-                .to_str()
-                .map_err(|_| AppError::BadRequest("Range header must be valid ASCII".to_string()))?;
+            let s = raw.to_str().map_err(|_| {
+                AppError::BadRequest("Range header must be valid ASCII".to_string())
+            })?;
             let valid = validate_range_header(s)
                 .map_err(|_| AppError::BadRequest("invalid Range header".to_string()))?;
             Some(valid)
@@ -494,7 +493,7 @@ pub async fn get_media_video(
     };
 
     let media_ref = MediaRef::from(&record);
-    let cancel = CancellationToken::new();
+    let cancel = state.shutdown_token();
     let stream = video_origin
         .stream_video(&media_ref, range, &cancel)
         .await
@@ -506,7 +505,7 @@ pub async fn get_media_video(
         VideoStatus::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
     };
 
-    let mut resp = Response::new(Body::from_stream(ReaderStream::new(stream.reader)));
+    let mut resp = Response::new(Body::from_stream(stream.body));
     *resp.status_mut() = status;
     let resp_headers = resp.headers_mut();
     if let Some(ct) = stream.content_type {

@@ -9,13 +9,17 @@
 pub mod amazon;
 pub mod google;
 
+use std::io;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
+use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::AsyncWrite;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::media::MediaRecord;
@@ -268,6 +272,12 @@ pub enum VideoStatus {
     RangeNotSatisfiable,
 }
 
+/// Pull-based body of a [`VideoStream`]: each poll drives one upstream
+/// chunk, and dropping it (client disconnect) drops the upstream response.
+/// Upstream errors yield `Err` so the HTTP server aborts the response
+/// instead of sending a clean EOF for a truncated body.
+pub type VideoBody = Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>>;
+
 /// Live streaming video response returned by [`VideoOrigin::stream_video`].
 pub struct VideoStream {
     pub status: VideoStatus,
@@ -276,7 +286,7 @@ pub struct VideoStream {
     pub content_length: Option<u64>,
     pub content_range: Option<String>,
     pub accept_ranges: Option<String>,
-    pub reader: Box<dyn AsyncRead + Send + Unpin>,
+    pub body: VideoBody,
 }
 
 /// Origin port for pass-through HTTP `Range`-capable video streaming.

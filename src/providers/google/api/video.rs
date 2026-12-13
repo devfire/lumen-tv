@@ -15,9 +15,14 @@
 //!   (30s header timeout + 30s per-chunk idle timeout) so long videos stream
 //!   cleanly without aborting at 60s.
 
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use bytes::Bytes;
+use futures_core::Stream;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -34,8 +39,6 @@ use super::{GoogleApi, PHOTOS_USER_AGENT, THUMBNAIL_BASE};
 const VIDEO_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum idle time between consecutive chunks while streaming video bytes.
 const VIDEO_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// In-memory duplex buffer between upstream CDN reads and Axum response writes.
-const VIDEO_DUPLEX_BUF_BYTES: usize = 64 * 1024;
 /// Maximum length accepted for a forwarded `Range` header.
 const MAX_RANGE_HEADER_LEN: usize = 128;
 
@@ -190,6 +193,84 @@ fn header_string(headers: &reqwest::header::HeaderMap, name: &str) -> Option<Str
         .filter(|s| !s.is_empty())
 }
 
+/// Pull-based streaming body over a reqwest CDN response: polling it drives
+/// `bytes_stream()` directly (no spawned pump, no pipe copy). Cancellation
+/// (client disconnect drops the body; server drain cancels the token) and
+/// the per-chunk idle timeout are polled alongside the body so a stalled or
+/// draining stream yields `Err` — aborting the response — instead of a
+/// clean EOF that would silently truncate the video.
+struct VideoBodyStream {
+    inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
+    idle: Pin<Box<tokio::time::Sleep>>,
+    done: bool,
+}
+
+impl VideoBodyStream {
+    fn new(resp: reqwest::Response, cancel: CancellationToken) -> Self {
+        let token = cancel.clone();
+        Self {
+            inner: Box::pin(resp.bytes_stream()),
+            cancelled: Box::pin(async move { token.cancelled().await }),
+            idle: Box::pin(tokio::time::sleep(VIDEO_CHUNK_IDLE_TIMEOUT)),
+            done: false,
+        }
+    }
+}
+
+impl Stream for VideoBodyStream {
+    type Item = Result<Bytes, io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        match self.cancelled.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                self.done = true;
+                return Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "video stream cancelled",
+                ))));
+            }
+            Poll::Pending => {}
+        }
+        if self.idle.as_mut().poll(cx).is_ready() {
+            self.done = true;
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "video CDN chunk idle timeout exceeded",
+            ))));
+        }
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                self.idle
+                    .as_mut()
+                    .reset(Instant::now() + VIDEO_CHUNK_IDLE_TIMEOUT);
+                Poll::Ready(Some(Ok(bytes)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                // Do not format `err`: reqwest errors can carry the signed
+                // URL (with `sig`/`lsig` tokens).
+                self.done = true;
+                Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!(
+                        "video CDN stream interrupted (timeout={}, decode={})",
+                        err.is_timeout(),
+                        err.is_decode()
+                    ),
+                ))))
+            }
+            Poll::Ready(None) => {
+                self.done = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 impl GoogleApi {
     /// Resolve the highest available transcoded MP4 stream URL for `media_key`.
     ///
@@ -273,8 +354,8 @@ impl GoogleApi {
     /// Open a streaming HTTP GET against a resolved signed video CDN URL.
     ///
     /// Never attaches Google `Authorization` headers. Forwards an optional
-    /// validated `Range` header and streams chunks through a bounded duplex
-    /// pipe with a per-chunk idle timeout.
+    /// validated `Range` header and returns a pull-based body ([`VideoBodyStream`])
+    /// with a per-chunk idle timeout; `cancel` aborts the body on drain.
     pub async fn open_video_stream(
         &self,
         signed_url: &str,
@@ -332,7 +413,7 @@ impl GoogleApi {
                 content_length: Some(0),
                 content_range,
                 accept_ranges: Some("bytes".to_string()),
-                reader: Box::new(tokio::io::empty()),
+                body: Box::pin(tokio_util::io::ReaderStream::new(tokio::io::empty())),
             }));
         }
 
@@ -359,51 +440,13 @@ impl GoogleApi {
         let content_range = header_string(resp.headers(), "content-range");
         let accept_ranges = header_string(resp.headers(), "accept-ranges");
 
-        let (mut writer, reader) = tokio::io::duplex(VIDEO_DUPLEX_BUF_BYTES);
-        let pump_cancel = cancel.clone();
-        let mut resp = resp;
-        tokio::spawn(async move {
-            loop {
-                let next = tokio::select! {
-                    biased;
-                    () = pump_cancel.cancelled() => break,
-                    res = tokio::time::timeout(VIDEO_CHUNK_IDLE_TIMEOUT, resp.chunk()) => res,
-                };
-                match next {
-                    Ok(Ok(Some(chunk))) => {
-                        if writer.write_all(&chunk).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Ok(None)) => {
-                        if let Err(err) = writer.shutdown().await {
-                            tracing::debug!(error = %err, "video stream shutdown error");
-                        }
-                        break;
-                    }
-                    Ok(Err(err)) => {
-                        tracing::debug!(
-                            is_timeout = err.is_timeout(),
-                            is_decode = err.is_decode(),
-                            "video CDN stream interrupted"
-                        );
-                        break;
-                    }
-                    Err(_) => {
-                        tracing::warn!("video CDN chunk idle timeout exceeded");
-                        break;
-                    }
-                }
-            }
-        });
-
         Ok(VideoStreamAttempt::Stream(VideoStream {
             status: video_status,
             content_type: Some(content_type),
             content_length,
             content_range,
             accept_ranges,
-            reader: Box::new(reader),
+            body: Box::pin(VideoBodyStream::new(resp, cancel.clone())),
         }))
     }
 }
@@ -511,6 +554,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_video_body_stream_yields_error_not_eof() {
+        let token = CancellationToken::new();
+        token.cancel();
+        struct Pending;
+        impl Stream for Pending {
+            type Item = Result<Bytes, reqwest::Error>;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+        let mut stream = VideoBodyStream {
+            inner: Box::pin(Pending),
+            cancelled: {
+                let token = token.clone();
+                Box::pin(async move { token.cancelled().await })
+            },
+            idle: Box::pin(tokio::time::sleep(Duration::from_secs(30))),
+            done: false,
+        };
+        let item = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+            .await
+            .expect("cancelled stream must yield an item, not EOF");
+        let err = item.expect_err("cancelled stream must yield Err");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

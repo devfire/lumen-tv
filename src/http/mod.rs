@@ -68,6 +68,7 @@ pub struct AppStateInner {
     pub video_origin: Option<Arc<dyn VideoOrigin>>,
     pub transfer_log: ImageTransferLog,
     draining: Arc<AtomicBool>,
+    shutdown: CancellationToken,
 }
 
 impl std::ops::Deref for AppState {
@@ -94,6 +95,7 @@ impl AppState {
                 video_origin: None,
                 transfer_log: ImageTransferLog::default(),
                 draining: Arc::new(AtomicBool::new(false)),
+                shutdown: CancellationToken::new(),
             }),
         }
     }
@@ -148,6 +150,7 @@ impl AppStateInner {
     pub fn set_draining(&self, draining: bool) {
         self.draining.store(draining, Ordering::SeqCst);
         if draining {
+            self.shutdown.cancel();
             self.cache.begin_shutdown();
             if let Some(worker) = &self.sync_worker {
                 worker.begin_shutdown();
@@ -157,6 +160,12 @@ impl AppStateInner {
 
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Server-level token cancelled by [`Self::set_draining`]; passed to
+    /// video streams so in-flight responses terminate promptly on drain.
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
     }
 }
 
