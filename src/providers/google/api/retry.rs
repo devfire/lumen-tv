@@ -8,7 +8,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::crypto::SecretText;
 
+use crate::providers::OriginError;
+
 use super::super::auth::{AccountAuth, AuthError};
+use super::{GoogleApi, PHOTOS_USER_AGENT};
 
 /// Retry/deadline policy for idempotent upstream requests.
 #[derive(Debug, Clone, Copy)]
@@ -241,6 +244,140 @@ impl BearerRefreshState {
                     CancellableTimeout::Cancelled => Err(BearerError::Cancelled),
                 }
             }
+        }
+    }
+}
+
+/// Response from [`GoogleApi::send_authenticated_get`]: the terminal upstream
+/// response (401 refresh exhausted, retryable status exhausted, or a
+/// `Retry-After` backoff that would pass `deadline`), for the caller to map
+/// to its own semantics.
+pub(super) struct AuthenticatedGet {
+    pub(super) resp: reqwest::Response,
+    pub(super) retry_after_exceeded_deadline: bool,
+}
+
+impl GoogleApi {
+    /// Authenticated GET with deadline, bearer acquisition, single-flight
+    /// 401 refresh, transport/timeout retries, and `Retry-After` backoff.
+    /// `label` prefixes Upstream error messages (e.g. `"thumbnail request"`).
+    pub(super) async fn send_authenticated_get(
+        &self,
+        auth: &AccountAuth,
+        url: &str,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        label: &str,
+    ) -> Result<AuthenticatedGet, OriginError> {
+        let policy = self.retry_policy;
+        let max_attempts = policy.max_attempts.max(1);
+        let mut bearer_state = BearerRefreshState::new();
+        let mut attempt = 0usize;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(OriginError::Cancelled);
+            }
+            let remaining = remaining_until(deadline).ok_or_else(|| {
+                OriginError::Upstream(format!("{label} exceeded overall deadline"))
+            })?;
+            let bearer = match bearer_state
+                .acquire(auth, remaining.min(policy.per_attempt_timeout), cancel)
+                .await
+            {
+                Ok(bearer) => bearer,
+                Err(BearerError::Auth(err)) => {
+                    return Err(if err.is_relink() {
+                        OriginError::NeedsRelink
+                    } else {
+                        OriginError::Upstream(err.to_string())
+                    });
+                }
+                Err(BearerError::TimedOut(op)) => {
+                    return Err(OriginError::Upstream(op.timeout_message().to_string()));
+                }
+                Err(BearerError::Cancelled) => return Err(OriginError::Cancelled),
+            };
+            let remaining = remaining_until(deadline).ok_or_else(|| {
+                OriginError::Upstream(format!("{label} exceeded overall deadline"))
+            })?;
+            let send_res = run_cancellable_timeout(
+                remaining.min(policy.per_attempt_timeout),
+                cancel,
+                self.client
+                    .get(url)
+                    .timeout(remaining)
+                    .header("authorization", format!("Bearer {}", bearer.expose()))
+                    .header("user-agent", PHOTOS_USER_AGENT)
+                    .send(),
+            )
+            .await;
+            let resp = match send_res {
+                CancellableTimeout::Cancelled => return Err(OriginError::Cancelled),
+                CancellableTimeout::Ready(Ok(resp)) => resp,
+                CancellableTimeout::Ready(Err(e)) => {
+                    if attempt + 1 < max_attempts {
+                        match sleep_within_deadline(policy.backoff_delay(attempt), deadline, cancel)
+                            .await
+                        {
+                            BackoffOutcome::Slept => {
+                                attempt += 1;
+                                continue;
+                            }
+                            BackoffOutcome::Cancelled => return Err(OriginError::Cancelled),
+                            BackoffOutcome::DeadlineExceeded => {
+                                return Err(OriginError::Upstream(format!(
+                                    "{label} failed before deadline: {e}"
+                                )));
+                            }
+                        }
+                    }
+                    return Err(OriginError::Upstream(format!("{label} failed: {e}")));
+                }
+                CancellableTimeout::TimedOut => {
+                    if attempt + 1 < max_attempts {
+                        match sleep_within_deadline(policy.backoff_delay(attempt), deadline, cancel)
+                            .await
+                        {
+                            BackoffOutcome::Slept => {
+                                attempt += 1;
+                                continue;
+                            }
+                            BackoffOutcome::Cancelled => return Err(OriginError::Cancelled),
+                            BackoffOutcome::DeadlineExceeded => {
+                                return Err(OriginError::Upstream(format!(
+                                    "{label} exceeded overall deadline"
+                                )));
+                            }
+                        }
+                    }
+                    return Err(OriginError::Upstream(format!("{label} timed out")));
+                }
+            };
+            let status = resp.status();
+            if status.as_u16() == 401 && bearer_state.on_unauthorized(bearer) {
+                continue;
+            }
+            if is_retryable_status(status) && attempt + 1 < max_attempts {
+                let delay =
+                    retry_after_header(&resp).unwrap_or_else(|| policy.backoff_delay(attempt));
+                match sleep_within_deadline(delay, deadline, cancel).await {
+                    BackoffOutcome::Slept => {
+                        attempt += 1;
+                        continue;
+                    }
+                    BackoffOutcome::Cancelled => return Err(OriginError::Cancelled),
+                    BackoffOutcome::DeadlineExceeded => {
+                        return Ok(AuthenticatedGet {
+                            resp,
+                            retry_after_exceeded_deadline: true,
+                        });
+                    }
+                }
+            }
+            return Ok(AuthenticatedGet {
+                resp,
+                retry_after_exceeded_deadline: false,
+            });
         }
     }
 }

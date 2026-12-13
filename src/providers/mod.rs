@@ -213,11 +213,7 @@ pub enum OriginError {
     Upstream(String),
 }
 
-/// Validate and normalise an origin `Content-Type` header for cached images.
-///
-/// Accepts raster `image/*` media types only; explicitly rejects `svg`
-/// subtypes because inline SVG can carry active script (XSS defense-in-depth).
-pub fn validate_image_content_type(raw: Option<&str>) -> Result<String, OriginError> {
+fn validate_media_type(raw: Option<&str>, expected_prefix: &str) -> Result<String, OriginError> {
     let raw = raw.ok_or_else(|| OriginError::InvalidContentType("<missing>".to_string()))?;
     let media_type = raw
         .split(';')
@@ -225,15 +221,29 @@ pub fn validate_image_content_type(raw: Option<&str>) -> Result<String, OriginEr
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let Some(subtype) = media_type.strip_prefix("image/") else {
+    let Some(subtype) = media_type.strip_prefix(expected_prefix) else {
         return Err(OriginError::InvalidContentType(media_type));
     };
     if subtype.is_empty()
         || subtype.len() > 64
-        || subtype.contains("svg")
         || !subtype
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
+    {
+        return Err(OriginError::InvalidContentType(media_type));
+    }
+    Ok(media_type)
+}
+
+/// Validate and normalise an origin `Content-Type` header for cached images.
+///
+/// Accepts raster `image/*` media types only; explicitly rejects `svg`
+/// subtypes because inline SVG can carry active script (XSS defense-in-depth).
+pub fn validate_image_content_type(raw: Option<&str>) -> Result<String, OriginError> {
+    let media_type = validate_media_type(raw, "image/")?;
+    if media_type
+        .strip_prefix("image/")
+        .is_some_and(|subtype| subtype.contains("svg"))
     {
         return Err(OriginError::InvalidContentType(media_type));
     }
@@ -244,25 +254,7 @@ pub fn validate_image_content_type(raw: Option<&str>) -> Result<String, OriginEr
 ///
 /// Accepts `video/*` media types only (parameters stripped, lowercase).
 pub fn validate_video_content_type(raw: Option<&str>) -> Result<String, OriginError> {
-    let raw = raw.ok_or_else(|| OriginError::InvalidContentType("<missing>".to_string()))?;
-    let media_type = raw
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let Some(subtype) = media_type.strip_prefix("video/") else {
-        return Err(OriginError::InvalidContentType(media_type));
-    };
-    if subtype.is_empty()
-        || subtype.len() > 64
-        || !subtype
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
-    {
-        return Err(OriginError::InvalidContentType(media_type));
-    }
-    Ok(media_type)
+    validate_media_type(raw, "video/")
 }
 
 /// HTTP status returned by a [`VideoOrigin`] stream.

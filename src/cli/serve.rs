@@ -44,12 +44,10 @@ pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
             auth.clone(),
         ));
         let google_origin = Arc::new(GoogleImageOrigin::with_auth_cache(
-            db.clone(),
             Arc::clone(&auth_cache),
             api.clone(),
         ));
         let google_video_origin = Arc::new(GoogleVideoOrigin::with_auth_cache(
-            db.clone(),
             Arc::clone(&auth_cache),
             api.clone(),
         ));

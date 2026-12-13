@@ -277,7 +277,6 @@ async fn google_video_streams_highest_available_tier_with_range_and_auth_strippi
     .with_retry_policy(RetryPolicy::default());
 
     let video_origin = Arc::new(GoogleVideoOrigin::with_auth_cache(
-        db.clone(),
         auth_cache,
         api,
     ));

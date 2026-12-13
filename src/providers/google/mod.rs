@@ -281,12 +281,47 @@ impl GoogleAuthCache {
             .map_err(|e| OriginError::Upstream(e.to_string()))?;
         Ok((auth, secret_generation))
     }
+
+    /// Persist `NeedsRelink` for `account_id` at `secret_generation` and evict
+    /// the cached bearer, unless a concurrent relink superseded it.
+    pub async fn handle_needs_relink(
+        &self,
+        account_id: i64,
+        secret_generation: i64,
+        context: &str,
+    ) {
+        self.invalidate_account_if_generation(account_id, secret_generation);
+        match self
+            .db
+            .set_account_status_if_generation(
+                account_id,
+                secret_generation,
+                AccountStatus::NeedsRelink,
+            )
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(
+                    account_id,
+                    secret_generation,
+                    "ignoring stale needs_relink from {context} after concurrent relink"
+                );
+            }
+            Err(db_err) => {
+                tracing::warn!(
+                    account_id,
+                    error = %db_err,
+                    "failed to persist needs_relink status after {context}"
+                );
+            }
+        }
+    }
 }
 
 /// Production [`ImageOrigin`] backed by Google Photos' mobile thumbnail
 /// endpoint and per-account single-flight bearer caches.
 pub struct GoogleImageOrigin {
-    db: Db,
     auth_cache: Arc<GoogleAuthCache>,
     api: GoogleApi,
 }
@@ -294,15 +329,11 @@ pub struct GoogleImageOrigin {
 impl GoogleImageOrigin {
     pub fn new(db: Db, master_key: Arc<MasterKey>, auth: GoogleAuth, api: GoogleApi) -> Self {
         let auth_cache = Arc::new(GoogleAuthCache::new(db.clone(), master_key, auth));
-        Self::with_auth_cache(db, auth_cache, api)
+        Self::with_auth_cache(auth_cache, api)
     }
 
-    pub fn with_auth_cache(db: Db, auth_cache: Arc<GoogleAuthCache>, api: GoogleApi) -> Self {
-        Self {
-            db,
-            auth_cache,
-            api,
-        }
+    pub fn with_auth_cache(auth_cache: Arc<GoogleAuthCache>, api: GoogleApi) -> Self {
+        Self { auth_cache, api }
     }
 
     /// Drop any cached bearer provider for `account_id` (e.g. after relink).
@@ -339,32 +370,8 @@ impl ImageOrigin for GoogleImageOrigin {
             .await;
         if matches!(result, Err(OriginError::NeedsRelink)) {
             self.auth_cache
-                .invalidate_account_if_generation(item.account_id, secret_generation);
-            match self
-                .db
-                .set_account_status_if_generation(
-                    item.account_id,
-                    secret_generation,
-                    AccountStatus::NeedsRelink,
-                )
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::info!(
-                        account_id = item.account_id,
-                        secret_generation,
-                        "ignoring stale needs_relink from image fetch after concurrent relink"
-                    );
-                }
-                Err(db_err) => {
-                    tracing::warn!(
-                        account_id = item.account_id,
-                        error = %db_err,
-                        "failed to persist needs_relink status after image fetch"
-                    );
-                }
-            }
+                .handle_needs_relink(item.account_id, secret_generation, "image fetch")
+                .await;
         }
         result
     }
@@ -394,16 +401,14 @@ struct CachedVideoUrl {
 /// endpoint (`=k-sg-m{37|22|18}-iv{cv}`), picking the highest available
 /// resolution and caching resolved CDN URLs in memory for fast `Range` seeks.
 pub struct GoogleVideoOrigin {
-    db: Db,
     auth_cache: Arc<GoogleAuthCache>,
     api: GoogleApi,
     url_cache: Mutex<HashMap<VideoUrlCacheKey, CachedVideoUrl>>,
 }
 
 impl GoogleVideoOrigin {
-    pub fn with_auth_cache(db: Db, auth_cache: Arc<GoogleAuthCache>, api: GoogleApi) -> Self {
+    pub fn with_auth_cache(auth_cache: Arc<GoogleAuthCache>, api: GoogleApi) -> Self {
         Self {
-            db,
             auth_cache,
             api,
             url_cache: Mutex::new(HashMap::new()),
@@ -498,32 +503,8 @@ impl GoogleVideoOrigin {
         if matches!(result, Err(OriginError::NeedsRelink)) {
             self.evict_cached_urls_for_account(item.account_id);
             self.auth_cache
-                .invalidate_account_if_generation(item.account_id, secret_generation);
-            match self
-                .db
-                .set_account_status_if_generation(
-                    item.account_id,
-                    secret_generation,
-                    AccountStatus::NeedsRelink,
-                )
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::info!(
-                        account_id = item.account_id,
-                        secret_generation,
-                        "ignoring stale needs_relink from video resolve after concurrent relink"
-                    );
-                }
-                Err(db_err) => {
-                    tracing::warn!(
-                        account_id = item.account_id,
-                        error = %db_err,
-                        "failed to persist needs_relink status after video resolve"
-                    );
-                }
-            }
+                .handle_needs_relink(item.account_id, secret_generation, "video resolve")
+                .await;
         }
         let (signed_url, quality) = result?;
         tracing::debug!(
@@ -973,7 +954,7 @@ mod tests {
             Arc::clone(&auth_cache),
             api.clone(),
         );
-        let origin = GoogleImageOrigin::with_auth_cache(db.clone(), Arc::clone(&auth_cache), api);
+        let origin = GoogleImageOrigin::with_auth_cache(Arc::clone(&auth_cache), api);
 
         let cancel = CancellationToken::new();
         let report = syncer
@@ -1067,8 +1048,7 @@ mod tests {
             },
         );
         let auth_cache = Arc::new(GoogleAuthCache::new(db.clone(), Arc::clone(&key), auth));
-        let origin =
-            GoogleImageOrigin::with_auth_cache(db.clone(), Arc::clone(&auth_cache), api.clone());
+        let origin = GoogleImageOrigin::with_auth_cache(Arc::clone(&auth_cache), api.clone());
         let syncer = GoogleAccountSyncer::with_auth_cache(
             db.clone(),
             Arc::clone(&key),

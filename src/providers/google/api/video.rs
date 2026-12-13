@@ -23,12 +23,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::providers::{OriginError, VideoStatus, VideoStream, validate_video_content_type};
 
-use super::super::auth::{AccountAuth, AuthError};
+use super::super::auth::AccountAuth;
 use super::body::error_body_detail;
-use super::retry::{
-    BackoffOutcome, BearerError, BearerRefreshState, CancellableTimeout, is_retryable_status,
-    remaining_until, retry_after_header, run_cancellable_timeout, sleep_within_deadline,
-};
+use super::retry::{CancellableTimeout, run_cancellable_timeout};
 use super::thumbnail::validate_media_key;
 use super::{GoogleApi, PHOTOS_USER_AGENT, THUMBNAIL_BASE};
 
@@ -109,14 +106,6 @@ pub enum VideoStreamAttempt {
     /// The signed CDN URL was rejected (`401`/`403`/`404`/`410`), indicating
     /// the caller should evict its cached URL and re-resolve once.
     ExpiredOrMissing,
-}
-
-fn map_auth_error(err: AuthError) -> OriginError {
-    if err.is_relink() {
-        OriginError::NeedsRelink
-    } else {
-        OriginError::Upstream(err.to_string())
-    }
 }
 
 /// Validate a client-supplied `Range` header before forwarding it upstream.
@@ -245,129 +234,40 @@ impl GoogleApi {
             quality,
             content_version,
         )?;
-        let policy = self.retry_policy;
-        let max_attempts = policy.max_attempts.max(1);
-        let mut bearer_state = BearerRefreshState::new();
-        let mut attempt = 0usize;
-
-        loop {
-            if cancel.is_cancelled() {
-                return Err(OriginError::Cancelled);
-            }
-            let remaining = remaining_until(deadline).ok_or_else(|| {
-                OriginError::Upstream("video resolve exceeded overall deadline".to_string())
-            })?;
-            let auth_timeout = remaining.min(policy.per_attempt_timeout);
-
-            let bearer = match bearer_state.acquire(auth, auth_timeout, cancel).await {
-                Ok(bearer) => bearer,
-                Err(BearerError::Auth(err)) => return Err(map_auth_error(err)),
-                Err(BearerError::TimedOut(op)) => {
-                    return Err(OriginError::Upstream(op.timeout_message().to_string()));
-                }
-                Err(BearerError::Cancelled) => return Err(OriginError::Cancelled),
+        let got = self
+            .send_authenticated_get(auth, &url, deadline, cancel, "video resolve")
+            .await?;
+        let resp = got.resp;
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(OriginError::NeedsRelink);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(OriginError::NotFound);
+        }
+        if status.is_redirection() {
+            let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                return Err(OriginError::Upstream(
+                    "video redirect missing Location header".to_string(),
+                ));
             };
-
-            let remaining = remaining_until(deadline).ok_or_else(|| {
-                OriginError::Upstream("video resolve exceeded overall deadline".to_string())
-            })?;
-            let attempt_timeout = remaining.min(policy.per_attempt_timeout);
-
-            let send_res = run_cancellable_timeout(
-                attempt_timeout,
-                cancel,
-                self.client
-                    .get(&url)
-                    .timeout(remaining)
-                    .header("authorization", format!("Bearer {}", bearer.expose()))
-                    .header("user-agent", PHOTOS_USER_AGENT)
-                    .send(),
-            )
-            .await;
-
-            let resp = match send_res {
-                CancellableTimeout::Cancelled => return Err(OriginError::Cancelled),
-                CancellableTimeout::Ready(Ok(resp)) => resp,
-                CancellableTimeout::Ready(Err(e)) => {
-                    if attempt + 1 < max_attempts {
-                        let delay = policy.backoff_delay(attempt);
-                        match sleep_within_deadline(delay, deadline, cancel).await {
-                            BackoffOutcome::Slept => {
-                                attempt += 1;
-                                continue;
-                            }
-                            BackoffOutcome::Cancelled => return Err(OriginError::Cancelled),
-                            BackoffOutcome::DeadlineExceeded => {
-                                return Err(OriginError::Upstream(format!(
-                                    "video resolve failed before deadline: {e}"
-                                )));
-                            }
-                        }
-                    }
-                    return Err(OriginError::Upstream(format!("video resolve failed: {e}")));
-                }
-                CancellableTimeout::TimedOut => {
-                    if attempt + 1 < max_attempts {
-                        let delay = policy.backoff_delay(attempt);
-                        match sleep_within_deadline(delay, deadline, cancel).await {
-                            BackoffOutcome::Slept => {
-                                attempt += 1;
-                                continue;
-                            }
-                            BackoffOutcome::Cancelled => return Err(OriginError::Cancelled),
-                            BackoffOutcome::DeadlineExceeded => {
-                                return Err(OriginError::Upstream(
-                                    "video resolve timed out".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                    return Err(OriginError::Upstream("video resolve timed out".to_string()));
-                }
-            };
-
-            let status = resp.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                if bearer_state.on_unauthorized(bearer) {
-                    continue;
-                }
-                return Err(OriginError::NeedsRelink);
-            }
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(OriginError::NotFound);
-            }
-            if status.is_redirection() {
-                let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
-                    return Err(OriginError::Upstream(
-                        "video redirect missing Location header".to_string(),
-                    ));
-                };
-                return validate_video_redirect_url(loc, &self.endpoints.thumbnail_base);
-            }
-
-            if is_retryable_status(status) && attempt + 1 < max_attempts {
-                let delay =
-                    retry_after_header(&resp).unwrap_or_else(|| policy.backoff_delay(attempt));
-                match sleep_within_deadline(delay, deadline, cancel).await {
-                    BackoffOutcome::Slept => {
-                        attempt += 1;
-                        continue;
-                    }
-                    BackoffOutcome::Cancelled => return Err(OriginError::Cancelled),
-                    BackoffOutcome::DeadlineExceeded => {
-                        return Err(OriginError::Upstream(format!(
-                            "video resolve HTTP {status} before deadline"
-                        )));
-                    }
-                }
-            }
-
-            let detail =
-                error_body_detail(resp, deadline, policy.per_attempt_timeout, cancel).await?;
+            return validate_video_redirect_url(loc, &self.endpoints.thumbnail_base);
+        }
+        if got.retry_after_exceeded_deadline {
             return Err(OriginError::Upstream(format!(
-                "video resolve unexpected HTTP {status}: {detail}"
+                "video resolve HTTP {status} before deadline"
             )));
         }
+        let detail = error_body_detail(
+            resp,
+            deadline,
+            self.retry_policy.per_attempt_timeout,
+            cancel,
+        )
+        .await?;
+        Err(OriginError::Upstream(format!(
+            "video resolve unexpected HTTP {status}: {detail}"
+        )))
     }
 
     /// Open a streaming HTTP GET against a resolved signed video CDN URL.
