@@ -6,6 +6,7 @@
 //! (`/`, `/login`, `/logout`, `/link`, `/pair`, `/sync`).
 
 pub mod pair;
+pub mod rate_limit;
 pub mod transfer_log;
 pub mod tv;
 pub mod web;

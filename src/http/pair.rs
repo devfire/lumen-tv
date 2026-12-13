@@ -1,7 +1,7 @@
 //! Device-code pairing HTTP endpoints (`POST /v1/pair` and `POST /v1/pair/poll`)
 //! plus in-memory bounded rate limiting backed by the shared [`Clock`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -21,6 +21,7 @@ use crate::db::devices::{
 };
 use crate::error::{AppError, AppResult};
 
+use super::rate_limit::{SlidingWindowConfig, SlidingWindowError, SlidingWindowLimiter, ceil_secs};
 use super::{
     AppState, PeerIp, has_content_type, is_cross_origin_browser_request, parse_validated_host,
 };
@@ -43,17 +44,9 @@ const POLL_TRACK_STALE_MS: i64 = 15 * 60 * 1000;
 /// across `.await`).
 #[derive(Clone)]
 pub struct PairingRateLimiter {
-    inner: Arc<Mutex<LimiterState>>,
+    start_limiter: SlidingWindowLimiter<IpAddr>,
+    poll_state: Arc<Mutex<HashMap<String, i64>>>,
     poll_interval_ms: i64,
-    max_starts_per_ip: usize,
-    max_starts_global: usize,
-    start_window_ms: i64,
-}
-
-struct LimiterState {
-    start_times_by_ip: HashMap<IpAddr, VecDeque<i64>>,
-    global_start_times: VecDeque<i64>,
-    last_poll_by_hash: HashMap<String, i64>,
 }
 
 impl Default for PairingRateLimiter {
@@ -81,15 +74,14 @@ impl PairingRateLimiter {
         let poll_interval_ms =
             i64::try_from(poll_interval_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
         Self {
-            inner: Arc::new(Mutex::new(LimiterState {
-                start_times_by_ip: HashMap::new(),
-                global_start_times: VecDeque::new(),
-                last_poll_by_hash: HashMap::new(),
-            })),
+            start_limiter: SlidingWindowLimiter::new(SlidingWindowConfig {
+                max_per_key: max_starts_per_ip,
+                max_global: max_starts_global,
+                window_ms: start_window_ms,
+                max_tracked_keys: MAX_TRACKED_START_IPS,
+            }),
+            poll_state: Arc::new(Mutex::new(HashMap::new())),
             poll_interval_ms,
-            max_starts_per_ip: max_starts_per_ip.max(1),
-            max_starts_global: max_starts_global.max(1),
-            start_window_ms: start_window_ms.max(1000),
         }
     }
 
@@ -103,68 +95,16 @@ impl PairingRateLimiter {
     /// single flooding LAN host can never exhaust the global backstop and
     /// lock out legitimate TVs on other IP addresses.
     pub fn check_start(&self, peer_ip: IpAddr, now_ms: i64) -> AppResult<()> {
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|_| AppError::Internal("pairing limiter lock poisoned".to_string()))?;
-        let cutoff = now_ms.saturating_sub(self.start_window_ms);
-
-        prune_timestamps(&mut state.global_start_times, cutoff);
-
-        let remove_empty = if let Some(ip_times) = state.start_times_by_ip.get_mut(&peer_ip) {
-            prune_timestamps(ip_times, cutoff);
-            if ip_times.len() >= self.max_starts_per_ip {
-                let oldest = ip_times.front().copied().unwrap_or(now_ms);
-                let wait_ms = oldest
-                    .saturating_add(self.start_window_ms)
-                    .saturating_sub(now_ms);
-                return Err(AppError::RateLimited {
-                    retry_after_secs: ceil_secs(wait_ms).max(1),
-                });
-            }
-            ip_times.is_empty()
-        } else {
-            false
-        };
-        if remove_empty {
-            state.start_times_by_ip.remove(&peer_ip);
-        }
-
-        if state.global_start_times.len() >= self.max_starts_global {
-            let oldest = state.global_start_times.front().copied().unwrap_or(now_ms);
-            let wait_ms = oldest
-                .saturating_add(self.start_window_ms)
-                .saturating_sub(now_ms);
-            return Err(AppError::RateLimited {
-                retry_after_secs: ceil_secs(wait_ms).max(1),
-            });
-        }
-
-        if !state.start_times_by_ip.contains_key(&peer_ip)
-            && state.start_times_by_ip.len() >= MAX_TRACKED_START_IPS
-        {
-            state.start_times_by_ip.retain(|_, q| {
-                prune_timestamps(q, cutoff);
-                !q.is_empty()
-            });
-            if state.start_times_by_ip.len() >= MAX_TRACKED_START_IPS
-                && let Some(oldest_ip) = state
-                    .start_times_by_ip
-                    .iter()
-                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(i64::MIN))
-                    .map(|(ip, _)| *ip)
-            {
-                state.start_times_by_ip.remove(&oldest_ip);
-            }
-        }
-
-        state
-            .start_times_by_ip
-            .entry(peer_ip)
-            .or_default()
-            .push_back(now_ms);
-        state.global_start_times.push_back(now_ms);
-        Ok(())
+        self.start_limiter
+            .try_acquire(peer_ip, now_ms)
+            .map_err(|err| match err {
+                SlidingWindowError::RateLimited { retry_after_secs } => {
+                    AppError::RateLimited { retry_after_secs }
+                }
+                SlidingWindowError::LockPoisoned => {
+                    AppError::Internal("pairing limiter lock poisoned".to_string())
+                }
+            })
     }
 
     /// Enforce the per-`device_code_hash` minimum polling interval for
@@ -175,12 +115,12 @@ impl PairingRateLimiter {
     /// requests mid-flight) cannot fill `last_poll_by_hash` and lock out
     /// legitimate TV pairings.
     pub fn check_tracked_poll(&self, device_code_hash: &str, now_ms: i64) -> AppResult<()> {
-        let mut state = self
-            .inner
+        let mut last_poll_by_hash = self
+            .poll_state
             .lock()
             .map_err(|_| AppError::Internal("pairing limiter lock poisoned".to_string()))?;
 
-        if let Some(last_ms) = state.last_poll_by_hash.get_mut(device_code_hash) {
+        if let Some(last_ms) = last_poll_by_hash.get_mut(device_code_hash) {
             let elapsed = now_ms.saturating_sub(*last_ms);
             if elapsed < self.poll_interval_ms {
                 let remaining = self.poll_interval_ms.saturating_sub(elapsed.max(0));
@@ -199,58 +139,40 @@ impl PairingRateLimiter {
     /// Bounds map size to [`MAX_TRACKED_POLL_KEYS`] by purging stale entries
     /// first and, if still full, evicting the oldest tracked entry.
     pub fn record_poll(&self, device_code_hash: &str, now_ms: i64) -> AppResult<()> {
-        let mut state = self
-            .inner
+        let mut last_poll_by_hash = self
+            .poll_state
             .lock()
             .map_err(|_| AppError::Internal("pairing limiter lock poisoned".to_string()))?;
 
-        if let Some(existing) = state.last_poll_by_hash.get_mut(device_code_hash) {
+        if let Some(existing) = last_poll_by_hash.get_mut(device_code_hash) {
             *existing = now_ms;
             return Ok(());
         }
 
-        if state.last_poll_by_hash.len() >= MAX_TRACKED_POLL_KEYS {
+        if last_poll_by_hash.len() >= MAX_TRACKED_POLL_KEYS {
             let stale_before = now_ms.saturating_sub(POLL_TRACK_STALE_MS);
-            state.last_poll_by_hash.retain(|_, ts| *ts >= stale_before);
-            if state.last_poll_by_hash.len() >= MAX_TRACKED_POLL_KEYS
-                && let Some(oldest_key) = state
-                    .last_poll_by_hash
+            last_poll_by_hash.retain(|_, ts| *ts >= stale_before);
+            if last_poll_by_hash.len() >= MAX_TRACKED_POLL_KEYS
+                && let Some(oldest_key) = last_poll_by_hash
                     .iter()
                     .min_by_key(|(_, ts)| **ts)
                     .map(|(k, _)| k.clone())
             {
-                state.last_poll_by_hash.remove(&oldest_key);
+                last_poll_by_hash.remove(&oldest_key);
             }
         }
 
-        state
-            .last_poll_by_hash
-            .insert(device_code_hash.to_string(), now_ms);
+        last_poll_by_hash.insert(device_code_hash.to_string(), now_ms);
         Ok(())
     }
 
     /// Drop tracking state for a pairing once it has been claimed, expired,
     /// locked, or found absent.
     pub fn forget_poll(&self, device_code_hash: &str) {
-        if let Ok(mut state) = self.inner.lock() {
-            state.last_poll_by_hash.remove(device_code_hash);
+        if let Ok(mut last_poll_by_hash) = self.poll_state.lock() {
+            last_poll_by_hash.remove(device_code_hash);
         }
     }
-}
-
-fn prune_timestamps(q: &mut VecDeque<i64>, cutoff: i64) {
-    while let Some(&front) = q.front() {
-        if front <= cutoff {
-            q.pop_front();
-        } else {
-            break;
-        }
-    }
-}
-
-fn ceil_secs(ms: i64) -> u64 {
-    let positive = u64::try_from(ms.max(0)).unwrap_or(0);
-    positive.div_ceil(1000)
 }
 
 fn serialize_secret_text<S>(secret: &SecretText, serializer: S) -> Result<S::Ok, S::Error>
@@ -647,8 +569,8 @@ mod tests {
                 .expect("within wide global");
         }
         assert!(
-            wide.inner.lock().unwrap().start_times_by_ip.len() <= MAX_TRACKED_START_IPS,
-            "start_times_by_ip must stay bounded"
+            wide.start_limiter.tracked_key_count() <= MAX_TRACKED_START_IPS,
+            "start_limiter must stay bounded"
         );
     }
 
@@ -663,7 +585,7 @@ mod tests {
                 .check_tracked_poll(&format!("unknown-{i}"), t0)
                 .expect("unknown pass");
         }
-        assert_eq!(limiter.inner.lock().unwrap().last_poll_by_hash.len(), 0);
+        assert_eq!(limiter.poll_state.lock().unwrap().len(), 0);
 
         // Recording more than MAX_TRACKED_POLL_KEYS evicts the oldest entry and stays bounded.
         for i in 0..(MAX_TRACKED_POLL_KEYS + 16) {
@@ -672,7 +594,7 @@ mod tests {
                 .expect("record");
         }
         assert_eq!(
-            limiter.inner.lock().unwrap().last_poll_by_hash.len(),
+            limiter.poll_state.lock().unwrap().len(),
             MAX_TRACKED_POLL_KEYS
         );
     }

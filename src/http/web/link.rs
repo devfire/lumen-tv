@@ -28,10 +28,15 @@ fn parse_link_all_devices(raw: Option<&str>) -> Result<bool, Response> {
 }
 
 async fn load_paired_device_count(state: &AppState) -> Result<usize, Response> {
-    state.db.list_devices().await.map(|d| d.len()).map_err(|err| {
-        tracing::error!(error = %err, "failed loading devices for link page");
-        plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-    })
+    state
+        .db
+        .list_devices()
+        .await
+        .map(|d| d.len())
+        .map_err(|err| {
+            tracing::error!(error = %err, "failed loading devices for link page");
+            plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        })
 }
 
 async fn finish_link_redirect(
@@ -265,7 +270,10 @@ pub(super) async fn post_link_amazon(
         ));
     };
 
-    let Some(email) = email.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+    let Some(email) = email
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(render_html(
             StatusCode::BAD_REQUEST,
             &LinkTemplate {
@@ -334,62 +342,63 @@ pub(super) async fn post_link_amazon(
             .link_amazon(&email, &combined_cookies, Some(region.as_tld()))
             .await
         {
-        Ok(account) => {
-            tracing::info!(
-                account_id = account.id,
-                "linked Amazon Photos account via admin web UI"
-            );
-            finish_link_redirect(&state, account.id, grant_all_devices).await
-        }
-        Err(err) => {
-            let (status, msg) = match &err {
-                AppError::BadRequest(_) => (
-                    StatusCode::BAD_REQUEST,
-                    "Invalid Amazon cookie input or TLD. Include session-id, ubid-main (or ubid-acb*), and at-main (or at-acb*).",
-                ),
-                AppError::NeedsRelink => (
-                    StatusCode::BAD_GATEWAY,
-                    "Amazon rejected the session cookies. Sign in to Amazon Photos again and paste fresh cookies.",
-                ),
-                AppError::Upstream(_) => (
-                    StatusCode::BAD_GATEWAY,
-                    "Amazon Photos verification failed. Check your network and try again.",
-                ),
-                AppError::Config(_)
-                | AppError::Db(_)
-                | AppError::Migrate(_)
-                | AppError::Io(_)
-                | AppError::Crypto(_)
-                | AppError::Forbidden(_)
-                | AppError::Unauthorized(_)
-                | AppError::NotFound
-                | AppError::MethodNotAllowed
-                | AppError::PayloadTooLarge(_)
-                | AppError::UnsupportedMediaType(_)
-                | AppError::SyncConflict
-                | AppError::SyncTokenRejected(_)
-                | AppError::Cancelled
-                | AppError::CacheLocked
-                | AppError::PairingExpired
-                | AppError::PairingLocked
-                | AppError::PairingAlreadyApproved
-                | AppError::RateLimited { .. }
-                | AppError::Internal(_) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal error while linking Amazon account. Check server logs.",
-                ),
-            };
-            tracing::warn!(error_code = err.code(), "web Amazon link failed");
-            render_html(
-                status,
-                &LinkTemplate {
-                    csrf_token: session.csrf_token(),
-                    error: None,
-                    amazon_error: Some(msg),
-                    linker_available: true,
-                    paired_device_count,
-                },
-            )
-        }
-    })
+            Ok(account) => {
+                tracing::info!(
+                    account_id = account.id,
+                    "linked Amazon Photos account via admin web UI"
+                );
+                finish_link_redirect(&state, account.id, grant_all_devices).await
+            }
+            Err(err) => {
+                let (status, msg) = match &err {
+                    AppError::BadRequest(_) => (
+                        StatusCode::BAD_REQUEST,
+                        "Invalid Amazon cookie input or TLD. Include session-id, ubid-main (or ubid-acb*), and at-main (or at-acb*).",
+                    ),
+                    AppError::NeedsRelink => (
+                        StatusCode::BAD_GATEWAY,
+                        "Amazon rejected the session cookies. Sign in to Amazon Photos again and paste fresh cookies.",
+                    ),
+                    AppError::Upstream(_) => (
+                        StatusCode::BAD_GATEWAY,
+                        "Amazon Photos verification failed. Check your network and try again.",
+                    ),
+                    AppError::Config(_)
+                    | AppError::Db(_)
+                    | AppError::Migrate(_)
+                    | AppError::Io(_)
+                    | AppError::Crypto(_)
+                    | AppError::Forbidden(_)
+                    | AppError::Unauthorized(_)
+                    | AppError::NotFound
+                    | AppError::MethodNotAllowed
+                    | AppError::PayloadTooLarge(_)
+                    | AppError::UnsupportedMediaType(_)
+                    | AppError::SyncConflict
+                    | AppError::SyncTokenRejected(_)
+                    | AppError::Cancelled
+                    | AppError::CacheLocked
+                    | AppError::PairingExpired
+                    | AppError::PairingLocked
+                    | AppError::PairingAlreadyApproved
+                    | AppError::RateLimited { .. }
+                    | AppError::Internal(_) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Internal error while linking Amazon account. Check server logs.",
+                    ),
+                };
+                tracing::warn!(error_code = err.code(), "web Amazon link failed");
+                render_html(
+                    status,
+                    &LinkTemplate {
+                        csrf_token: session.csrf_token(),
+                        error: None,
+                        amazon_error: Some(msg),
+                        linker_available: true,
+                        paired_device_count,
+                    },
+                )
+            }
+        },
+    )
 }

@@ -38,7 +38,9 @@ async fn link(
     link_devices: bool,
 ) -> Result<(), AppError> {
     let cookies = cookies.ok_or_else(|| {
-        AppError::BadRequest("pass --cookies <cookie-header> or set LUMEN_AMAZON_COOKIES".to_string())
+        AppError::BadRequest(
+            "pass --cookies <cookie-header> or set LUMEN_AMAZON_COOKIES".to_string(),
+        )
     })?;
     let cfg = Config::load(config_path)?;
     let key = MasterKey::load(cfg.secret_key(), &cfg.secret_key_path())?;

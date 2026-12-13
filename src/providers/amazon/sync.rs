@@ -142,9 +142,8 @@ pub async fn sync_amazon_account(
             let page = source.search_page(offset, PAGE_LIMIT, cancel).await?;
             let raw_u64 = u64::try_from(page.raw_count).unwrap_or(u64::MAX);
             let next_offset = offset.saturating_add(raw_u64);
-            let is_final = page.raw_count == 0
-                || next_offset >= page.total_count
-                || raw_u64 < PAGE_LIMIT;
+            let is_final =
+                page.raw_count == 0 || next_offset >= page.total_count || raw_u64 < PAGE_LIMIT;
 
             let (next_state, gen_op) = if is_final {
                 (

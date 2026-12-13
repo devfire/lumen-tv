@@ -20,13 +20,10 @@ use crate::providers::{ImageOrigin, MediaKind, MediaRef, OriginError, ProviderKi
 use super::api::AmazonApi;
 use super::auth::{AmazonCookies, AmazonRegion, MAX_COOKIES_INPUT_BYTES};
 use super::parse::{AmazonSearchPage, parse_iso8601_ms, parse_search_response};
-use super::sync::{
-    AmazonLibrarySource, sync_amazon_account, sync_amazon_lifecycle,
-};
+use super::sync::{AmazonLibrarySource, sync_amazon_account, sync_amazon_lifecycle};
 use super::{AmazonImageOrigin, link_amazon_account};
 
-const SAMPLE_COOKIES: &str =
-    "session-id=133-1111111-2222222; ubid-main=133-3333333-4444444; at-main=Atza|secret-token-xyz; extra=ignored";
+const SAMPLE_COOKIES: &str = "session-id=133-1111111-2222222; ubid-main=133-3333333-4444444; at-main=Atza|secret-token-xyz; extra=ignored";
 
 fn fast_retry_policy() -> RetryPolicy {
     RetryPolicy {
@@ -63,7 +60,10 @@ fn cookies_parse_header_json_regional_and_redact_debug() {
     );
 
     let dbg = format!("{parsed:?}");
-    assert!(!dbg.contains("133-1111111-2222222"), "session leaked: {dbg}");
+    assert!(
+        !dbg.contains("133-1111111-2222222"),
+        "session leaked: {dbg}"
+    );
     assert!(!dbg.contains("Atza|secret-token-xyz"), "at leaked: {dbg}");
     assert!(dbg.contains("<redacted>"));
 
@@ -114,9 +114,7 @@ fn cookies_reject_injection_mismatch_ssrf_tld_and_oversize() {
     assert!(AmazonCookies::parse(&SecretText::new(mismatch), None).is_err());
 
     // Arbitrary TLD (SSRF attempt)
-    assert!(
-        AmazonCookies::parse(&SecretText::new(SAMPLE_COOKIES), Some("evil.example")).is_err()
-    );
+    assert!(AmazonCookies::parse(&SecretText::new(SAMPLE_COOKIES), Some("evil.example")).is_err());
 
     // Oversize cookie payload
     let huge = "a".repeat(MAX_COOKIES_INPUT_BYTES + 1);
@@ -198,7 +196,9 @@ async fn link_amazon_account_verifies_persists_and_rejects_expired_or_redirect()
         .and(path("/drive/v1/account/usage"))
         .and(header("accept", "application/json"))
         .and(header("x-amzn-sessionid", "133-1111111-2222222"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"photo":{"total":{"count":10}}}"#))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(r#"{"photo":{"total":{"count":10}}}"#),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -224,7 +224,8 @@ async fn link_amazon_account_verifies_persists_and_rejects_expired_or_redirect()
     Mock::given(method("GET"))
         .and(path("/drive/v1/account/usage"))
         .respond_with(
-            ResponseTemplate::new(302).insert_header("location", "https://www.amazon.com/ap/signin"),
+            ResponseTemplate::new(302)
+                .insert_header("location", "https://www.amazon.com/ap/signin"),
         )
         .mount(&server_redir)
         .await;
@@ -250,7 +251,11 @@ async fn search_retries_503_and_image_origin_streams_validates_and_marks_relink(
 
     let cookies = AmazonCookies::parse(&SecretText::new(SAMPLE_COOKIES), None).expect("cookies");
     let acct = db
-        .upsert_amazon_account(&key, "photo@example.com", &cookies.to_storage_secret().expect("ser"))
+        .upsert_amazon_account(
+            &key,
+            "photo@example.com",
+            &cookies.to_storage_secret().expect("ser"),
+        )
         .await
         .expect("upsert");
 
@@ -272,7 +277,10 @@ async fn search_retries_503_and_image_origin_streams_validates_and_marks_relink(
         .await;
 
     let cancel = CancellationToken::new();
-    let page = api.search_photos(&cookies, 0, 200, &cancel).await.expect("search");
+    let page = api
+        .search_photos(&cookies, 0, 200, &cancel)
+        .await
+        .expect("search");
     assert_eq!(page.items.len(), 1);
 
     // Image origin: 200 JPEG via regional cdproxy `/nodes/{id}/content`
@@ -388,7 +396,11 @@ async fn sync_resumes_after_failure_writes_amazon_provider_and_sweeps_deleted() 
     let (db, key) = test_db().await;
     let cookies = AmazonCookies::parse(&SecretText::new(SAMPLE_COOKIES), None).expect("cookies");
     let acct = db
-        .upsert_amazon_account(&key, "sync@example.com", &cookies.to_storage_secret().expect("ser"))
+        .upsert_amazon_account(
+            &key,
+            "sync@example.com",
+            &cookies.to_storage_secret().expect("ser"),
+        )
         .await
         .expect("upsert");
 
@@ -494,5 +506,8 @@ async fn migration_allows_amazon_and_rejects_unknown_provider() {
     )
     .execute(db.pool())
     .await;
-    assert!(bad.is_err(), "CHECK constraint must reject unknown providers");
+    assert!(
+        bad.is_err(),
+        "CHECK constraint must reject unknown providers"
+    );
 }

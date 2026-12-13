@@ -119,8 +119,8 @@ fn login_rate_limiter_locks_and_recovers_after_window() {
 #[test]
 fn session_revocation_invalidates_cookie_and_epoch_fallback_bounds_memory() {
     let master = MasterKey::generate().expect("master");
-    let auth = AdminAuth::from_master_key(&master, SecretText::new("pw-revoke"))
-        .with_session_ttl(3600);
+    let auth =
+        AdminAuth::from_master_key(&master, SecretText::new("pw-revoke")).with_session_ttl(3600);
     let now = 1_700_000_000;
 
     let s1 = auth.issue_session(now).expect("s1");
@@ -265,9 +265,7 @@ fn session_set_cookie_header_builds_set_and_clear_headers() {
     let set = session_set_cookie_header("signed-val", 3600).expect("set cookie");
     assert_eq!(
         set.to_str().expect("str"),
-        format!(
-            "{SESSION_COOKIE_NAME}=signed-val; HttpOnly; SameSite=Lax; Path=/; Max-Age=3600"
-        )
+        format!("{SESSION_COOKIE_NAME}=signed-val; HttpOnly; SameSite=Lax; Path=/; Max-Age=3600")
     );
     let clear = session_set_cookie_header("", 0).expect("clear cookie");
     assert_eq!(

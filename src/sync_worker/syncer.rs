@@ -135,10 +135,15 @@ impl AccountSyncer for AmazonAccountSyncer {
         let api = self.api.clone();
         let db = self.db.clone();
         let cache_purge = self.cache.clone().map(CachePurgeTarget::Live);
-        sync_amazon_lifecycle(&self.db, account_id, &self.master_key, |cookies| async move {
-            let source = AmazonLibrary::new(&api, &cookies);
-            sync_amazon_account(&db, &source, account_id, &cancel, cache_purge).await
-        })
+        sync_amazon_lifecycle(
+            &self.db,
+            account_id,
+            &self.master_key,
+            |cookies| async move {
+                let source = AmazonLibrary::new(&api, &cookies);
+                sync_amazon_account(&db, &source, account_id, &cancel, cache_purge).await
+            },
+        )
         .await
     }
 }
@@ -152,11 +157,7 @@ pub struct MultiProviderAccountSyncer {
 }
 
 impl MultiProviderAccountSyncer {
-    pub fn new(
-        db: Db,
-        google: Arc<dyn AccountSyncer>,
-        amazon: Arc<dyn AccountSyncer>,
-    ) -> Self {
+    pub fn new(db: Db, google: Arc<dyn AccountSyncer>, amazon: Arc<dyn AccountSyncer>) -> Self {
         Self { db, google, amazon }
     }
 }

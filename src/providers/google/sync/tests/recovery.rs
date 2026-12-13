@@ -73,11 +73,7 @@ async fn concurrent_sync_conflict_aborts_without_clobbering_winner_or_inserting_
     }
     #[async_trait]
     impl LibrarySource for RacingSource {
-        async fn state(
-            &self,
-            _sync: &str,
-            _cancel: &CancellationToken,
-        ) -> AppResult<LibraryPage> {
+        async fn state(&self, _sync: &str, _cancel: &CancellationToken) -> AppResult<LibraryPage> {
             // Simulate another process (e.g. CLI vs serve) advancing S1 -> S2
             // and deleting ALIVE while this sync's RPC was in flight.
             let cur = self.db.load_sync_cursor(self.account_id).await?;
@@ -180,11 +176,11 @@ async fn needs_resync_sweeps_upstream_deletions_across_multi_page_crash_resume()
 
     // Follow-up delta adds K_DEL_DELTA (which will also be deleted before resync).
     let delta_fake = FakeSource::default();
-    delta_fake.states.lock().expect("l").push_back(Ok(page(
-        vec![item("K_DEL_DELTA")],
-        "",
-        "S2",
-    )));
+    delta_fake
+        .states
+        .lock()
+        .expect("l")
+        .push_back(Ok(page(vec![item("K_DEL_DELTA")], "", "S2")));
     sync_account(&db, &delta_fake, id)
         .await
         .expect("delta sync");

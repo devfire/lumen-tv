@@ -20,9 +20,7 @@ use crate::crypto::{MasterKey, SecretText};
 use crate::db::Db;
 use crate::db::accounts::{Account, AccountStatus};
 use crate::error::{AppError, AppResult};
-use crate::providers::{
-    FetchMeta, ImageOrigin, MediaRef, OriginError, ProviderKind, SizeBucket,
-};
+use crate::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, ProviderKind, SizeBucket};
 
 use self::api::AmazonApi;
 use self::auth::AmazonCookies;

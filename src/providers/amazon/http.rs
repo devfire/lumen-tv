@@ -163,8 +163,12 @@ where
             .ok_or_else(|| SendError::Upstream(format!("{op} exceeded overall deadline")))?;
         let attempt_timeout = remaining.min(policy.per_attempt_timeout);
 
-        let resp = match run_cancellable_timeout(attempt_timeout, cancel, make_req(remaining).send())
-            .await
+        let resp = match run_cancellable_timeout(
+            attempt_timeout,
+            cancel,
+            make_req(remaining).send(),
+        )
+        .await
         {
             Cancellable::Cancelled => return Err(SendError::Cancelled),
             Cancellable::TimedOut => {
@@ -251,7 +255,9 @@ pub(super) async fn read_capped_bytes(
         match run_cancellable_timeout(rem, cancel, resp.chunk()).await {
             Cancellable::Cancelled => return Err(AppError::Cancelled),
             Cancellable::TimedOut => {
-                return Err(AppError::Upstream("Amazon response body timed out".to_string()));
+                return Err(AppError::Upstream(
+                    "Amazon response body timed out".to_string(),
+                ));
             }
             Cancellable::Ready(Ok(Some(chunk))) => {
                 if buf.len().saturating_add(chunk.len()) > max_bytes {
@@ -328,10 +334,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/drive/v1/search"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(r#"{"count":0,"data":[]}"#),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"count":0,"data":[]}"#))
             .expect(1)
             .mount(&server)
             .await;

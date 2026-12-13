@@ -1,9 +1,9 @@
-//! Bounded sliding-window login rate limiter.
+//! Bounded sliding-window login rate limiter built on [`SlidingWindowLimiter`].
 
-use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+
+use crate::http::rate_limit::{SlidingWindowConfig, SlidingWindowError, SlidingWindowLimiter};
 
 /// Default login rate limiter: 5 failed attempts per 60 seconds per peer IP,
 /// with a larger global backstop across all clients.
@@ -23,16 +23,7 @@ pub const MAX_TRACKED_LOGIN_IPS: usize = 1024;
 /// check-then-record race.
 #[derive(Clone)]
 pub struct AdminLoginRateLimiter {
-    inner: Arc<Mutex<LoginLimiterState>>,
-    max_failures_per_ip: usize,
-    max_global_failures: usize,
-    window_ms: i64,
-}
-
-#[derive(Default)]
-struct LoginLimiterState {
-    per_ip: HashMap<IpAddr, VecDeque<i64>>,
-    global: VecDeque<(IpAddr, i64)>,
+    limiter: SlidingWindowLimiter<IpAddr>,
 }
 
 /// Atomic reservation returned by [`AdminLoginRateLimiter::try_acquire`].
@@ -42,13 +33,16 @@ struct LoginLimiterState {
 /// authentication succeeds to clear this peer IP's failure entries.
 #[must_use = "login reservation remains counted as a failure unless record_success is called"]
 pub struct LoginAttemptGuard {
-    inner: Arc<Mutex<LoginLimiterState>>,
+    limiter: SlidingWindowLimiter<IpAddr>,
     peer_ip: IpAddr,
 }
 
 impl fmt::Debug for LoginAttemptGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { inner: _, peer_ip } = self;
+        let Self {
+            limiter: _,
+            peer_ip,
+        } = self;
         f.debug_struct("LoginAttemptGuard")
             .field("peer_ip", peer_ip)
             .finish()
@@ -60,10 +54,7 @@ impl LoginAttemptGuard {
     /// and remove this peer IP's entries from the global backstop without
     /// erasing other clients' failures.
     pub fn record_success(self) {
-        if let Ok(mut state) = self.inner.lock() {
-            state.per_ip.remove(&self.peer_ip);
-            state.global.retain(|(ip, _)| *ip != self.peer_ip);
-        }
+        self.limiter.clear_key(&self.peer_ip);
     }
 
     /// Explicitly retain the reserved slot as a failure (equivalent to dropping
@@ -96,10 +87,12 @@ impl AdminLoginRateLimiter {
         window_ms: i64,
     ) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(LoginLimiterState::default())),
-            max_failures_per_ip: max_failures_per_ip.max(1),
-            max_global_failures: max_global_failures.max(1),
-            window_ms: window_ms.max(1000),
+            limiter: SlidingWindowLimiter::new(SlidingWindowConfig {
+                max_per_key: max_failures_per_ip,
+                max_global: max_global_failures,
+                window_ms,
+                max_tracked_keys: MAX_TRACKED_LOGIN_IPS,
+            }),
         }
     }
 
@@ -110,79 +103,15 @@ impl AdminLoginRateLimiter {
     /// single LAN host spamming bad passwords can never exhaust the global
     /// backstop and lock out the real admin on another host.
     pub fn try_acquire(&self, peer_ip: IpAddr, now_ms: i64) -> Result<LoginAttemptGuard, u64> {
-        let Ok(mut state) = self.inner.lock() else {
-            return Err(60);
-        };
-        let cutoff = now_ms.saturating_sub(self.window_ms);
-
-        prune_global_window(&mut state.global, cutoff);
-
-        let remove_empty = if let Some(ip_q) = state.per_ip.get_mut(&peer_ip) {
-            prune_window(ip_q, cutoff);
-            if ip_q.len() >= self.max_failures_per_ip {
-                let oldest = ip_q.front().copied().unwrap_or(now_ms);
-                let wait_ms = oldest.saturating_add(self.window_ms).saturating_sub(now_ms);
-                return Err(ceil_secs(wait_ms).max(1));
-            }
-            ip_q.is_empty()
-        } else {
-            false
-        };
-        if remove_empty {
-            state.per_ip.remove(&peer_ip);
-        }
-
-        if state.global.len() >= self.max_global_failures {
-            let oldest = state.global.front().map_or(now_ms, |(_, ts)| *ts);
-            let wait_ms = oldest.saturating_add(self.window_ms).saturating_sub(now_ms);
-            return Err(ceil_secs(wait_ms).max(1));
-        }
-
-        if !state.per_ip.contains_key(&peer_ip) && state.per_ip.len() >= MAX_TRACKED_LOGIN_IPS {
-            state.per_ip.retain(|_, q| {
-                prune_window(q, cutoff);
-                !q.is_empty()
-            });
-            if state.per_ip.len() >= MAX_TRACKED_LOGIN_IPS
-                && let Some(oldest_ip) = state
-                    .per_ip
-                    .iter()
-                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(i64::MIN))
-                    .map(|(ip, _)| *ip)
-            {
-                state.per_ip.remove(&oldest_ip);
-            }
-        }
-
-        state.per_ip.entry(peer_ip).or_default().push_back(now_ms);
-        state.global.push_back((peer_ip, now_ms));
-        Ok(LoginAttemptGuard {
-            inner: Arc::clone(&self.inner),
-            peer_ip,
-        })
+        self.limiter
+            .try_acquire(peer_ip, now_ms)
+            .map(|()| LoginAttemptGuard {
+                limiter: self.limiter.clone(),
+                peer_ip,
+            })
+            .map_err(|err| match err {
+                SlidingWindowError::RateLimited { retry_after_secs } => retry_after_secs,
+                SlidingWindowError::LockPoisoned => 60,
+            })
     }
-}
-
-fn prune_window(q: &mut VecDeque<i64>, cutoff: i64) {
-    while let Some(&front) = q.front() {
-        if front <= cutoff {
-            q.pop_front();
-        } else {
-            break;
-        }
-    }
-}
-
-fn prune_global_window(q: &mut VecDeque<(IpAddr, i64)>, cutoff: i64) {
-    while let Some(&(_, front)) = q.front() {
-        if front <= cutoff {
-            q.pop_front();
-        } else {
-            break;
-        }
-    }
-}
-
-fn ceil_secs(ms: i64) -> u64 {
-    u64::try_from(ms.max(0)).unwrap_or(0).div_ceil(1000)
 }

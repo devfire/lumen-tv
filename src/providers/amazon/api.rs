@@ -95,7 +95,12 @@ impl AmazonApi {
             .unwrap_or_else(|| cookies.region().cdproxy_base_url().to_string())
     }
 
-    fn get_authed(&self, url: &str, cookies: &AmazonCookies, accept: &str) -> reqwest::RequestBuilder {
+    fn get_authed(
+        &self,
+        url: &str,
+        cookies: &AmazonCookies,
+        accept: &str,
+    ) -> reqwest::RequestBuilder {
         let cookie_hdr = cookies.to_cookie_header();
         self.client
             .get(url)
@@ -251,9 +256,7 @@ impl AmazonApi {
         let mut total: u64 = 0;
         loop {
             let chunk_remaining = remaining_until(deadline).ok_or_else(|| {
-                OriginError::Upstream(
-                    "Amazon image stream exceeded overall deadline".to_string(),
-                )
+                OriginError::Upstream("Amazon image stream exceeded overall deadline".to_string())
             })?;
             match run_cancellable_timeout(chunk_remaining, cancel, resp.chunk()).await {
                 Cancellable::Cancelled => return Err(OriginError::Cancelled),

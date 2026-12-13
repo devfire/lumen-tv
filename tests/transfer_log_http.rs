@@ -87,7 +87,8 @@ async fn transfer_log_tracks_per_tv_delivery_escapes_xss_and_feeds_json_api() {
         CacheConfig::default(),
         clock.clone(),
     );
-    let auth = AdminAuth::from_master_key(&master, SecretText::new("pw-log")).with_session_ttl(3600);
+    let auth =
+        AdminAuth::from_master_key(&master, SecretText::new("pw-log")).with_session_ttl(3600);
     let state = AppState::new(db, cache).with_admin_auth(auth);
 
     let acct = state

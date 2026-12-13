@@ -297,10 +297,7 @@ fn parse_deletion_key(raw: &[u8], depth: usize) -> WireResult<Option<Deletion>> 
                 (2, Some(k)) => Ok(Some(Deletion::Collection(k))),
                 _ => {
                     let inner_shape = describe_wire_fields(&inner);
-                    let sub2_shape = sub2
-                        .as_ref()
-                        .map(describe_wire_fields)
-                        .unwrap_or_default();
+                    let sub2_shape = sub2.as_ref().map(describe_wire_fields).unwrap_or_default();
                     tracing::warn!(
                         kind,
                         inner_fields = %inner_shape,
@@ -661,8 +658,8 @@ mod tests {
                 len_field(2, msg(vec![len_field(1, Vec::new())])),
             ]),
         )]);
-        let page =
-            parse_library_page(&wrap(vec![empty_key])).expect("empty media deletion key is skipped");
+        let page = parse_library_page(&wrap(vec![empty_key]))
+            .expect("empty media deletion key is skipped");
         assert_eq!(page.deletions, vec!["DEADKEY".to_string()]);
         assert!(page.collection_deletions.is_empty());
 

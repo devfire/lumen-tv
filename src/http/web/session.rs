@@ -349,7 +349,11 @@ impl AdminAuth {
 
     #[cfg(test)]
     pub(super) fn revocation_count(&self) -> usize {
-        self.revocations.lock().expect("revocation lock").revoked.len()
+        self.revocations
+            .lock()
+            .expect("revocation lock")
+            .revoked
+            .len()
     }
 
     #[cfg(test)]

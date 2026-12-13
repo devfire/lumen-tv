@@ -147,10 +147,7 @@ pub fn parse_iso8601_ms(raw: &str) -> Option<(u64, i64)> {
     let mut rest = s.get(19..)?;
     let mut millis: i64 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot
-            .bytes()
-            .take_while(u8::is_ascii_digit)
-            .count();
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
         if frac_len == 0 {
             return None;
         }
@@ -173,13 +170,20 @@ pub fn parse_iso8601_ms(raw: &str) -> Option<(u64, i64)> {
             Some(b'-') => (-1i64, rest.get(1..)?),
             _ => return None,
         };
-        let (tz_h, tz_m): (u32, u32) = if tz_rest.len() == 5 && tz_rest.as_bytes().get(2) == Some(&b':') {
-            (tz_rest.get(0..2)?.parse().ok()?, tz_rest.get(3..5)?.parse().ok()?)
-        } else if tz_rest.len() == 4 {
-            (tz_rest.get(0..2)?.parse().ok()?, tz_rest.get(2..4)?.parse().ok()?)
-        } else {
-            return None;
-        };
+        let (tz_h, tz_m): (u32, u32) =
+            if tz_rest.len() == 5 && tz_rest.as_bytes().get(2) == Some(&b':') {
+                (
+                    tz_rest.get(0..2)?.parse().ok()?,
+                    tz_rest.get(3..5)?.parse().ok()?,
+                )
+            } else if tz_rest.len() == 4 {
+                (
+                    tz_rest.get(0..2)?.parse().ok()?,
+                    tz_rest.get(2..4)?.parse().ok()?,
+                )
+            } else {
+                return None;
+            };
         if tz_h > 23 || tz_m > 59 {
             return None;
         }
@@ -204,7 +208,11 @@ pub fn parse_iso8601_ms(raw: &str) -> Option<(u64, i64)> {
 
 /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    let y = if month <= 2 { year.checked_sub(1)? } else { year };
+    let y = if month <= 2 {
+        year.checked_sub(1)?
+    } else {
+        year
+    };
     let era = if y >= 0 { y } else { y.checked_sub(399)? } / 400;
     let yoe = y.checked_sub(era.checked_mul(400)?)?;
     let m = i64::from(month);
@@ -212,7 +220,9 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     let mp = if m > 2 { m - 3 } else { m + 9 };
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
 }
 
 /// Parse a bounded `/drive/v1/search` JSON payload into [`AmazonSearchPage`].
@@ -255,9 +265,7 @@ pub fn parse_search_response(bytes: &[u8]) -> AppResult<AmazonSearchPage> {
             .and_then(|c| c.content_date.as_deref())
             .or_else(|| img.and_then(|i| i.date_time_original.as_deref()))
             .or(node.modified_date.as_deref());
-        let (utc_timestamp, tz_offset) = date_str
-            .and_then(parse_iso8601_ms)
-            .unwrap_or((0, 0));
+        let (utc_timestamp, tz_offset) = date_str.and_then(parse_iso8601_ms).unwrap_or((0, 0));
 
         let is_trashed = !node.status.is_empty() && !node.status.eq_ignore_ascii_case("AVAILABLE");
         let content_version = cp.as_ref().map(|c| c.version).unwrap_or(0).max(1);

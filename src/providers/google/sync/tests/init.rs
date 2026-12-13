@@ -12,11 +12,10 @@ use super::{FakeSource, item, item_count, item_keys, page, test_db};
 async fn init_two_pages_reaches_ready() {
     let (db, id) = test_db().await;
     let fake = FakeSource::default();
-    fake.states.lock().expect("l").push_back(Ok(page(
-        vec![item("K1"), item("K2")],
-        "R1",
-        "S1",
-    )));
+    fake.states
+        .lock()
+        .expect("l")
+        .push_back(Ok(page(vec![item("K1"), item("K2")], "R1", "S1")));
     fake.inits
         .lock()
         .expect("l")

@@ -273,9 +273,15 @@ impl AmazonCookies {
         let (ubid_name, ubid_value, ubid_region) = pairs
             .iter()
             .find_map(|(k, v)| {
-                let suffix = k.strip_prefix("ubid-").or_else(|| k.strip_prefix("ubid_"))?;
+                let suffix = k
+                    .strip_prefix("ubid-")
+                    .or_else(|| k.strip_prefix("ubid_"))?;
                 let region = AmazonRegion::from_cookie_suffix(suffix)?;
-                Some((format!("ubid-{}", suffix.to_ascii_lowercase()), v.clone(), region))
+                Some((
+                    format!("ubid-{}", suffix.to_ascii_lowercase()),
+                    v.clone(),
+                    region,
+                ))
             })
             .ok_or_else(|| {
                 AppError::BadRequest(
@@ -290,7 +296,11 @@ impl AmazonCookies {
             .find_map(|(k, v)| {
                 let suffix = k.strip_prefix("at-").or_else(|| k.strip_prefix("at_"))?;
                 let region = AmazonRegion::from_cookie_suffix(suffix)?;
-                Some((format!("at-{}", suffix.to_ascii_lowercase()), v.clone(), region))
+                Some((
+                    format!("at-{}", suffix.to_ascii_lowercase()),
+                    v.clone(),
+                    region,
+                ))
             })
             .ok_or_else(|| {
                 AppError::BadRequest(
