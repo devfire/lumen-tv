@@ -28,7 +28,7 @@ mod tests;
 
 pub use retry::{RetryPolicy, parse_retry_after};
 pub use thumbnail::thumbnail_url;
-pub use video::{VideoQuality, VideoStreamAttempt, validate_range_header, video_url};
+pub use video::{SignedVideoUrl, VideoQuality, VideoStreamAttempt, video_url};
 
 use std::time::Duration;
 

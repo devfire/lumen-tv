@@ -15,6 +15,7 @@
 //!   (30s header timeout + 30s per-chunk idle timeout) so long videos stream
 //!   cleanly without aborting at 60s.
 
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -26,7 +27,8 @@ use futures_core::Stream;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::providers::{OriginError, VideoStatus, VideoStream, validate_video_content_type};
+use crate::crypto::SecretText;
+use crate::providers::{ByteRangeHeader, OriginError, VideoResponse, validate_video_content_type};
 
 use super::super::auth::AccountAuth;
 use super::body::error_body_detail;
@@ -39,8 +41,25 @@ use super::{GoogleApi, PHOTOS_USER_AGENT, THUMBNAIL_BASE};
 const VIDEO_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum idle time between consecutive chunks while streaming video bytes.
 const VIDEO_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum length accepted for a forwarded `Range` header.
-const MAX_RANGE_HEADER_LEN: usize = 128;
+/// A signed `*.googlevideo.com` CDN URL carrying sig/lsig tokens.
+/// The field is private and the only constructor call site is
+/// validate_video_redirect_url, so a SignedVideoUrl reachable by
+/// open_video_stream has passed SSRF host validation; Debug redacts the
+/// secret so it cannot leak into logs.
+#[derive(Clone)]
+pub struct SignedVideoUrl(SecretText);
+
+impl SignedVideoUrl {
+    pub fn expose(&self) -> &str {
+        self.0.expose()
+    }
+}
+
+impl fmt::Debug for SignedVideoUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SignedVideoUrl([redacted])")
+    }
+}
 
 /// Google Photos transcoded progressive MP4 quality tiers (`itag` codes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,25 +124,10 @@ pub fn video_url(
 /// Result of attempting to open a video stream against a resolved CDN URL.
 pub enum VideoStreamAttempt {
     /// Upstream returned a streamable `200`, `206`, or `416` response.
-    Stream(VideoStream),
+    Stream(VideoResponse),
     /// The signed CDN URL was rejected (`401`/`403`/`404`/`410`), indicating
     /// the caller should evict its cached URL and re-resolve once.
     ExpiredOrMissing,
-}
-
-/// Validate a client-supplied `Range` header before forwarding it upstream.
-pub fn validate_range_header(raw: &str) -> Result<&str, OriginError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_RANGE_HEADER_LEN
-        || !trimmed.starts_with("bytes=")
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'=' | b'-' | b',' | b' '))
-    {
-        return Err(OriginError::Upstream("invalid Range header".to_string()));
-    }
-    Ok(trimmed)
 }
 
 /// Validate that a `302` redirect `Location` from Google Photos points to an
@@ -132,7 +136,7 @@ pub fn validate_range_header(raw: &str) -> Result<&str, OriginError> {
 pub(super) fn validate_video_redirect_url(
     location: &str,
     thumbnail_base: &str,
-) -> Result<String, OriginError> {
+) -> Result<SignedVideoUrl, OriginError> {
     let parsed = reqwest::Url::parse(location)
         .map_err(|_| OriginError::Upstream("invalid video redirect URL".to_string()))?;
 
@@ -152,7 +156,7 @@ pub(super) fn validate_video_redirect_url(
         && parsed.port_or_known_default() == Some(443)
         && is_allowed_googlevideo_host(host)
     {
-        return Ok(parsed.to_string());
+        return Ok(SignedVideoUrl(SecretText::new(parsed.to_string())));
     }
 
     // Allow redirects to the same scheme/host/port as a custom test endpoint
@@ -164,7 +168,7 @@ pub(super) fn validate_video_redirect_url(
         && parsed.host_str() == base_url.host_str()
         && parsed.port_or_known_default() == base_url.port_or_known_default()
     {
-        return Ok(parsed.to_string());
+        return Ok(SignedVideoUrl(SecretText::new(parsed.to_string())));
     }
 
     Err(OriginError::Upstream(format!(
@@ -284,7 +288,7 @@ impl GoogleApi {
         height: Option<u64>,
         content_version: u64,
         cancel: &CancellationToken,
-    ) -> Result<(String, VideoQuality), OriginError> {
+    ) -> Result<(SignedVideoUrl, VideoQuality), OriginError> {
         let tiers = VideoQuality::preference_order(width, height);
         let deadline = Instant::now() + self.retry_policy.overall_deadline;
         for &quality in tiers {
@@ -308,7 +312,7 @@ impl GoogleApi {
         content_version: u64,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<String, OriginError> {
+    ) -> Result<SignedVideoUrl, OriginError> {
         let url = video_url(
             &self.endpoints.thumbnail_base,
             media_key,
@@ -358,8 +362,8 @@ impl GoogleApi {
     /// with a per-chunk idle timeout; `cancel` aborts the body on drain.
     pub async fn open_video_stream(
         &self,
-        signed_url: &str,
-        range: Option<&str>,
+        signed_url: &SignedVideoUrl,
+        range: Option<&ByteRangeHeader>,
         cancel: &CancellationToken,
     ) -> Result<VideoStreamAttempt, OriginError> {
         if cancel.is_cancelled() {
@@ -368,11 +372,10 @@ impl GoogleApi {
 
         let mut req = self
             .stream_client
-            .get(signed_url)
+            .get(signed_url.expose())
             .header("user-agent", PHOTOS_USER_AGENT);
         if let Some(range_val) = range {
-            let valid = validate_range_header(range_val)?;
-            req = req.header("range", valid);
+            req = req.header("range", range_val.as_str());
         }
 
         let resp = match run_cancellable_timeout(VIDEO_HEADER_TIMEOUT, cancel, req.send()).await {
@@ -407,19 +410,14 @@ impl GoogleApi {
 
         if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
             let content_range = header_string(resp.headers(), "content-range");
-            return Ok(VideoStreamAttempt::Stream(VideoStream {
-                status: VideoStatus::RangeNotSatisfiable,
-                content_type: None,
-                content_length: Some(0),
-                content_range,
-                accept_ranges: Some("bytes".to_string()),
-                body: Box::pin(tokio_util::io::ReaderStream::new(tokio::io::empty())),
-            }));
+            return Ok(VideoStreamAttempt::Stream(
+                VideoResponse::RangeNotSatisfiable { content_range },
+            ));
         }
 
-        let video_status = match status {
-            reqwest::StatusCode::OK => VideoStatus::Ok,
-            reqwest::StatusCode::PARTIAL_CONTENT => VideoStatus::PartialContent,
+        let partial = match status {
+            reqwest::StatusCode::OK => false,
+            reqwest::StatusCode::PARTIAL_CONTENT => true,
             other => {
                 return Err(OriginError::Upstream(format!(
                     "video CDN returned unexpected HTTP {other}"
@@ -440,9 +438,9 @@ impl GoogleApi {
         let content_range = header_string(resp.headers(), "content-range");
         let accept_ranges = header_string(resp.headers(), "accept-ranges");
 
-        Ok(VideoStreamAttempt::Stream(VideoStream {
-            status: video_status,
-            content_type: Some(content_type),
+        Ok(VideoStreamAttempt::Stream(VideoResponse::Stream {
+            partial,
+            content_type,
             content_length,
             content_range,
             accept_ranges,
@@ -581,15 +579,5 @@ mod tests {
             .expect("cancelled stream must yield an item, not EOF");
         let err = item.expect_err("cancelled stream must yield Err");
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
-    }
-
-    #[test]
-    fn range_header_validation_accepts_byte_ranges_and_rejects_injection() {
-        assert_eq!(validate_range_header("bytes=0-1023"), Ok("bytes=0-1023"));
-        assert_eq!(validate_range_header("bytes=1024-"), Ok("bytes=1024-"));
-        assert_eq!(validate_range_header("bytes=-500"), Ok("bytes=-500"));
-        assert!(validate_range_header("items=0-10").is_err());
-        assert!(validate_range_header("bytes=0-10\r\nX-Evil: 1").is_err());
-        assert!(validate_range_header("").is_err());
     }
 }

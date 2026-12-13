@@ -28,8 +28,9 @@ use crate::cache::CacheHit;
 use crate::db::albums::AlbumRecord;
 use crate::db::media::MediaRecord;
 use crate::error::{AppError, AppResult};
-use crate::providers::google::api::validate_range_header;
-use crate::providers::{MediaKind, MediaRef, OriginError, SizeBucket, VideoStatus};
+use crate::providers::{
+    ByteRangeHeader, MediaKind, MediaRef, OriginError, SizeBucket, VideoResponse,
+};
 use crate::slideshow::{self, SlideEntry};
 
 use super::transfer_log::{MeteredReader, NewImageTransfer};
@@ -463,7 +464,7 @@ pub async fn get_media_video(
             let s = raw.to_str().map_err(|_| {
                 AppError::BadRequest("Range header must be valid ASCII".to_string())
             })?;
-            let valid = validate_range_header(s)
+            let valid = ByteRangeHeader::parse(s)
                 .map_err(|_| AppError::BadRequest("invalid Range header".to_string()))?;
             Some(valid)
         }
@@ -495,39 +496,62 @@ pub async fn get_media_video(
     let media_ref = MediaRef::from(&record);
     let cancel = state.shutdown_token();
     let stream = video_origin
-        .stream_video(&media_ref, range, &cancel)
+        .stream_video(&media_ref, range.as_ref(), &cancel)
         .await
         .map_err(map_video_origin_error)?;
 
-    let status = match stream.status {
-        VideoStatus::Ok => StatusCode::OK,
-        VideoStatus::PartialContent => StatusCode::PARTIAL_CONTENT,
-        VideoStatus::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
+    let mut resp = match stream {
+        VideoResponse::Stream {
+            partial,
+            content_type,
+            content_length,
+            content_range,
+            accept_ranges,
+            body,
+        } => {
+            let status = if partial {
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            };
+            let mut resp = Response::new(Body::from_stream(body));
+            *resp.status_mut() = status;
+            let resp_headers = resp.headers_mut();
+            resp_headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_str(&content_type).map_err(|_| {
+                    AppError::Internal("video content-type is not a valid HTTP header".to_string())
+                })?,
+            );
+            if let Some(len) = content_length {
+                resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+            }
+            if let Some(cr) = content_range
+                && let Ok(val) = HeaderValue::from_str(&cr)
+            {
+                resp_headers.insert(CONTENT_RANGE, val);
+            }
+            let accept_ranges = accept_ranges.as_deref().unwrap_or("bytes");
+            if let Ok(val) = HeaderValue::from_str(accept_ranges) {
+                resp_headers.insert(ACCEPT_RANGES, val);
+            }
+            resp
+        }
+        VideoResponse::RangeNotSatisfiable { content_range } => {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            let resp_headers = resp.headers_mut();
+            resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(0u64));
+            resp_headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Some(cr) = content_range
+                && let Ok(val) = HeaderValue::from_str(&cr)
+            {
+                resp_headers.insert(CONTENT_RANGE, val);
+            }
+            resp
+        }
     };
-
-    let mut resp = Response::new(Body::from_stream(stream.body));
-    *resp.status_mut() = status;
     let resp_headers = resp.headers_mut();
-    if let Some(ct) = stream.content_type {
-        resp_headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_str(&ct).map_err(|_| {
-                AppError::Internal("video content-type is not a valid HTTP header".to_string())
-            })?,
-        );
-    }
-    if let Some(len) = stream.content_length {
-        resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
-    }
-    if let Some(cr) = stream.content_range
-        && let Ok(val) = HeaderValue::from_str(&cr)
-    {
-        resp_headers.insert(CONTENT_RANGE, val);
-    }
-    let accept_ranges = stream.accept_ranges.as_deref().unwrap_or("bytes");
-    if let Ok(val) = HeaderValue::from_str(accept_ranges) {
-        resp_headers.insert(ACCEPT_RANGES, val);
-    }
     resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     Ok(resp)

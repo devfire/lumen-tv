@@ -261,32 +261,77 @@ pub fn validate_video_content_type(raw: Option<&str>) -> Result<String, OriginEr
     validate_media_type(raw, "video/")
 }
 
-/// HTTP status returned by a [`VideoOrigin`] stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoStatus {
-    /// `200 OK` — full video body.
-    Ok,
-    /// `206 Partial Content` — byte range response.
-    PartialContent,
-    /// `416 Range Not Satisfiable` — client requested a range outside the file.
-    RangeNotSatisfiable,
+/// Maximum length accepted for a forwarded Range header.
+const MAX_RANGE_HEADER_LEN: usize = 128;
+
+/// A validated client Range header: exactly one RFC 9110 byte range
+/// (bytes=<start>-<end>, bytes=<start>-, or bytes=-<suffix>).
+/// Parsed once at the HTTP boundary so downstream code forwards it verbatim
+/// without re-validating the raw string. Multi-range, malformed,
+/// reversed (start > end), and zero-suffix ranges are rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteRangeHeader(String);
+
+impl ByteRangeHeader {
+    pub fn parse(raw: &str) -> Result<Self, OriginError> {
+        let err = || OriginError::Upstream("invalid Range header".to_string());
+        let trimmed = raw.trim();
+        if trimmed.len() > MAX_RANGE_HEADER_LEN {
+            return Err(err());
+        }
+        let spec = trimmed.strip_prefix("bytes=").ok_or_else(err)?;
+        let (start, end) = spec.split_once('-').ok_or_else(err)?;
+        if end.contains('-') || end.contains(',') || start.contains(',') {
+            return Err(err());
+        }
+        let parse_part = |s: &str| -> Result<Option<u64>, OriginError> {
+            if s.is_empty() {
+                return Ok(None);
+            }
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(err());
+            }
+            s.parse::<u64>().map(Some).map_err(|_| err())
+        };
+        let start = parse_part(start)?;
+        let end = parse_part(end)?;
+        match (start, end) {
+            (None, None) | (None, Some(0)) => return Err(err()),
+            (Some(s), Some(e)) if s > e => return Err(err()),
+            (Some(_), None) | (Some(_), Some(_)) | (None, Some(_)) => {}
+        }
+        Ok(Self(format!("bytes={spec}")))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-/// Pull-based body of a [`VideoStream`]: each poll drives one upstream
-/// chunk, and dropping it (client disconnect) drops the upstream response.
-/// Upstream errors yield `Err` so the HTTP server aborts the response
-/// instead of sending a clean EOF for a truncated body.
+/// Pull-based body of a stream variant of [`VideoResponse`]: each poll
+/// drives one upstream chunk, and dropping it (client disconnect) drops
+/// the upstream response. Upstream errors yield Err so the HTTP server
+/// aborts the response instead of sending a clean EOF for a truncated body.
 pub type VideoBody = Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>>;
 
 /// Live streaming video response returned by [`VideoOrigin::stream_video`].
-pub struct VideoStream {
-    pub status: VideoStatus,
-    /// Normalised `video/*` media type (empty only for `RangeNotSatisfiable`).
-    pub content_type: Option<String>,
-    pub content_length: Option<u64>,
-    pub content_range: Option<String>,
-    pub accept_ranges: Option<String>,
-    pub body: VideoBody,
+/// The Stream variant always carries a validated video content type and a
+/// body; RangeNotSatisfiable carries neither (a 416 has no body), so the
+/// illegal combinations of the former status-plus-Option-fields struct
+/// are unrepresentable.
+pub enum VideoResponse {
+    Stream {
+        /// True for 206 Partial Content, false for 200 OK.
+        partial: bool,
+        content_type: String,
+        content_length: Option<u64>,
+        content_range: Option<String>,
+        accept_ranges: Option<String>,
+        body: VideoBody,
+    },
+    RangeNotSatisfiable {
+        content_range: Option<String>,
+    },
 }
 
 /// Origin port for pass-through HTTP `Range`-capable video streaming.
@@ -298,9 +343,9 @@ pub trait VideoOrigin: Send + Sync {
     async fn stream_video(
         &self,
         item: &MediaRef,
-        range: Option<&str>,
+        range: Option<&ByteRangeHeader>,
         cancel: &CancellationToken,
-    ) -> Result<VideoStream, OriginError>;
+    ) -> Result<VideoResponse, OriginError>;
 }
 
 /// Origin port consumed by [`crate::cache::PassThroughCache`]. Implementations
@@ -410,5 +455,31 @@ mod tests {
         assert!(validate_video_content_type(Some("text/html")).is_err());
         assert!(validate_video_content_type(Some("video/")).is_err());
         assert!(validate_video_content_type(Some("video/mp4\r\nX-Injected: 1")).is_err());
+    }
+
+    #[test]
+    fn byte_range_header_parses_single_ranges_and_rejects_malformed() {
+        for ok in ["bytes=0-1023", "bytes=1024-", "bytes=-500", " bytes=0-0 "] {
+            assert!(ByteRangeHeader::parse(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "items=0-10",
+            "bytes=",
+            "bytes=abc",
+            "bytes=0-10-20",
+            "bytes=0-10, 20-30",
+            "bytes=10-5",
+            "bytes=-0",
+            "bytes=0-10\r\nX-Evil: 1",
+        ] {
+            assert!(ByteRangeHeader::parse(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            ByteRangeHeader::parse("bytes=0-1023")
+                .expect("valid")
+                .as_str(),
+            "bytes=0-1023"
+        );
     }
 }

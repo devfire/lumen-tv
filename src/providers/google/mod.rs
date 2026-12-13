@@ -27,11 +27,11 @@ use crate::db::Db;
 use crate::db::accounts::{Account, AccountStatus};
 use crate::error::{AppError, AppResult};
 use crate::providers::{
-    FetchMeta, ImageOrigin, MediaRef, OriginError, ProviderKind, SizeBucket, VideoOrigin,
-    VideoStream,
+    ByteRangeHeader, FetchMeta, ImageOrigin, MediaRef, OriginError, ProviderKind, SizeBucket,
+    VideoOrigin, VideoResponse,
 };
 
-use self::api::{GoogleApi, VideoStreamAttempt};
+use self::api::{GoogleApi, SignedVideoUrl, VideoStreamAttempt};
 use self::auth::{AccountAuth, AuthError, GoogleAuth, generate_android_id};
 use self::sync::AccountCredentials;
 
@@ -391,7 +391,7 @@ struct VideoUrlCacheKey {
 }
 
 struct CachedVideoUrl {
-    signed_url: String,
+    signed_url: SignedVideoUrl,
     secret_generation: i64,
     expires_at: Instant,
     last_used: Instant,
@@ -419,7 +419,7 @@ impl GoogleVideoOrigin {
         &self,
         key: &VideoUrlCacheKey,
         expected_generation: Option<i64>,
-    ) -> Option<String> {
+    ) -> Option<SignedVideoUrl> {
         let now = Instant::now();
         let mut map = self.url_cache.lock().ok()?;
         let entry = map.get_mut(key)?;
@@ -441,7 +441,12 @@ impl GoogleVideoOrigin {
         }
     }
 
-    fn insert_cached_url(&self, key: VideoUrlCacheKey, signed_url: String, secret_generation: i64) {
+    fn insert_cached_url(
+        &self,
+        key: VideoUrlCacheKey,
+        signed_url: SignedVideoUrl,
+        secret_generation: i64,
+    ) {
         let now = Instant::now();
         let Ok(mut map) = self.url_cache.lock() else {
             return;
@@ -478,7 +483,7 @@ impl GoogleVideoOrigin {
         item: &MediaRef,
         cache_key: &VideoUrlCacheKey,
         cancel: &CancellationToken,
-    ) -> Result<String, OriginError> {
+    ) -> Result<SignedVideoUrl, OriginError> {
         let (account_auth, secret_generation) =
             match self.auth_cache.get_active_account(item.account_id).await {
                 Ok(pair) => pair,
@@ -523,9 +528,9 @@ impl VideoOrigin for GoogleVideoOrigin {
     async fn stream_video(
         &self,
         item: &MediaRef,
-        range: Option<&str>,
+        range: Option<&ByteRangeHeader>,
         cancel: &CancellationToken,
-    ) -> Result<VideoStream, OriginError> {
+    ) -> Result<VideoResponse, OriginError> {
         if item.provider != ProviderKind::Google {
             return Err(OriginError::NotFound);
         }
