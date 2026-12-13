@@ -15,10 +15,11 @@ pub mod wire;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::AsyncWrite;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::crypto::{MasterKey, SecretText, sha256_hex};
@@ -384,6 +385,7 @@ struct VideoUrlCacheKey {
 
 struct CachedVideoUrl {
     signed_url: String,
+    secret_generation: i64,
     expires_at: Instant,
     last_used: Instant,
 }
@@ -408,11 +410,17 @@ impl GoogleVideoOrigin {
         }
     }
 
-    fn get_cached_url(&self, key: &VideoUrlCacheKey) -> Option<String> {
+    fn get_cached_url(
+        &self,
+        key: &VideoUrlCacheKey,
+        expected_generation: Option<i64>,
+    ) -> Option<String> {
         let now = Instant::now();
         let mut map = self.url_cache.lock().ok()?;
         let entry = map.get_mut(key)?;
-        if entry.expires_at <= now {
+        if entry.expires_at <= now
+            || expected_generation.is_some_and(|generation| generation != entry.secret_generation)
+        {
             map.remove(key);
             return None;
         }
@@ -420,7 +428,15 @@ impl GoogleVideoOrigin {
         Some(entry.signed_url.clone())
     }
 
-    fn insert_cached_url(&self, key: VideoUrlCacheKey, signed_url: String) {
+    /// Drop every cached signed URL for an account (relink, removal, or
+    /// NeedsRelink) so a stale credential cannot serve its CDN URLs.
+    fn evict_cached_urls_for_account(&self, account_id: i64) {
+        if let Ok(mut map) = self.url_cache.lock() {
+            map.retain(|key, _| key.account_id != account_id);
+        }
+    }
+
+    fn insert_cached_url(&self, key: VideoUrlCacheKey, signed_url: String, secret_generation: i64) {
         let now = Instant::now();
         let Ok(mut map) = self.url_cache.lock() else {
             return;
@@ -439,6 +455,7 @@ impl GoogleVideoOrigin {
             key,
             CachedVideoUrl {
                 signed_url,
+                secret_generation,
                 expires_at: now + VIDEO_URL_CACHE_TTL,
                 last_used: now,
             },
@@ -458,7 +475,15 @@ impl GoogleVideoOrigin {
         cancel: &CancellationToken,
     ) -> Result<String, OriginError> {
         let (account_auth, secret_generation) =
-            self.auth_cache.get_active_account(item.account_id).await?;
+            match self.auth_cache.get_active_account(item.account_id).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if matches!(err, OriginError::NeedsRelink | OriginError::NotFound) {
+                        self.evict_cached_urls_for_account(item.account_id);
+                    }
+                    return Err(err);
+                }
+            };
         let result = self
             .api
             .resolve_video_stream_url(
@@ -471,6 +496,7 @@ impl GoogleVideoOrigin {
             )
             .await;
         if matches!(result, Err(OriginError::NeedsRelink)) {
+            self.evict_cached_urls_for_account(item.account_id);
             self.auth_cache
                 .invalidate_account_if_generation(item.account_id, secret_generation);
             match self
@@ -506,7 +532,7 @@ impl GoogleVideoOrigin {
             quality = quality.itag(),
             "resolved Google video stream URL"
         );
-        self.insert_cached_url(cache_key.clone(), signed_url.clone());
+        self.insert_cached_url(cache_key.clone(), signed_url.clone(), secret_generation);
         Ok(signed_url)
     }
 }
@@ -528,7 +554,8 @@ impl VideoOrigin for GoogleVideoOrigin {
             content_version: item.content_version,
         };
 
-        if let Some(cached_url) = self.get_cached_url(&cache_key) {
+        let expected_generation = self.auth_cache.cached_generation(item.account_id);
+        if let Some(cached_url) = self.get_cached_url(&cache_key, expected_generation) {
             match self
                 .api
                 .open_video_stream(&cached_url, range, cancel)
@@ -732,6 +759,7 @@ mod tests {
         let client = http_client().expect("client");
         let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
         let api = GoogleApi::with_parts(
+            client.clone(),
             client,
             ApiEndpoints {
                 library: format!("{}/library", server.uri()),
@@ -931,6 +959,7 @@ mod tests {
         let client = http_client().expect("client");
         let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
         let api = GoogleApi::with_parts(
+            client.clone(),
             client,
             ApiEndpoints {
                 library: format!("{}/library", server.uri()),
@@ -1030,6 +1059,7 @@ mod tests {
         let client = http_client().expect("client");
         let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
         let api = GoogleApi::with_parts(
+            client.clone(),
             client,
             ApiEndpoints {
                 library: format!("{}/library", server.uri()),
@@ -1129,6 +1159,7 @@ mod tests {
         let client = http_client().expect("client");
         let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
         let api = GoogleApi::with_parts(
+            client.clone(),
             client,
             ApiEndpoints {
                 library: format!("{}/library", server.uri()),
@@ -1249,6 +1280,7 @@ mod tests {
         let client = http_client().expect("client");
         let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
         let api = GoogleApi::with_parts(
+            client.clone(),
             client,
             ApiEndpoints {
                 library: format!("{}/library", server.uri()),
