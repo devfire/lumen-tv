@@ -1,6 +1,6 @@
 # Lumen TV
 
-Self-hosted, single-household Rust backend proxy for an Android TV photo slideshow [app]([url](https://github.com/devfire/lumen-tv-client)).
+Self-hosted, single-household Rust backend proxy for an Android TV photo slideshow [app](https://github.com/devfire/lumen-tv-client).
 
 Lumen TV:
 - Holds your Google Photos and Amazon Photos credentials encrypted at rest (ChaCha20-Poly1305) — TVs never see provider tokens, cookies, or upstream URLs.
