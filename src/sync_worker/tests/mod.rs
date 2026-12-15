@@ -117,7 +117,11 @@ impl AccountSyncer for CountingSyncer {
         _cancel: CancellationToken,
     ) -> AppResult<SyncReport> {
         self.calls.lock().expect("lock").push(account_id);
-        self.notify.notify_waiters();
+        // notify_one (not notify_waiters): stores a permit when no waiter is
+        // polled yet, so a dispatch landing during tokio::time::advance()
+        // is not lost -- a lost notify_waiters hangs the test forever under
+        // paused time auto-advancing.
+        self.notify.notify_one();
         Ok(SyncReport::default())
     }
 }
