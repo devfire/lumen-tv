@@ -416,6 +416,7 @@ pub(super) fn sanitize_next_path(raw: Option<&str>) -> Option<&'static str> {
         Some("/") => Some("/"),
         Some("/pair") => Some("/pair"),
         Some("/link") => Some("/link"),
+        Some("/settings") => Some("/settings"),
         _ => None,
     }
 }

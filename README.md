@@ -250,6 +250,7 @@ max_object_bytes = 67108864 # 64 MiB per-image cap
 [sync]
 interval_secs = 1800       # 30 minutes between periodic background syncs (minimum 60)
 ```
+This is the server default; each linked account can override it (or be set to manual-only) on the admin **Settings** page.
 
 ---
 

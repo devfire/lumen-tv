@@ -24,6 +24,9 @@ pub struct TriggerAllSummary {
     pub started: usize,
     pub already_running: usize,
     pub skipped_needs_relink: usize,
+    /// Eligible accounts skipped only by the periodic due check (their
+    /// per-account resync interval has not elapsed yet).
+    pub skipped_not_due: usize,
     pub busy: usize,
     pub shutting_down: bool,
 }

@@ -11,7 +11,9 @@ use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
-use crate::db::accounts::{Account, AccountStatus};
+use crate::db::accounts::{
+    Account, AccountStatus, RESYNC_MANUAL_ONLY_SECS, effective_resync_interval_secs,
+};
 use crate::error::{AppError, AppResult};
 
 use super::MAX_JITTER;
@@ -166,9 +168,22 @@ impl Inner {
         true
     }
 
-    pub(super) fn next_sleep_duration(&self) -> Duration {
-        let max_jitter = (self.interval / 4).min(MAX_JITTER);
-        self.interval.saturating_add(self.jitter.jitter(max_jitter))
+    pub(super) fn next_sleep_duration(&self, accounts: &[Account]) -> Duration {
+        let default_secs = i64::try_from(self.interval.as_secs()).unwrap_or(i64::MAX);
+        let mut base_secs = default_secs;
+        for account in accounts {
+            if account.status == AccountStatus::NeedsRelink {
+                continue;
+            }
+            let effective =
+                effective_resync_interval_secs(account.resync_interval_secs, default_secs);
+            if effective > RESYNC_MANUAL_ONLY_SECS {
+                base_secs = base_secs.min(effective);
+            }
+        }
+        let base = Duration::from_secs(u64::try_from(base_secs.max(1)).unwrap_or(1));
+        let max_jitter = (base / 4).min(MAX_JITTER);
+        base.saturating_add(self.jitter.jitter(max_jitter))
     }
 
     pub(super) fn acquire_account_sync_guard(
@@ -270,9 +285,45 @@ impl Inner {
         }
     }
 
+    /// Whether `account` is due for a periodic sync at `now_ms`: its
+    /// effective interval (per-account setting or the server default) has
+    /// elapsed since its last completed sync, or since it was linked when
+    /// it has never synced. Manual-only accounts are never due.
+    fn account_is_due(&self, account: &Account, now_ms: i64) -> bool {
+        if account.status == AccountStatus::NeedsRelink {
+            return false;
+        }
+        let default_secs = i64::try_from(self.interval.as_secs()).unwrap_or(i64::MAX);
+        let effective = effective_resync_interval_secs(account.resync_interval_secs, default_secs);
+        if effective == RESYNC_MANUAL_ONLY_SECS {
+            return false;
+        }
+        let base_ms = account.last_sync_at.unwrap_or(account.created_at);
+        now_ms >= base_ms.saturating_add(effective.saturating_mul(1000))
+    }
+
     pub(super) fn dispatch_eligible_accounts(
         &self,
         accounts: &[Account],
+    ) -> AppResult<TriggerAllSummary> {
+        self.dispatch_accounts(accounts, false, 0)
+    }
+
+    /// Periodic-tick dispatch: only accounts whose per-account resync
+    /// interval has elapsed (see `account_is_due`).
+    pub(super) fn dispatch_due_accounts(
+        &self,
+        accounts: &[Account],
+        now_ms: i64,
+    ) -> AppResult<TriggerAllSummary> {
+        self.dispatch_accounts(accounts, true, now_ms)
+    }
+
+    fn dispatch_accounts(
+        &self,
+        accounts: &[Account],
+        due_only: bool,
+        now_ms: i64,
     ) -> AppResult<TriggerAllSummary> {
         let mut summary = TriggerAllSummary::default();
         if self.shutdown.is_cancelled() {
@@ -285,6 +336,10 @@ impl Inner {
         for account in accounts {
             if account.status == AccountStatus::NeedsRelink {
                 summary.skipped_needs_relink += 1;
+                continue;
+            }
+            if due_only && !self.account_is_due(account, now_ms) {
+                summary.skipped_not_due += 1;
                 continue;
             }
             match self.spawn_account_sync(account.id, PermitAcquisition::Wait)? {

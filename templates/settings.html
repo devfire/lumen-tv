@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}Settings — Lumen TV{% endblock %}
+{% block head_extra %}
+<style>
+  .acct-setting { padding-top: 1.25rem; }
+  .acct-setting + .acct-setting { border-top: 1px solid var(--border); margin-top: 1.25rem; }
+  .acct-setting select { max-width: 24rem; }
+  .card h2 svg { width: 1.3rem; height: 1.3rem; color: var(--accent); vertical-align: -0.25rem; }
+</style>
+{% endblock %}
+{% block nav %}
+{% let active = "settings" %}
+{% include "nav.html" %}
+{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Settings</h1>
+  <p>Preferences for this server. More settings will appear here.</p>
+</div>
+
+{% match notice %}
+  {% when Some with (msg) %}
+  <div class="banner banner-ok" role="status">{{ msg }}</div>
+  {% when None %}
+{% endmatch %}
+{% match warning %}
+  {% when Some with (msg) %}
+  <div class="banner banner-warn" role="alert">{{ msg }}</div>
+  {% when None %}
+{% endmatch %}
+
+<div class="card">
+  <h2>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+    Resync frequency
+  </h2>
+  <p class="muted">
+    How often each linked account resyncs its photo library in the background.
+    Accounts inherit the server default ({{ default_interval_label }}, from
+    <code>sync.interval_secs</code>) unless set here. Manual &ldquo;Sync now&rdquo;
+    and full resyncs from the Status page always run immediately, whatever this says.
+  </p>
+
+  {% if accounts.is_empty() %}
+  <div class="banner banner-warn">
+    No photo accounts are linked yet. <a href="/link">Link an account</a> first, then set how often it resyncs here.
+  </div>
+  {% else %}
+  {% for acct in accounts %}
+  <div class="acct-setting">
+    <h3>{{ acct.email }} <span class="muted">({{ acct.provider }})</span></h3>
+    <p class="muted">
+      Current: {{ acct.effective_label }}
+      &middot; Last sync:
+      {% match acct.last_sync_label %}
+      {% when Some with (label) %}{{ label }}{% when None %}never{% endmatch %}
+      &middot; Next periodic: {{ acct.next_due_label }}
+    </p>
+    <form method="post" action="/settings/accounts/{{ acct.id }}/resync-interval">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label for="resync_interval_{{ acct.id }}">Resync interval</label>
+      <select id="resync_interval_{{ acct.id }}" name="resync_interval_secs">
+        {% for opt in acct.options %}
+        <option value="{{ opt.value }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>
+        {% endfor %}
+      </select>
+      <div class="actions">
+        <button type="submit">Save</button>
+      </div>
+    </form>
+  </div>
+  {% endfor %}
+  {% endif %}
+</div>
+{% endblock %}

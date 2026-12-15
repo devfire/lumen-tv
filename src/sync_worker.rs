@@ -92,6 +92,13 @@ impl SyncWorker {
         }
     }
 
+    /// Configured server-default periodic interval: the tick length when no
+    /// account sets a shorter interval, and the fallback effective interval
+    /// for accounts inheriting it (Settings page shows this value).
+    pub fn default_interval(&self) -> Duration {
+        self.inner.interval
+    }
+
     /// Start the periodic jittered sync scheduler (idempotent; at most one
     /// scheduler runs per worker).
     pub fn start_periodic(&self) {
@@ -106,12 +113,16 @@ impl SyncWorker {
         let weak = Arc::downgrade(&self.inner);
         let shutdown = self.inner.shutdown.clone();
         if !self.inner.spawn_tracked(async move {
+            // Accounts from the previous tick drive the next sleep length
+            // (shortest effective per-account interval); empty on the first
+            // tick, which sleeps the server-default interval as before.
+            let mut tick_accounts: Vec<crate::db::accounts::Account> = Vec::new();
             loop {
                 let Some(inner) = weak.upgrade() else {
                     tracing::debug!("periodic sync scheduler exiting: worker dropped");
                     break;
                 };
-                let delay = inner.next_sleep_duration();
+                let delay = inner.next_sleep_duration(&tick_accounts);
                 // Drop strong Arc before awaiting so dropping SyncWorker breaks
                 // cleanly with no Inner -> JoinSet -> task -> Arc<Inner> cycle.
                 drop(inner);
@@ -145,12 +156,13 @@ impl SyncWorker {
                     tracing::debug!("periodic sync scheduler exiting: worker dropped");
                     break;
                 };
-                match inner.dispatch_eligible_accounts(&accounts) {
+                match inner.dispatch_due_accounts(&accounts, crate::db::now_ms()) {
                     Ok(summary) => {
                         tracing::debug!(
                             started = summary.started,
                             already_running = summary.already_running,
                             skipped_needs_relink = summary.skipped_needs_relink,
+                            skipped_not_due = summary.skipped_not_due,
                             busy = summary.busy,
                             "periodic sync tick dispatched"
                         );
@@ -159,6 +171,7 @@ impl SyncWorker {
                         tracing::warn!(error = %err, "periodic sync tick failed to dispatch");
                     }
                 }
+                tick_accounts = accounts;
             }
             WorkerTaskKind::Scheduler
         }) {
@@ -283,6 +296,7 @@ impl SyncWorker {
                 started: 0,
                 already_running: 0,
                 skipped_needs_relink: 0,
+                skipped_not_due: 0,
                 busy: 0,
                 shutting_down: true,
             });

@@ -112,6 +112,32 @@ pub(super) struct PairTemplate<'a> {
     pub(super) accounts: Vec<PairAccountOption>,
 }
 
+pub(super) struct ResyncIntervalOptionView {
+    pub(super) value: String,
+    pub(super) label: String,
+    pub(super) selected: bool,
+}
+
+pub(super) struct SettingsAccountView {
+    pub(super) id: i64,
+    pub(super) email: String,
+    pub(super) provider: &'static str,
+    pub(super) effective_label: String,
+    pub(super) last_sync_label: Option<String>,
+    pub(super) next_due_label: String,
+    pub(super) options: Vec<ResyncIntervalOptionView>,
+}
+
+#[derive(Template)]
+#[template(path = "settings.html")]
+pub(super) struct SettingsTemplate<'a> {
+    pub(super) csrf_token: &'a str,
+    pub(super) notice: Option<&'a str>,
+    pub(super) warning: Option<&'a str>,
+    pub(super) default_interval_label: String,
+    pub(super) accounts: Vec<SettingsAccountView>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct LoginQuery {
     pub(super) next: Option<String>,
@@ -126,4 +152,9 @@ pub(super) struct StatusQuery {
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct PairQuery {
     pub(super) code: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct SettingsQuery {
+    pub(super) msg: Option<String>,
 }

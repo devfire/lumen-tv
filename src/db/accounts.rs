@@ -18,6 +18,26 @@ use crate::providers::ProviderKind;
 use super::sync::PurgedCacheFile;
 use super::{Db, now_ms, rollback_tx};
 
+/// Smallest explicit per-account periodic resync interval, in seconds.
+/// Mirrors the `sync.interval_secs >= 60` floor for the server default.
+pub const MIN_RESYNC_INTERVAL_SECS: i64 = 60;
+/// Stored sentinel for "never resync periodically; manual sync only".
+pub const RESYNC_MANUAL_ONLY_SECS: i64 = 0;
+/// Fallback default matching `SyncConfig::default()` (`sync.interval_secs`),
+/// used when no sync worker (and therefore no configured default) is present.
+pub const DEFAULT_RESYNC_INTERVAL_SECS: i64 = 1800;
+
+/// Resolve a stored per-account interval (`NULL` = inherit `default_secs`,
+/// `0` = manual-only) to the effective interval in seconds. Explicit values
+/// and the default are clamped to [`MIN_RESYNC_INTERVAL_SECS`].
+pub fn effective_resync_interval_secs(stored: Option<i64>, default_secs: i64) -> i64 {
+    match stored {
+        Some(RESYNC_MANUAL_ONLY_SECS) => RESYNC_MANUAL_ONLY_SECS,
+        Some(secs) => secs.max(MIN_RESYNC_INTERVAL_SECS),
+        None => default_secs.max(MIN_RESYNC_INTERVAL_SECS),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountStatus {
     Ok,
@@ -59,6 +79,11 @@ pub struct Account {
     pub android_id: Option<String>,
     pub status: AccountStatus,
     pub secret_generation: i64,
+    /// Per-account periodic resync interval in seconds: `None` inherits the
+    /// server default, `Some(0)` is manual-only, `Some(>=60)` is explicit.
+    pub resync_interval_secs: Option<i64>,
+    /// Last successful sync completion (`sync_state.last_sync_at`, ms).
+    pub last_sync_at: Option<i64>,
     pub created_at: i64,
 }
 
@@ -79,6 +104,9 @@ pub struct AccountDashboardRow {
     pub provider: ProviderKind,
     pub email: Option<String>,
     pub status: AccountStatus,
+    /// Stored per-account resync interval: `None` = inherit server default,
+    /// `Some(0)` = manual-only, `Some(>=60)` = explicit seconds.
+    pub resync_interval_secs: Option<i64>,
     pub sync_status: String,
     pub last_sync_at: Option<i64>,
     pub last_error: Option<String>,
@@ -107,6 +135,8 @@ fn account_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<Account> {
         android_id: row.try_get("android_id")?,
         status,
         secret_generation: row.try_get("secret_generation")?,
+        resync_interval_secs: row.try_get("resync_interval_secs")?,
+        last_sync_at: row.try_get("last_sync_at")?,
         created_at: row.try_get("created_at")?,
     })
 }
@@ -224,8 +254,11 @@ impl Db {
         .await?;
 
         let row = sqlx::query(
-            "SELECT id, provider, email, secret_enc, android_id, status, secret_generation, created_at \
-             FROM accounts WHERE id = ?",
+            "SELECT a.id, a.provider, a.email, a.secret_enc, a.android_id, a.status, \
+                    a.secret_generation, a.created_at, a.resync_interval_secs, s.last_sync_at \
+             FROM accounts a \
+             LEFT JOIN sync_state s ON s.account_id = a.id \
+             WHERE a.id = ?",
         )
         .bind(account_id)
         .fetch_optional(&mut *tx)
@@ -242,8 +275,11 @@ impl Db {
 
     pub async fn get_account(&self, account_id: i64) -> AppResult<Option<Account>> {
         let row = sqlx::query(
-            "SELECT id, provider, email, secret_enc, android_id, status, secret_generation, created_at \
-             FROM accounts WHERE id = ?",
+            "SELECT a.id, a.provider, a.email, a.secret_enc, a.android_id, a.status, \
+                    a.secret_generation, a.created_at, a.resync_interval_secs, s.last_sync_at \
+             FROM accounts a \
+             LEFT JOIN sync_state s ON s.account_id = a.id \
+             WHERE a.id = ?",
         )
         .bind(account_id)
         .fetch_optional(&self.read_pool)
@@ -253,8 +289,11 @@ impl Db {
 
     pub async fn list_accounts(&self) -> AppResult<Vec<Account>> {
         let rows = sqlx::query(
-            "SELECT id, provider, email, secret_enc, android_id, status, secret_generation, created_at \
-             FROM accounts ORDER BY id",
+            "SELECT a.id, a.provider, a.email, a.secret_enc, a.android_id, a.status, \
+                    a.secret_generation, a.created_at, a.resync_interval_secs, s.last_sync_at \
+             FROM accounts a \
+             LEFT JOIN sync_state s ON s.account_id = a.id \
+             ORDER BY a.id",
         )
         .fetch_all(&self.read_pool)
         .await?;
@@ -286,6 +325,31 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Set (or clear) the per-account periodic resync interval: `None`
+    /// inherits the server default, `Some(0)` is manual-only, and any other
+    /// value must be at least [`MIN_RESYNC_INTERVAL_SECS`] seconds. Returns
+    /// `false` when no account with `account_id` exists.
+    pub async fn set_account_resync_interval(
+        &self,
+        account_id: i64,
+        interval_secs: Option<i64>,
+    ) -> AppResult<bool> {
+        if let Some(secs) = interval_secs
+            && secs != RESYNC_MANUAL_ONLY_SECS
+            && secs < MIN_RESYNC_INTERVAL_SECS
+        {
+            return Err(AppError::config(format!(
+                "resync interval must be 0 (manual only) or >= {MIN_RESYNC_INTERVAL_SECS} seconds"
+            )));
+        }
+        let res = sqlx::query("UPDATE accounts SET resync_interval_secs = ? WHERE id = ?")
+            .bind(interval_secs)
+            .bind(account_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Update `accounts.status` only if the account is still on
@@ -337,7 +401,7 @@ impl Db {
     pub async fn list_account_dashboard(&self) -> AppResult<Vec<AccountDashboardRow>> {
         let rows = sqlx::query(
             "SELECT \
-                 a.id, a.provider, a.email, a.status, \
+                 a.id, a.provider, a.email, a.status, a.resync_interval_secs, \
                  COALESCE(s.status, 'uninitialized') AS sync_status, \
                  s.last_sync_at, s.last_error, \
                  (SELECT COUNT(*) FROM media_items m WHERE m.account_id = a.id) AS item_count \
@@ -359,6 +423,7 @@ impl Db {
                 provider,
                 email: row.try_get("email")?,
                 status,
+                resync_interval_secs: row.try_get("resync_interval_secs")?,
                 sync_status: row.try_get("sync_status")?,
                 last_sync_at: row.try_get("last_sync_at")?,
                 last_error: row.try_get("last_error")?,
@@ -833,6 +898,72 @@ mod tests {
                 .await
                 .expect("second delete")
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn set_account_resync_interval_roundtrips_validates_and_reports_missing() {
+        let (db, key) = test_db().await;
+        let acct = db
+            .upsert_google_account(&key, "rr@example.com", &SecretText::new("m"), "a")
+            .await
+            .expect("insert");
+        assert_eq!(acct.resync_interval_secs, None);
+        assert_eq!(effective_resync_interval_secs(None, 1800), 1800);
+        assert_eq!(effective_resync_interval_secs(Some(0), 1800), 0);
+        assert_eq!(effective_resync_interval_secs(Some(30), 1800), 60);
+
+        assert!(
+            db.set_account_resync_interval(acct.id, Some(3600))
+                .await
+                .expect("set hourly")
+        );
+        assert_eq!(
+            db.get_account(acct.id)
+                .await
+                .expect("get")
+                .expect("some")
+                .resync_interval_secs,
+            Some(3600)
+        );
+
+        assert!(
+            db.set_account_resync_interval(acct.id, Some(RESYNC_MANUAL_ONLY_SECS))
+                .await
+                .expect("set manual only")
+        );
+        assert_eq!(
+            db.get_account(acct.id)
+                .await
+                .expect("get")
+                .expect("some")
+                .resync_interval_secs,
+            Some(0)
+        );
+
+        assert!(
+            db.set_account_resync_interval(acct.id, None)
+                .await
+                .expect("clear to default")
+        );
+        assert_eq!(
+            db.get_account(acct.id)
+                .await
+                .expect("get")
+                .expect("some")
+                .resync_interval_secs,
+            None
+        );
+
+        assert!(
+            db.set_account_resync_interval(acct.id, Some(30))
+                .await
+                .is_err()
+        );
+        assert!(
+            !db.set_account_resync_interval(999_999, Some(3600))
+                .await
+                .expect("missing account")
         );
     }
 }

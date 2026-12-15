@@ -61,6 +61,17 @@ async fn periodic_scheduler_honours_interval_plus_jitter_and_skips_needs_relink(
     db.set_account_status(ids[1], AccountStatus::NeedsRelink)
         .await
         .expect("mark relink");
+    // The due check is wall-clock based, so backdate both accounts: the
+    // inherited 60s interval has elapsed long before the first tick.
+    let created_at = crate::db::now_ms() - 120_000;
+    for id in &ids {
+        sqlx::query("UPDATE accounts SET created_at = ? WHERE id = ?")
+            .bind(created_at)
+            .bind(id)
+            .execute(db.pool())
+            .await
+            .expect("backdate account");
+    }
 
     // Pause Tokio time after SQLite pool initialization so sqlx's
     // background worker thread does not race auto-advancing acquire timers.
@@ -86,6 +97,52 @@ async fn periodic_scheduler_honours_interval_plus_jitter_and_skips_needs_relink(
     let notified = syncer.notify.notified();
     tokio::time::advance(Duration::from_secs(6)).await;
     notified.await;
+
+    let report = worker
+        .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
+        .await;
+    assert!(!report.timed_out);
+    assert_eq!(syncer.calls(), vec![ids[0]]);
+}
+
+#[tokio::test]
+async fn periodic_scheduler_respects_per_account_interval_and_manual_only() {
+    let (db, ids) = seed_db(3).await;
+    // ids[0]: inherits the 60s worker default, backdated so it is due.
+    // ids[1]: explicit 1h interval, backdated 2m so it is not due yet.
+    // ids[2]: manual-only, never due periodically.
+    db.set_account_resync_interval(ids[1], Some(3600))
+        .await
+        .expect("set hourly");
+    db.set_account_resync_interval(ids[2], Some(0))
+        .await
+        .expect("set manual only");
+    let created_at = crate::db::now_ms() - 120_000;
+    for id in &ids {
+        sqlx::query("UPDATE accounts SET created_at = ? WHERE id = ?")
+            .bind(created_at)
+            .bind(id)
+            .execute(db.pool())
+            .await
+            .expect("backdate account");
+    }
+
+    tokio::time::pause();
+    let syncer = Arc::new(CountingSyncer::new());
+    let worker = SyncWorker::with_jitter(
+        db,
+        syncer.clone(),
+        Duration::from_secs(60),
+        Arc::new(FixedJitter(Duration::ZERO)),
+    );
+    worker.start_periodic();
+
+    let notified = syncer.notify.notified();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    notified.await;
+    // Let any erroneously dispatched syncs land before asserting.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
 
     let report = worker
         .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))

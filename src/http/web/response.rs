@@ -59,6 +59,10 @@ pub(super) fn flash_message(code: Option<&str>) -> Option<(FlashKind, &'static s
             "TV approved. It will finish pairing on its next poll.",
         )),
         "device_accounts_updated" => Some((FlashKind::Ok, "TV account access updated.")),
+        "resync_interval_updated" => Some((
+            FlashKind::Ok,
+            "Resync frequency saved. It takes effect from the next periodic tick.",
+        )),
         "device_revoked" => Some((FlashKind::Ok, "TV device revoked.")),
         "account_unlinked" => Some((
             FlashKind::Ok,

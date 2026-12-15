@@ -38,6 +38,7 @@ mod pair;
 mod rate_limit;
 mod response;
 mod session;
+mod settings;
 mod status;
 mod sync;
 mod templates;
@@ -78,6 +79,11 @@ pub fn web_router() -> Router<AppState> {
         .route("/login", get(login::get_login).post(login::post_login))
         .route("/logout", post(login::post_logout))
         .route("/link", get(link::get_link).post(link::post_link))
+        .route("/settings", get(settings::get_settings))
+        .route(
+            "/settings/accounts/{id}/resync-interval",
+            post(settings::post_resync_interval),
+        )
         .route("/link/amazon", post(link::post_link_amazon))
         .route("/pair", get(pair::get_pair).post(pair::post_pair))
         .route(
