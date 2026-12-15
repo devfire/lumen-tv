@@ -295,7 +295,15 @@ mod tests {
         let _trashed_only = insert_album(&db, account, "ALB_TRASH", "Trashed").await;
 
         insert_copy(&db, account, "k_ok", "D_OK", Some("ALB_OK"), "photo").await;
-        insert_copy(&db, account, "k_other", "D_OTHER", Some("ALB_OTHER"), "other").await;
+        insert_copy(
+            &db,
+            account,
+            "k_other",
+            "D_OTHER",
+            Some("ALB_OTHER"),
+            "other",
+        )
+        .await;
         let trashed_id =
             insert_copy(&db, account, "k_tr", "D_TR", Some("ALB_TRASH"), "photo").await;
         sqlx::query("UPDATE media_items SET is_trashed = 1 WHERE id = ?")

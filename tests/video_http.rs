@@ -110,8 +110,7 @@ async fn google_video_streams_highest_available_tier_with_range_and_auth_strippi
     Mock::given(method("POST"))
         .and(path("/bearer"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string("Auth=test-bearer-123\nExpiry=9999999999\n"),
+            ResponseTemplate::new(200).set_body_string("Auth=test-bearer-123\nExpiry=9999999999\n"),
         )
         .expect(1)
         .mount(&mock)
@@ -152,10 +151,7 @@ async fn google_video_streams_highest_available_tier_with_range_and_auth_strippi
             ResponseTemplate::new(206)
                 .insert_header("content-type", "video/mp4")
                 .insert_header("accept-ranges", "bytes")
-                .insert_header(
-                    "content-range",
-                    format!("bytes 0-11/{}", full_video.len()),
-                )
+                .insert_header("content-range", format!("bytes 0-11/{}", full_video.len()))
                 .set_body_bytes(slice_0_11.to_vec())
         })
         .expect(1)
@@ -171,10 +167,7 @@ async fn google_video_streams_highest_available_tier_with_range_and_auth_strippi
             ResponseTemplate::new(206)
                 .insert_header("content-type", "video/mp4")
                 .insert_header("accept-ranges", "bytes")
-                .insert_header(
-                    "content-range",
-                    format!("bytes 12-23/{}", full_video.len()),
-                )
+                .insert_header("content-range", format!("bytes 12-23/{}", full_video.len()))
                 .set_body_bytes(slice_12_23.to_vec())
         })
         .expect(1)
@@ -261,10 +254,7 @@ async fn google_video_streams_highest_available_tier_with_range_and_auth_strippi
         .await
         .expect("dev2");
 
-    let auth = GoogleAuth::with_parts(
-        mock_http_client(),
-        AuthEndpoints::under_base(&mock.uri()),
-    );
+    let auth = GoogleAuth::with_parts(mock_http_client(), AuthEndpoints::under_base(&mock.uri()));
     let auth_cache = Arc::new(GoogleAuthCache::new(db.clone(), Arc::clone(&key), auth));
     let api = GoogleApi::with_parts(
         mock_http_client(),
@@ -276,10 +266,7 @@ async fn google_video_streams_highest_available_tier_with_range_and_auth_strippi
     )
     .with_retry_policy(RetryPolicy::default());
 
-    let video_origin = Arc::new(GoogleVideoOrigin::with_auth_cache(
-        auth_cache,
-        api,
-    ));
+    let video_origin = Arc::new(GoogleVideoOrigin::with_auth_cache(auth_cache, api));
     let cache = PassThroughCache::with_clock(
         db.clone(),
         Arc::new(StaticPosterOrigin(b"JPEG-POSTER".to_vec())),

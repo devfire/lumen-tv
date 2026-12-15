@@ -604,10 +604,11 @@ mod tests {
                             .await
                             .expect("get media")
                             .expect("media exists");
-                        let should_be_eligible = matches!(kind, MediaKind::Photo | MediaKind::Video)
-                            && !is_trashed
-                            && !is_archived
-                            && !is_locked;
+                        let should_be_eligible =
+                            matches!(kind, MediaKind::Photo | MediaKind::Video)
+                                && !is_trashed
+                                && !is_archived
+                                && !is_locked;
                         assert_eq!(
                             rec.is_slideshow_eligible(),
                             should_be_eligible,
