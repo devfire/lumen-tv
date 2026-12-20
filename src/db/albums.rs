@@ -26,6 +26,11 @@ pub struct AlbumRecord {
     /// copies; the slideshow-visible count is computed separately).
     pub provider_item_count: i64,
     pub collection_type: i64,
+    /// First-seen-by-server timestamp (ms since epoch): stamped on insert
+    /// and preserved on resync (`ON CONFLICT` does not touch it). Providers
+    /// send no album creation date, so this is when the album first
+    /// appeared in the synced library, not when it was created upstream.
+    pub created_at: i64,
 }
 
 /// Album plus its slideshow-visible (eligible, deduplicated) photo count and
@@ -45,6 +50,7 @@ fn album_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<AlbumRecord> {
         title: row.try_get("title")?,
         provider_item_count: row.try_get("item_count")?,
         collection_type: row.try_get("collection_type")?,
+        created_at: row.try_get("created_at")?,
     })
 }
 
@@ -76,7 +82,7 @@ where
         " \
          ) \
          SELECT a.id, a.account_id, a.provider_key, a.title, a.item_count, \
-                a.collection_type, \
+                a.collection_type, a.created_at, \
                 COUNT(r.id) AS eligible_count, \
                 MIN(r.id) AS cover_media_id \
          FROM albums a \
@@ -115,7 +121,7 @@ impl Db {
     ) -> AppResult<Option<AlbumRecord>> {
         let row = sqlx::query(
             "SELECT a.id, a.account_id, a.provider_key, a.title, a.item_count, \
-                    a.collection_type \
+                    a.collection_type, a.created_at \
              FROM albums a \
              INNER JOIN device_accounts da \
                  ON da.account_id = a.account_id AND da.device_id = ? \
@@ -194,7 +200,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO albums (account_id, provider_key, title, item_count, collection_type, \
                                  sync_generation, created_at, updated_at) \
-             VALUES (?, ?, ?, 10, 1, 1, 0, 0)",
+             VALUES (?, ?, ?, 10, 1, 1, 1234, 0)",
         )
         .bind(account)
         .bind(key)
@@ -251,6 +257,7 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].album.id, tokyo);
         assert_eq!(summaries[0].album.title.as_deref(), Some("Tokyo"));
+        assert_eq!(summaries[0].album.created_at, 1234);
         assert_eq!(summaries[0].eligible_count, 3);
         assert_eq!(summaries[0].cover_media_id, Some(winner));
 

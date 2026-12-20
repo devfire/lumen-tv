@@ -128,6 +128,9 @@ pub struct AlbumDto {
     pub provider_item_count: i64,
     /// Image URL for the album cover, when it has eligible photos.
     pub cover_image_url: Option<String>,
+    /// Ms since epoch when the album was first seen by this server
+    /// (providers send no album creation date).
+    pub created_at: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -173,6 +176,7 @@ pub async fn get_albums(
             cover_image_url: s
                 .cover_media_id
                 .map(|id| format!("/v1/media/{id}/image?size=720p")),
+            created_at: s.album.created_at,
         })
         .collect();
     Ok(Json(AlbumsResponse { albums }))
