@@ -10,8 +10,9 @@ use lumen_tv::providers::google::api::GoogleApi;
 use lumen_tv::providers::google::auth::{AccountAuth, GoogleAuth};
 use lumen_tv::providers::google::link_google_account;
 use lumen_tv::providers::google::sync::{
-    CachePurgeTarget, GoogleLibrary, sync_account_lifecycle, sync_account_with_cache_purge,
+    GoogleLibrary, sync_account_lifecycle, sync_account_with_cache_purge,
 };
+use lumen_tv::providers::sync::CachePurgeTarget;
 
 use super::args::GoogleCommand;
 use super::shared::{sync_accounts, unlink, with_db};

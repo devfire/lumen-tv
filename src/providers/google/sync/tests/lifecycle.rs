@@ -2,8 +2,10 @@ use crate::crypto::{MasterKey, SecretText};
 use crate::db::accounts::AccountStatus;
 use crate::error::AppError;
 
-use super::super::lifecycle::{SyncPhase, status_after_sync_error};
-use super::super::{SyncReport, sync_account, sync_account_lifecycle};
+use crate::providers::sync::SyncReport;
+use crate::providers::sync::lifecycle::{SyncPhase, status_after_sync_error};
+
+use super::super::{sync_account, sync_account_lifecycle};
 use super::{FakeSource, account_status, item, page, test_encrypted_account};
 
 #[test]

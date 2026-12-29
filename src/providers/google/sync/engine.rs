@@ -4,13 +4,12 @@ use std::collections::HashSet;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::purge_cache_files;
-use crate::db::Db;
-use crate::db::sync::{DeltaCycle, SyncCursor, SyncGenerationOp, SyncState};
+use crate::db::sync::{DeltaCycle, SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
+use crate::providers::sync::{SyncRun, next_generation};
 
 use super::super::parse::LibraryPage;
-use super::{CachePurgeTarget, LibrarySource, SyncReport};
+use super::LibrarySource;
 
 const MAX_DELTA_CYCLES: usize = 10;
 pub(super) const MAX_PAGES_PER_RUN: usize = 1_000;
@@ -49,29 +48,19 @@ fn next_delta_state(
     }
 }
 
-pub(super) struct Ctx<'a> {
-    pub(super) db: &'a Db,
+pub(super) struct Ctx<'r, 'a> {
+    pub(super) sync: &'r mut SyncRun<'a>,
     pub(super) source: &'a dyn LibrarySource,
-    pub(super) account_id: i64,
     pub(super) cancel: &'a CancellationToken,
-    pub(super) cache_purge: Option<CachePurgeTarget>,
-    pub(super) cursor: Option<SyncCursor>,
-    pub(super) report: SyncReport,
 }
 
-impl Ctx<'_> {
+impl Ctx<'_, '_> {
     pub(super) async fn run(&mut self) -> AppResult<()> {
-        let cursor = self.db.load_sync_cursor(self.account_id).await?;
-        let initial_state = cursor.state.clone();
-        let current_generation = cursor.sync_generation;
-        self.cursor = Some(cursor);
-        match initial_state {
+        let current_generation = self.sync.cursor.sync_generation;
+        match self.sync.cursor.state.clone() {
             SyncState::Uninitialized | SyncState::NeedsResync => {
-                let next_generation = current_generation
-                    .checked_add(1)
-                    .ok_or_else(|| AppError::Internal("sync_generation overflow".to_string()))?;
                 self.init(InitMode::Fresh {
-                    generation: next_generation,
+                    generation: next_generation(current_generation)?,
                 })
                 .await
             }
@@ -90,112 +79,18 @@ impl Ctx<'_> {
         }
     }
 
-    fn check_page_budget(&self) -> AppResult<()> {
-        if self.report.pages >= MAX_PAGES_PER_RUN {
+    /// Stop at a page boundary on shutdown or an exhausted page budget.
+    fn before_page(&self) -> AppResult<()> {
+        if self.cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        if self.sync.report.pages >= MAX_PAGES_PER_RUN {
             return Err(AppError::Upstream(format!(
                 "sync aborted: exceeded {MAX_PAGES_PER_RUN} pages in one run"
             )));
         }
         Ok(())
     }
-
-    async fn apply(
-        &mut self,
-        page: &LibraryPage,
-        next: &SyncState,
-        gen_op: SyncGenerationOp,
-    ) -> AppResult<()> {
-        let expected = self
-            .cursor
-            .as_ref()
-            .ok_or_else(|| AppError::Internal("sync cursor missing before apply".to_string()))?;
-        let commit = self
-            .db
-            .apply_sync_page(
-                self.account_id,
-                expected,
-                &page.items,
-                &page.deletions,
-                next,
-                gen_op,
-                &page.collections,
-                &page.collection_deletions,
-            )
-            .await?;
-        self.cursor = Some(commit.cursor);
-        self.report.pages = self.report.pages.saturating_add(1);
-        self.report.items = self.report.items.saturating_add(page.items.len());
-        self.report.items_skipped = self.report.items_skipped.saturating_add(page.items_skipped);
-        self.report.collections = self
-            .report
-            .collections
-            .saturating_add(page.collections.len());
-        self.report.collections_skipped = self
-            .report
-            .collections_skipped
-            .saturating_add(page.collections_skipped);
-        let swept = usize::try_from(commit.swept_items).unwrap_or(usize::MAX);
-        self.report.deletions = self
-            .report
-            .deletions
-            .saturating_add(page.deletions.len())
-            .saturating_add(swept);
-        self.report.collection_deletions = self
-            .report
-            .collection_deletions
-            .saturating_add(page.collection_deletions.len());
-        let swept_albums = usize::try_from(commit.swept_albums).unwrap_or(usize::MAX);
-        self.report.swept_albums = self.report.swept_albums.saturating_add(swept_albums);
-        if !commit.purged_cache_files.is_empty() {
-            let unlinked = match &self.cache_purge {
-                Some(CachePurgeTarget::Live(cache)) => {
-                    cache.purge_files(&commit.purged_cache_files).await
-                }
-                Some(CachePurgeTarget::Dir(dir)) => {
-                    purge_cache_files(dir, &commit.purged_cache_files).await
-                }
-                None => 0,
-            };
-            tracing::debug!(
-                account_id = self.account_id,
-                purged_entries = commit.purged_cache_files.len(),
-                unlinked_files = unlinked,
-                "purged cached images for deleted or ineligible media items"
-            );
-        }
-        if commit.swept_items > 0 {
-            tracing::info!(
-                account_id = self.account_id,
-                swept_items = commit.swept_items,
-                "swept stale media items absent from full resync"
-            );
-        }
-        if commit.swept_albums > 0 {
-            tracing::info!(
-                account_id = self.account_id,
-                swept_albums = commit.swept_albums,
-                "swept stale albums absent from full resync"
-            );
-        }
-        if page.items_skipped > 0 {
-            tracing::warn!(
-                account_id = self.account_id,
-                page = self.report.pages,
-                items_skipped = page.items_skipped,
-                "sync page skipped unparsable media items"
-            );
-        }
-        if page.collections_skipped > 0 {
-            tracing::warn!(
-                account_id = self.account_id,
-                page = self.report.pages,
-                collections_skipped = page.collections_skipped,
-                "sync page skipped unparsable collections"
-            );
-        }
-        Ok(())
-    }
-
     /// Init path: one `state` call (only when starting fresh), then
     /// `page_init` paging until the resume token runs dry. Every page stamps
     /// items with `generation`, and the final page atomically sweeps rows with
@@ -204,19 +99,8 @@ impl Ctx<'_> {
         let mut seen_resumes = HashSet::new();
         let (generation, mut resume, mut pending_sync) = match mode {
             InitMode::Fresh { generation } => {
-                if self.cancel.is_cancelled() {
-                    self.report.state = "paused (shutdown)".to_string();
-                    return Ok(());
-                }
-                self.check_page_budget()?;
-                let page = match self.source.state("", self.cancel).await {
-                    Ok(page) => page,
-                    Err(AppError::Cancelled) => {
-                        self.report.state = "paused (shutdown)".to_string();
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e),
-                };
+                self.before_page()?;
+                let page = self.source.state("", self.cancel).await?;
                 let pending_sync = (!page.sync_token.is_empty()).then(|| page.sync_token.clone());
                 let resume = self
                     .apply_init_page(&page, pending_sync.clone(), generation)
@@ -233,20 +117,9 @@ impl Ctx<'_> {
             } => (generation, resume_token, pending_sync_token),
         };
         loop {
-            if self.cancel.is_cancelled() {
-                self.report.state = "paused (shutdown)".to_string();
-                return Ok(());
-            }
             seen_resumes.insert(resume.clone());
-            self.check_page_budget()?;
-            let page = match self.source.page_init(&resume, self.cancel).await {
-                Ok(page) => page,
-                Err(AppError::Cancelled) => {
-                    self.report.state = "paused (shutdown)".to_string();
-                    return Ok(());
-                }
-                Err(e) => return Err(e),
-            };
+            self.before_page()?;
+            let page = self.source.page_init(&resume, self.cancel).await?;
             if !page.resume_token.is_empty() && seen_resumes.contains(&page.resume_token) {
                 return Err(AppError::Upstream(
                     "sync aborted: resume token did not advance".to_string(),
@@ -292,14 +165,14 @@ impl Ctx<'_> {
                 SyncGenerationOp::Stamp { generation },
             )
         };
-        self.apply(page, &next, gen_op).await?;
+        self.sync.commit(page, &next, gen_op).await?;
         Ok(page.resume_token.clone())
     }
 
     fn finish_init(&mut self, pending_sync: Option<String>) -> AppResult<()> {
         match pending_sync {
             Some(sync) if !sync.is_empty() => {
-                self.report.state = format!("ready (sync token {} chars)", sync.len());
+                self.sync.report.state = format!("ready (sync token {} chars)", sync.len());
                 Ok(())
             }
             _ => Err(AppError::Upstream(
@@ -326,19 +199,8 @@ impl Ctx<'_> {
                     cycle.resume_token,
                 ),
                 None => {
-                    if self.cancel.is_cancelled() {
-                        self.report.state = "paused (shutdown)".to_string();
-                        return Ok(());
-                    }
-                    self.check_page_budget()?;
-                    let page = match self.source.state(&sync_token, self.cancel).await {
-                        Ok(page) => page,
-                        Err(AppError::Cancelled) => {
-                            self.report.state = "paused (shutdown)".to_string();
-                            return Ok(());
-                        }
-                        Err(e) => return Err(e),
-                    };
+                    self.before_page()?;
+                    let page = self.source.state(&sync_token, self.cancel).await?;
                     let trigger = page.trigger_next;
                     let new_sync = if page.sync_token.is_empty() {
                         sync_token.clone()
@@ -347,7 +209,9 @@ impl Ctx<'_> {
                     };
                     let resume = page.resume_token.clone();
                     let next = next_delta_state(&sync_token, &new_sync, &resume, trigger);
-                    self.apply(&page, &next, SyncGenerationOp::Preserve).await?;
+                    self.sync
+                        .commit(&page, &next, SyncGenerationOp::Preserve)
+                        .await?;
                     (new_sync, trigger, resume)
                 }
             };
@@ -355,20 +219,9 @@ impl Ctx<'_> {
             // Page within the cycle using the *old* sync token as context.
             let mut seen_resumes = HashSet::new();
             while !resume.is_empty() {
-                if self.cancel.is_cancelled() {
-                    self.report.state = "paused (shutdown)".to_string();
-                    return Ok(());
-                }
                 seen_resumes.insert(resume.clone());
-                self.check_page_budget()?;
-                let p = match self.source.page(&resume, &sync_token, self.cancel).await {
-                    Ok(page) => page,
-                    Err(AppError::Cancelled) => {
-                        self.report.state = "paused (shutdown)".to_string();
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e),
-                };
+                self.before_page()?;
+                let p = self.source.page(&resume, &sync_token, self.cancel).await?;
                 if !p.resume_token.is_empty() && seen_resumes.contains(&p.resume_token) {
                     return Err(AppError::Upstream(
                         "sync aborted: resume token did not advance".to_string(),
@@ -376,11 +229,13 @@ impl Ctx<'_> {
                 }
                 resume = p.resume_token.clone();
                 let next = next_delta_state(&sync_token, &new_sync, &resume, trigger);
-                self.apply(&p, &next, SyncGenerationOp::Preserve).await?;
+                self.sync
+                    .commit(&p, &next, SyncGenerationOp::Preserve)
+                    .await?;
             }
 
             if !trigger {
-                self.report.state = format!("ready (sync token {} chars)", new_sync.len());
+                self.sync.report.state = format!("ready (sync token {} chars)", new_sync.len());
                 return Ok(());
             }
             if new_sync == sync_token {

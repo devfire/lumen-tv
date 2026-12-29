@@ -591,6 +591,39 @@ async fn sync_sweeps_only_after_a_whole_unshifted_listing() {
 }
 
 #[tokio::test]
+async fn shutdown_pauses_the_sync_without_recording_an_error() {
+    let (db, key) = test_db().await;
+    let secret = AmazonCookies::parse(&SecretText::new(SAMPLE_COOKIES), None)
+        .expect("cookies")
+        .to_storage_secret()
+        .expect("ser");
+    let id = db
+        .upsert_amazon_account(&key, "stop@example.com", &secret)
+        .await
+        .expect("upsert")
+        .id;
+    let source = ScriptedAmazonSource {
+        pages: Mutex::new(HashMap::new()),
+    };
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let report = sync_amazon_lifecycle(&db, id, &key, |_| {
+        sync_amazon_account(&db, &source, id, &cancel, None)
+    })
+    .await
+    .expect("shutdown is not a failure");
+
+    assert_eq!(report.state, "paused (shutdown)");
+    let errors: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sync_state WHERE last_error IS NOT NULL")
+            .fetch_one(db.pool())
+            .await
+            .expect("last_error");
+    assert_eq!(errors, 0);
+}
+
+#[tokio::test]
 async fn migration_allows_amazon_and_rejects_unknown_provider() {
     let (db, key) = test_db().await;
     let g = db

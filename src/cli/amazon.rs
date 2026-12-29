@@ -11,7 +11,7 @@ use lumen_tv::providers::amazon::link_amazon_account;
 use lumen_tv::providers::amazon::sync::{
     AmazonLibrary, sync_amazon_account, sync_amazon_lifecycle,
 };
-use lumen_tv::providers::google::sync::CachePurgeTarget;
+use lumen_tv::providers::sync::CachePurgeTarget;
 
 use super::args::AmazonCommand;
 use super::shared::{sync_accounts, unlink, with_db};

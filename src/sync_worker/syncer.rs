@@ -17,9 +17,9 @@ use crate::providers::google::GoogleAuthCache;
 use crate::providers::google::api::GoogleApi;
 use crate::providers::google::auth::GoogleAuth;
 use crate::providers::google::sync::{
-    CachePurgeTarget, GoogleLibrary, SyncReport, sync_account_lifecycle,
-    sync_account_with_cache_purge,
+    GoogleLibrary, sync_account_lifecycle, sync_account_with_cache_purge,
 };
+use crate::providers::sync::{CachePurgeTarget, SyncReport};
 
 /// Consumer-owned port for executing one account's sync (`rust-advanced-patterns` #15).
 #[async_trait]

@@ -8,6 +8,7 @@
 
 pub mod amazon;
 pub mod google;
+pub mod sync;
 
 use std::io;
 use std::pin::Pin;

@@ -18,7 +18,7 @@ use lumen_tv::db::accounts::Account;
 use lumen_tv::error::{AppError, AppResult};
 use lumen_tv::http::web::{AccountLinker, AdminAuth};
 use lumen_tv::http::{AppState, router};
-use lumen_tv::providers::google::sync::SyncReport;
+use lumen_tv::providers::sync::SyncReport;
 use lumen_tv::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
 use lumen_tv::sync_worker::AccountSyncer;
 use tokio::io::AsyncWrite;
