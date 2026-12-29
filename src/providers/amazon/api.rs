@@ -9,8 +9,10 @@
 //!   timeouts, and `429`/`502`/`503`/`504` retry with jittered exponential
 //!   backoff honoring `Retry-After` inside the overall deadline. Image GETs
 //!   only retry before any bytes are written to `out`.
-//! - `401`/`403` and unexpected `3xx` redirects (Amazon sign-in redirect on
-//!   expired cookies) map immediately to `NeedsRelink` without retrying.
+//! - On account-level endpoints, `401` and unexpected `3xx` redirects (Amazon
+//!   sign-in redirect on expired cookies) map immediately to `NeedsRelink`
+//!   without retrying. Per-image, only `401` does; a `403` or redirect for one
+//!   node is a per-item `Upstream` failure and never condemns the account (#41).
 
 use std::time::Duration;
 
@@ -24,7 +26,7 @@ use crate::providers::{FetchMeta, OriginError, validate_image_content_type};
 
 use super::auth::AmazonCookies;
 use super::http::{
-    Cancellable, SendError, format_http_error, read_capped_bytes, remaining_until,
+    AuthScope, Cancellable, SendError, format_http_error, read_capped_bytes, remaining_until,
     run_cancellable_timeout, send_with_retry,
 };
 use super::parse::{AmazonSearchPage, parse_search_response, validate_node_id};
@@ -122,6 +124,7 @@ impl AmazonApi {
         let deadline = Instant::now() + policy.overall_deadline;
         let resp = send_with_retry(
             "Amazon account verification",
+            AuthScope::Account,
             policy,
             deadline,
             cancel,
@@ -161,21 +164,28 @@ impl AmazonApi {
         let url = format!("{}/drive/v1/search", self.drive_base_url(cookies));
         let policy = self.search_retry_policy;
         let deadline = Instant::now() + policy.overall_deadline;
-        let resp = send_with_retry("Amazon search", policy, deadline, cancel, |remaining| {
-            self.get_authed(&url, cookies, "application/json")
-                .timeout(remaining)
-                .query(&[
-                    ("asset", "ALL"),
-                    ("filters", "type:(PHOTOS)"),
-                    ("tempLink", "false"),
-                    ("lowResThumbnail", "false"),
-                    ("resourceVersion", "V2"),
-                    ("ContentType", "JSON"),
-                    ("searchContext", "customer"),
-                    ("sort", r#"["contentProperties.contentDate DESC"]"#),
-                ])
-                .query(&[("limit", limit), ("offset", offset)])
-        })
+        let resp = send_with_retry(
+            "Amazon search",
+            AuthScope::Account,
+            policy,
+            deadline,
+            cancel,
+            |remaining| {
+                self.get_authed(&url, cookies, "application/json")
+                    .timeout(remaining)
+                    .query(&[
+                        ("asset", "ALL"),
+                        ("filters", "type:(PHOTOS)"),
+                        ("tempLink", "false"),
+                        ("lowResThumbnail", "false"),
+                        ("resourceVersion", "V2"),
+                        ("ContentType", "JSON"),
+                        ("searchContext", "customer"),
+                        ("sort", r#"["contentProperties.contentDate DESC"]"#),
+                    ])
+                    .query(&[("limit", limit), ("offset", offset)])
+            },
+        )
         .await
         .map_err(SendError::into_app_error)?;
 
@@ -222,6 +232,7 @@ impl AmazonApi {
 
         let mut resp = send_with_retry(
             "Amazon image fetch",
+            AuthScope::PerItem,
             policy,
             deadline,
             cancel,

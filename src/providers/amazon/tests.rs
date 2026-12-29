@@ -333,6 +333,31 @@ async fn search_retries_503_and_image_origin_streams_validates_and_marks_relink(
         .expect_err("svg rejected");
     assert!(matches!(err, OriginError::InvalidContentType(_)));
 
+    // 403 on a single image is a per-item upstream failure, not an account relink (#41).
+    Mock::given(method("GET"))
+        .and(path("/nodes/N_FORBIDDEN/content"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let mut forbidden_ref = media_ref.clone();
+    forbidden_ref.provider_key = "N_FORBIDDEN".to_string();
+    let err = origin
+        .fetch_image(
+            &forbidden_ref,
+            SizeBucket::P1080,
+            1024,
+            &mut Vec::new(),
+            &cancel,
+        )
+        .await
+        .expect_err("403 per-item");
+    assert!(
+        matches!(err, OriginError::Upstream(_)),
+        "unexpected: {err:?}"
+    );
+    let after_403 = db.get_account(acct.id).await.expect("get").expect("some");
+    assert_ne!(after_403.status, AccountStatus::NeedsRelink);
+
     // 401 marks account NeedsRelink
     Mock::given(method("GET"))
         .and(path("/nodes/N_AUTH/content"))
