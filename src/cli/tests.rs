@@ -182,3 +182,59 @@ fn pair_and_google_lifecycle_cli_subcommands_parse() {
         }
     ));
 }
+
+#[tokio::test]
+async fn unlink_rejects_account_of_other_provider() {
+    use lumen_tv::db::Db;
+    use lumen_tv::error::AppError;
+    use lumen_tv::providers::ProviderKind;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(&config_path, format!("data_dir = {data_dir:?}\n")).expect("write config");
+
+    let db_path = data_dir.join("lumen.db");
+    let db = Db::open(&db_path).await.expect("open db");
+    db.migrate().await.expect("migrate");
+    let insert = |provider: &'static str, email: &'static str| {
+        let db = &db;
+        async move {
+            sqlx::query("INSERT INTO accounts (provider, email, created_at) VALUES (?, ?, 0)")
+                .bind(provider)
+                .bind(email)
+                .execute(db.pool())
+                .await
+                .expect("insert account")
+                .last_insert_rowid()
+        }
+    };
+    let google_id = insert("google", "g@example.com").await;
+    let amazon_id = insert("amazon", "a@example.com").await;
+    db.close().await;
+
+    // Each provider's unlink must refuse the other provider's account.
+    assert!(matches!(
+        super::shared::unlink(&config_path, ProviderKind::Google, amazon_id).await,
+        Err(AppError::BadRequest(_))
+    ));
+    assert!(matches!(
+        super::shared::unlink(&config_path, ProviderKind::Amazon, google_id).await,
+        Err(AppError::BadRequest(_))
+    ));
+
+    let db = Db::open_existing(&db_path).await.expect("reopen db");
+    assert!(
+        db.get_account(google_id)
+            .await
+            .expect("get google")
+            .is_some()
+    );
+    assert!(
+        db.get_account(amazon_id)
+            .await
+            .expect("get amazon")
+            .is_some()
+    );
+    db.close().await;
+}

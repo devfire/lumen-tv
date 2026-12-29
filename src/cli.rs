@@ -9,6 +9,7 @@ mod healthcheck;
 mod init;
 mod pair;
 mod serve;
+mod shared;
 
 #[cfg(test)]
 mod tests;

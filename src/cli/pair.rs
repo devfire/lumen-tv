@@ -9,6 +9,7 @@ use lumen_tv::db::Db;
 use lumen_tv::error::AppError;
 
 use super::args::PairCommand;
+use super::shared::with_db;
 
 pub(super) async fn run(action: PairCommand, config_path: &Path) -> Result<(), AppError> {
     match action {
@@ -48,10 +49,7 @@ async fn approve(
     name: &str,
     account_ids: Vec<i64>,
 ) -> Result<(), AppError> {
-    let cfg = Config::load(config_path)?;
-    let db = Db::open_existing(&cfg.db_path()).await?;
-    let res: Result<(), AppError> = async {
-        db.migrate().await?;
+    with_db(config_path, async |_cfg, db| {
         let accounts = db.list_accounts().await?;
         let target_accounts = if account_ids.is_empty() {
             accounts.into_iter().map(|a| a.id).collect()
@@ -69,10 +67,8 @@ async fn approve(
             device.name, device.id, linked_accounts
         );
         Ok(())
-    }
-    .await;
-    db.close().await;
-    res
+    })
+    .await
 }
 
 async fn list(config_path: &Path) -> Result<(), AppError> {
@@ -106,19 +102,14 @@ async fn list(config_path: &Path) -> Result<(), AppError> {
 }
 
 async fn revoke(config_path: &Path, device_id: i64) -> Result<(), AppError> {
-    let cfg = Config::load(config_path)?;
-    let db = Db::open_existing(&cfg.db_path()).await?;
-    let res: Result<(), AppError> = async {
-        db.migrate().await?;
+    with_db(config_path, async |_cfg, db| {
         if !db.revoke_device(device_id).await? {
             return Err(AppError::NotFound);
         }
         println!("revoked device id {device_id}");
         Ok(())
-    }
-    .await;
-    db.close().await;
-    res
+    })
+    .await
 }
 
 async fn set_accounts(
@@ -132,10 +123,7 @@ async fn set_accounts(
             "pass at least one --account-id <ID>, or --clear to unlink all accounts".to_string(),
         ));
     }
-    let cfg = Config::load(config_path)?;
-    let db = Db::open_existing(&cfg.db_path()).await?;
-    let res: Result<(), AppError> = async {
-        db.migrate().await?;
+    with_db(config_path, async |_cfg, db| {
         let accounts = db.list_accounts().await?;
         let valid_ids: HashSet<i64> = accounts.iter().map(|a| a.id).collect();
         validate_account_ids(&valid_ids, &account_ids)?;
@@ -144,8 +132,6 @@ async fn set_accounts(
         let linked_accounts = db.device_accounts(device_id).await?.len();
         println!("updated device id {device_id} (linked_accounts={linked_accounts})");
         Ok(())
-    }
-    .await;
-    db.close().await;
-    res
+    })
+    .await
 }
