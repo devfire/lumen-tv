@@ -181,18 +181,23 @@ impl AdminSession {
 
 impl AdminAuth {
     /// Derive a domain-separated session signing key from `master_key` and
-    /// `password` so rotating `LUMEN_ADMIN_PASSWORD` invalidates all prior
-    /// sessions immediately.
-    pub fn from_master_key(master_key: &MasterKey, password: SecretText) -> Self {
+    /// `password`, mixed with a fresh random per-process salt, so rotating
+    /// `LUMEN_ADMIN_PASSWORD` invalidates all prior sessions immediately and
+    /// a server restart invalidates every session issued before it — in
+    /// particular a session revoked before the restart cannot be resurrected
+    /// by it (revocations are held only in memory). The salt is not stored:
+    /// it is folded into `signing_key` and dropped.
+    pub fn from_master_key(master_key: &MasterKey, password: SecretText) -> AppResult<Self> {
         let pw_hash = sha256_hex(password.expose().as_bytes());
-        let context = format!("lumen-tv:admin-session:v1|{pw_hash}");
+        let salt = random_token(32)?;
+        let context = format!("lumen-tv:admin-session:v2|{pw_hash}|{}", salt.expose());
         let signing_key = master_key.derive_hmac_key(context.as_bytes());
-        Self {
+        Ok(Self {
             password,
             signing_key: Arc::new(signing_key),
             session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
             revocations: Arc::new(Mutex::new(RevocationState::default())),
-        }
+        })
     }
 
     pub fn with_session_ttl(mut self, ttl_secs: u64) -> Self {

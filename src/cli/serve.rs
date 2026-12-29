@@ -100,7 +100,7 @@ pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
             .with_auth_cache(auth_cache)
             .with_video_origin(google_video_origin);
         if let Some(admin_pw) = cfg.admin_password().cloned() {
-            state = state.with_admin_auth(AdminAuth::from_master_key(&key, admin_pw));
+            state = state.with_admin_auth(AdminAuth::from_master_key(&key, admin_pw)?);
         } else {
             tracing::warn!(
                 "LUMEN_ADMIN_PASSWORD is not set; admin web UI is disabled (fail-closed)"

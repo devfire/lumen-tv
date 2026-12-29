@@ -20,6 +20,7 @@ use super::*;
 fn session_cookie_sign_verify_expiry_tamper_and_password_rotation() {
     let master = MasterKey::generate().expect("master");
     let auth = AdminAuth::from_master_key(&master, SecretText::new("super-secret-pw"))
+        .expect("auth")
         .with_session_ttl(3600);
 
     let now = 1_700_000_000;
@@ -44,7 +45,8 @@ fn session_cookie_sign_verify_expiry_tamper_and_password_rotation() {
     assert!(auth.verify_session(&tampered, now + 10).is_none());
 
     // Rotating admin password invalidates all prior sessions.
-    let rotated = AdminAuth::from_master_key(&master, SecretText::new("new-password"));
+    let rotated =
+        AdminAuth::from_master_key(&master, SecretText::new("new-password")).expect("auth");
     assert!(
         rotated
             .verify_session(issued.cookie_value.expose(), now + 10)
@@ -119,8 +121,9 @@ fn login_rate_limiter_locks_and_recovers_after_window() {
 #[test]
 fn session_revocation_invalidates_cookie_and_epoch_fallback_bounds_memory() {
     let master = MasterKey::generate().expect("master");
-    let auth =
-        AdminAuth::from_master_key(&master, SecretText::new("pw-revoke")).with_session_ttl(3600);
+    let auth = AdminAuth::from_master_key(&master, SecretText::new("pw-revoke"))
+        .expect("auth")
+        .with_session_ttl(3600);
     let now = 1_700_000_000;
 
     let s1 = auth.issue_session(now).expect("s1");
@@ -176,6 +179,31 @@ fn session_revocation_invalidates_cookie_and_epoch_fallback_bounds_memory() {
     assert!(
         auth.verify_session(fresh.cookie_value.expose(), now + 2001)
             .is_some()
+    );
+}
+
+#[test]
+fn revoked_session_stays_revoked_after_restart() {
+    let master = MasterKey::generate().expect("master");
+    let auth = AdminAuth::from_master_key(&master, SecretText::new("pw-restart"))
+        .expect("auth")
+        .with_session_ttl(3600);
+    let now = 1_700_000_000;
+    let issued = auth.issue_session(now).expect("issue");
+    let verified = auth
+        .verify_session(issued.cookie_value.expose(), now + 10)
+        .expect("valid before logout");
+    auth.revoke_session(&verified, now + 10).expect("revoke");
+
+    // A restart rebuilds AdminAuth from the same master key and password;
+    // the revoked cookie must not become valid again.
+    let restarted = AdminAuth::from_master_key(&master, SecretText::new("pw-restart"))
+        .expect("auth")
+        .with_session_ttl(3600);
+    assert!(
+        restarted
+            .verify_session(issued.cookie_value.expose(), now + 11)
+            .is_none()
     );
 }
 

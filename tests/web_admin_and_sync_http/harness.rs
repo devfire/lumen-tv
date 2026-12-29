@@ -169,7 +169,9 @@ pub(crate) async fn make_state(
     let mut state = AppState::new(db, cache);
     if let Some(pw) = admin_password {
         state = state.with_admin_auth(
-            AdminAuth::from_master_key(&key, SecretText::new(pw)).with_session_ttl(3600),
+            AdminAuth::from_master_key(&key, SecretText::new(pw))
+                .expect("auth")
+                .with_session_ttl(3600),
         );
     }
     (state, clock, key, dir)
