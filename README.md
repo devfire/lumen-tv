@@ -41,17 +41,22 @@ LUMEN_SECRET_KEY=<paste output of openssl rand -base64 32>
 LUMEN_ADMIN_PASSWORD=<choose a strong household admin password>
 ```
 
-> **Alternative (key file instead of `LUMEN_SECRET_KEY`)**: If you prefer storing the master key in `/data/secret.key` (mode `0600`) inside the data volume instead of in `.env`, leave `LUMEN_SECRET_KEY` empty and initialize the volume once before starting:
->
-> ```sh
-> docker compose run --rm lumen init
-> ```
+> **Alternative (key file instead of `LUMEN_SECRET_KEY`)**: If you prefer storing the master key in `/data/secret.key` (mode `0600`) inside the data volume instead of in `.env`, leave `LUMEN_SECRET_KEY` empty; the `init` step below creates it.
 
-### 2. Build and start
+### 2. Initialize and start
+
+`lumen serve` fails closed until the data volume is initialized, so run
+`init` once first (idempotent — safe to re-run). It creates the default
+`config.toml`, the master key file (if `LUMEN_SECRET_KEY` is unset), and the
+migrated database:
 
 ```sh
-docker compose up -d --build
+docker compose run --rm lumen init
+docker compose up -d
 ```
+
+This pulls the released image (`ghcr.io/devfire/lumen-tv:1.0.0`). To build
+from source instead, run `docker compose up -d --build`.
 
 Verify the server is healthy:
 
@@ -325,6 +330,36 @@ Errors use the stable JSON envelope `{"error": {"code": "...", "message": "..."}
 
 ---
 
+## Versioning & stability
+
+Lumen TV follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Within a major version (all `1.x` releases), these surfaces are stable and
+will not break:
+
+- The TV HTTP API under `/v1` (`/v1/me`, `/v1/slideshow/*`, `/v1/albums`,
+  `/v1/media/*`, `/v1/pair*`), including the `{"error": {"code", "message"}}`
+  error envelope.
+- The `lumen` CLI commands and flags documented in the CLI reference.
+- `config.toml` keys and `LUMEN_*` environment variables (unknown TOML keys
+  stay rejected).
+- Existing databases: migrations are append-only and upgrade in place on
+  startup. A `1.x` server always opens a database written by an earlier `1.x`
+  release.
+
+Explicitly **not** covered, and able to break in any release (including
+patches):
+
+- Upstream provider behaviour. Google Photos uses an unofficial mobile API
+  and Amazon Photos uses browser session cookies; either provider can change
+  endpoints or invalidate credentials at any time, forcing a re-link.
+- Admin web UI page layout and non-`/v1` admin routes.
+- Log output format and wording.
+
+Breaking changes to a stable surface require a new major version (`2.0.0`).
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
+
+---
+
 ## Local Development
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map and design rules.
@@ -348,3 +383,7 @@ cargo clippy --all-targets
 ## Attribution
 
 See [NOTICE](NOTICE) for third-party MIT attributions (`gotohp` and `google_photos_mobile_client` / `gpmc` by xob0t).
+
+## License
+
+Lumen TV is released under the [MIT License](LICENSE).

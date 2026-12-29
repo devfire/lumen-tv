@@ -7,7 +7,7 @@ use lumen_tv::crypto::SecretText;
 use lumen_tv::db::devices::DEFAULT_DEVICE_NAME;
 
 #[derive(Parser)]
-#[command(name = "lumen", about = "Lumen TV photo slideshow backend")]
+#[command(name = "lumen", version, about = "Lumen TV photo slideshow backend")]
 pub(super) struct Cli {
     /// Path to the TOML config file.
     #[arg(long, global = true, env = "LUMEN_CONFIG")]

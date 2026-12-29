@@ -7,6 +7,7 @@
 
 services:
   lumen:
+    image: ghcr.io/devfire/lumen-tv:1.0.0
     build:
       context: .
       dockerfile: Dockerfile
