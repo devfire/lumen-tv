@@ -267,14 +267,17 @@ async fn google_video_streams_highest_available_tier_with_range_and_auth_strippi
     .with_retry_policy(RetryPolicy::default());
 
     let video_origin = Arc::new(GoogleVideoOrigin::with_auth_cache(auth_cache, api));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         Arc::new(StaticPosterOrigin(b"JPEG-POSTER".to_vec())),
         dir.path().to_path_buf(),
         CacheConfig::default(),
         clock,
-    );
-    let state = AppState::new(db.clone(), cache).with_video_origin(video_origin);
+    )
+    .expect("cache lock");
+    let state = AppState::builder(db.clone(), cache)
+        .with_video_origin(video_origin)
+        .build();
 
     // 1. Slideshow peek includes Google photo + Google video, excludes Amazon video & trashed video.
     let resp = router(state.clone())

@@ -12,13 +12,14 @@ async fn miss_then_hit_serves_from_disk_with_one_origin_call() {
         bytes: b"jpeg-payload-1".to_vec(),
         content_type: "image/jpeg".to_string(),
     }]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db,
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock.clone(),
-    );
+    )
+    .expect("cache lock");
     let item = media(acct, "MK1");
 
     let hit1 = cache
@@ -56,13 +57,14 @@ async fn ttl_expiry_refetches_fresh_object() {
             content_type: "image/webp".to_string(),
         },
     ]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db,
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock.clone(),
-    );
+    )
+    .expect("cache lock");
     let item = media(acct, "MK_TTL");
 
     let h1 = cache
@@ -111,13 +113,14 @@ async fn etag_tracks_representation_bytes_and_content_type_across_hit_refresh_an
         // Transient origin error inside grace -> STALE preserves v2/webp ETag.
         ScriptedResponse::Error(OriginError::Upstream("503".into())),
     ]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock.clone(),
-    );
+    )
+    .expect("cache lock");
     let item = media(acct, "MK_ETAG");
 
     let h1 = cache
@@ -198,13 +201,14 @@ async fn grace_serves_stale_on_origin_error_and_stops_after_grace_expires() {
         ScriptedResponse::Error(OriginError::Upstream("503 down".into())),
         ScriptedResponse::Error(OriginError::Upstream("still down".into())),
     ]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db,
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock.clone(),
-    );
+    )
+    .expect("cache lock");
     let item = media(acct, "MK_GRACE");
 
     cache
@@ -258,13 +262,14 @@ async fn failed_partial_oversize_and_bad_content_type_are_never_cached() {
             content_type: "image/jpeg".to_string(),
         },
     ]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         origin,
         dir.path().to_path_buf(),
         test_config(),
         clock,
-    );
+    )
+    .expect("cache lock");
 
     for (i, key) in ["PARTIAL", "OVERSIZE", "SVG", "HTML", "EMPTY"]
         .iter()
@@ -300,13 +305,14 @@ async fn negative_cache_suppresses_repeated_404_until_neg_ttl() {
             content_type: "image/jpeg".to_string(),
         },
     ]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db,
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock.clone(),
-    );
+    )
+    .expect("cache lock");
     let item = media(acct, "MK_404");
 
     assert!(matches!(
@@ -372,13 +378,14 @@ async fn permanent_origin_rejections_are_negatively_cached_until_neg_ttl() {
             content_type: "image/jpeg".to_string(),
         },
     ]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock.clone(),
-    );
+    )
+    .expect("cache lock");
 
     let cases = [
         ("TOO_LARGE_ERR", NegativeKind::TooLarge),
@@ -457,13 +464,14 @@ async fn content_addressed_refresh_uses_distinct_path_and_cleans_up_superseded_f
             content_type: "image/webp".to_string(),
         },
     ]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         origin,
         dir.path().to_path_buf(),
         test_config(),
         clock.clone(),
-    );
+    )
+    .expect("cache lock");
     let item = media(acct, "MK_CA");
 
     let h1 = cache

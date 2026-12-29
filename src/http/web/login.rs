@@ -89,7 +89,6 @@ pub(super) async fn post_login(
         .as_ref()
         .is_some_and(|candidate| admin_auth.verify_password(candidate));
     if !valid {
-        attempt.record_failure();
         tracing::warn!(%peer_ip, "admin login rejected: invalid password");
         return Ok(render_html(
             StatusCode::UNAUTHORIZED,

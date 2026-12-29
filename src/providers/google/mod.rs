@@ -9,9 +9,9 @@
 
 pub mod api;
 pub mod auth;
-pub mod parse;
+pub(crate) mod parse;
 pub mod sync;
-pub mod wire;
+pub(crate) mod wire;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -33,7 +33,7 @@ use crate::providers::{
 
 use self::api::{GoogleApi, SignedVideoUrl, VideoStreamAttempt};
 use self::auth::{AccountAuth, AuthError, GoogleAuth, generate_android_id};
-use self::sync::AccountCredentials;
+use self::sync::{AccountCredentials, decode_credentials};
 
 fn map_exchange_error(err: AuthError) -> AppError {
     match err {
@@ -105,7 +105,10 @@ struct CachedAccountAuth {
     /// the cached bearer provider and stale `NeedsRelink` errors cannot
     /// clobber a fresher relink.
     secret_generation: i64,
-    /// Fingerprint of the encrypted master token blob as defense-in-depth.
+    /// Fingerprint of the encrypted master token blob. The generation alone is
+    /// not enough: SQLite can reuse the id of an unlinked account (also from
+    /// the CLI, behind a running server) and the new row restarts at the same
+    /// generation.
     secret_fingerprint: String,
     auth: Arc<AccountAuth>,
 }
@@ -163,54 +166,52 @@ impl GoogleAuthCache {
     }
 
     /// Return a cached [`AccountAuth`] for `account_id` matching `creds`, or
-    /// construct and cache one if absent or superseded by a newer generation.
+    /// construct and cache one if absent or superseded.
     pub fn get_or_insert_with_credentials(
         &self,
         account_id: i64,
         creds: AccountCredentials,
     ) -> AppResult<Arc<AccountAuth>> {
         let secret_generation = creds.secret_generation;
-        let fingerprint = creds.secret_fingerprint;
+        let fingerprint = creds.secret_fingerprint.clone();
+        self.get_or_insert_with(account_id, secret_generation, fingerprint, || Ok(creds))
+    }
 
-        {
-            let map = self
-                .accounts
-                .lock()
-                .map_err(|_| AppError::Internal("account auth cache lock poisoned".to_string()))?;
-            if let Some(cached) = map.get(&account_id)
-                && cached.secret_generation == secret_generation
-                && cached.secret_fingerprint == fingerprint
-            {
-                return Ok(Arc::clone(&cached.auth));
-            }
-        }
-
-        let fresh = Arc::new(AccountAuth::new(
-            self.auth.clone(),
-            creds.email,
-            creds.master_token,
-            creds.android_id,
-        ));
-
+    /// The single cache lookup. `load` runs only on a miss, under the lock so
+    /// concurrent callers share one provider; it must stay synchronous.
+    fn get_or_insert_with(
+        &self,
+        account_id: i64,
+        secret_generation: i64,
+        secret_fingerprint: String,
+        load: impl FnOnce() -> AppResult<AccountCredentials>,
+    ) -> AppResult<Arc<AccountAuth>> {
         let mut map = self
             .accounts
             .lock()
             .map_err(|_| AppError::Internal("account auth cache lock poisoned".to_string()))?;
         if let Some(cached) = map.get(&account_id)
             && cached.secret_generation == secret_generation
-            && cached.secret_fingerprint == fingerprint
+            && cached.secret_fingerprint == secret_fingerprint
         {
             return Ok(Arc::clone(&cached.auth));
         }
+        let creds = load()?;
+        let auth = Arc::new(AccountAuth::new(
+            self.auth.clone(),
+            creds.email,
+            creds.master_token,
+            creds.android_id,
+        ));
         map.insert(
             account_id,
             CachedAccountAuth {
                 secret_generation,
-                secret_fingerprint: fingerprint,
-                auth: Arc::clone(&fresh),
+                secret_fingerprint,
+                auth: Arc::clone(&auth),
             },
         );
-        Ok(fresh)
+        Ok(auth)
     }
 
     /// Load an active account from SQLite (rejecting missing or `NeedsRelink`
@@ -240,44 +241,10 @@ impl GoogleAuthCache {
         };
         let fingerprint = sha256_hex(secret_blob);
 
-        // Short critical section: never hold std::sync::Mutex across .await.
-        {
-            let map = self.accounts.lock().map_err(|_| {
-                OriginError::Upstream("account auth cache lock poisoned".to_string())
-            })?;
-            if let Some(cached) = map.get(&account_id)
-                && cached.secret_generation == secret_generation
-                && cached.secret_fingerprint == fingerprint
-            {
-                return Ok((Arc::clone(&cached.auth), secret_generation));
-            }
-        }
-
-        let email = account
-            .email
-            .clone()
-            .filter(|e| !e.is_empty())
-            .ok_or_else(|| OriginError::Upstream("stored account has no email".to_string()))?;
-        let android_id = account
-            .android_id
-            .clone()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| OriginError::Upstream("stored account has no android_id".to_string()))?;
-        let master = account
-            .master_token(&self.master_key)
-            .map_err(|e| OriginError::Upstream(format!("failed decrypting account secret: {e}")))?;
-
         let auth = self
-            .get_or_insert_with_credentials(
-                account_id,
-                AccountCredentials {
-                    email,
-                    master_token: master,
-                    android_id,
-                    secret_generation,
-                    secret_fingerprint: fingerprint,
-                },
-            )
+            .get_or_insert_with(account_id, secret_generation, fingerprint, || {
+                decode_credentials(&account, &self.master_key)
+            })
             .map_err(|e| OriginError::Upstream(e.to_string()))?;
         Ok((auth, secret_generation))
     }
@@ -1184,12 +1151,13 @@ mod tests {
         }
 
         let tmp_dir = TempCacheDir::new();
-        let cache = PassThroughCache::new(
+        let cache = PassThroughCache::try_new(
             db.clone(),
             origin,
             tmp_dir.0.clone(),
             CacheConfig::default(),
-        );
+        )
+        .expect("cache lock");
 
         let media = MediaRef {
             media_id: 1,

@@ -76,7 +76,7 @@ pub(super) struct Inner {
     /// Exclusive advisory lock on `<cache_dir>/.lumen-cache.lock`, held for the
     /// lifetime of this cache so neither a second `lumen serve` nor offline
     /// `lumen cache gc` can race on the same cache directory.
-    pub(super) _dir_lock: Option<CacheLock>,
+    pub(super) _dir_lock: CacheLock,
 }
 
 impl Inner {

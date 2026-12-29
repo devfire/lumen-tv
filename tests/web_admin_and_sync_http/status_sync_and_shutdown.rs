@@ -14,15 +14,15 @@ use tokio::sync::Notify;
 use tower::ServiceExt;
 
 use crate::harness::{
-    RecordingSyncer, body_string, form_post, login_and_get_cookie_and_csrf, make_state,
+    RecordingSyncer, body_string, form_post, login_and_get_cookie_and_csrf, make_builder,
 };
 
 #[tokio::test]
 async fn status_page_escapes_stored_xss_ignores_unknown_flash_and_triggers_sync() {
-    let (state, clock, key, _dir) = make_state("xss-sync", Some("pw-xss")).await;
+    let (builder, clock, key, _dir) = make_builder("xss-sync", Some("pw-xss")).await;
     let xss_payload = "<script>alert(1)</script>";
-    let acct = state
-        .db
+    let acct = builder
+        .db()
         .upsert_google_account(
             &key,
             "user@example.com",
@@ -31,13 +31,13 @@ async fn status_page_escapes_stored_xss_ignores_unknown_flash_and_triggers_sync(
         )
         .await
         .expect("acct");
-    state
-        .db
+    builder
+        .db()
         .set_sync_error(acct.id, &format!("boom {xss_payload}"))
         .await
         .expect("set error");
-    state
-        .db
+    builder
+        .db()
         .create_device_direct(&format!("TV {xss_payload}"), &[acct.id], clock.now_ms())
         .await
         .expect("device");
@@ -45,12 +45,12 @@ async fn status_page_escapes_stored_xss_ignores_unknown_flash_and_triggers_sync(
     let gate = Arc::new(Notify::new());
     let syncer = Arc::new(RecordingSyncer::gated(gate.clone()));
     let worker = SyncWorker::with_jitter(
-        state.db.clone(),
+        builder.db().clone(),
         syncer.clone(),
         Duration::from_secs(600),
         Arc::new(FixedJitter(Duration::ZERO)),
     );
-    let state = state.with_sync_worker(worker.clone());
+    let state = builder.with_sync_worker(worker.clone()).build();
 
     let (cookie, csrf) = login_and_get_cookie_and_csrf(&state, "pw-xss").await;
 
@@ -118,9 +118,9 @@ async fn status_page_escapes_stored_xss_ignores_unknown_flash_and_triggers_sync(
 
 #[tokio::test]
 async fn post_sync_full_mode_transitions_account_to_needs_resync_and_rejects_invalid_mode() {
-    let (mut state, _clock, key, _dir) = make_state("web-full-resync", Some("pw-resync")).await;
-    let account_id = state
-        .db
+    let (builder, _clock, key, _dir) = make_builder("web-full-resync", Some("pw-resync")).await;
+    let account_id = builder
+        .db()
         .upsert_google_account(
             &key,
             "resync@example.com",
@@ -130,9 +130,13 @@ async fn post_sync_full_mode_transitions_account_to_needs_resync_and_rejects_inv
         .await
         .expect("seed account")
         .id;
-    let initial = state.db.load_sync_cursor(account_id).await.expect("cursor");
-    state
-        .db
+    let initial = builder
+        .db()
+        .load_sync_cursor(account_id)
+        .await
+        .expect("cursor");
+    builder
+        .db()
         .apply_sync_page(
             account_id,
             &initial,
@@ -151,8 +155,8 @@ async fn post_sync_full_mode_transitions_account_to_needs_resync_and_rejects_inv
 
     let gate = Arc::new(tokio::sync::Notify::new());
     let syncer = Arc::new(RecordingSyncer::gated(Arc::clone(&gate)));
-    let worker = SyncWorker::new(state.db.clone(), syncer, Duration::from_secs(3600));
-    state = state.with_sync_worker(worker.clone());
+    let worker = SyncWorker::new(builder.db().clone(), syncer, Duration::from_secs(3600));
+    let state = builder.with_sync_worker(worker.clone()).build();
 
     let (cookie, csrf) = login_and_get_cookie_and_csrf(&state, "pw-resync").await;
 
@@ -167,7 +171,12 @@ async fn post_sync_full_mode_transitions_account_to_needs_resync_and_rejects_inv
         .expect("bad mode");
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
-        state.db.load_sync_state(account_id).await.expect("state"),
+        state
+            .db
+            .load_sync_cursor(account_id)
+            .await
+            .expect("state")
+            .state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: None,
@@ -186,7 +195,12 @@ async fn post_sync_full_mode_transitions_account_to_needs_resync_and_rejects_inv
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(resp.headers()[LOCATION], "/?msg=resync_started");
     assert_eq!(
-        state.db.load_sync_state(account_id).await.expect("state"),
+        state
+            .db
+            .load_sync_cursor(account_id)
+            .await
+            .expect("state")
+            .state,
         SyncState::NeedsResync
     );
 
@@ -198,9 +212,9 @@ async fn post_sync_full_mode_transitions_account_to_needs_resync_and_rejects_inv
 
 #[tokio::test]
 async fn serve_graceful_shutdown_flips_readiness_and_drains_sync_worker() {
-    let (state, _clock, key, _dir) = make_state("serve-drain", Some("pw-drain")).await;
-    let acct = state
-        .db
+    let (builder, _clock, key, _dir) = make_builder("serve-drain", Some("pw-drain")).await;
+    let acct = builder
+        .db()
         .upsert_google_account(
             &key,
             "drain@example.com",
@@ -213,13 +227,13 @@ async fn serve_graceful_shutdown_flips_readiness_and_drains_sync_worker() {
     let gate = Arc::new(Notify::new());
     let syncer = Arc::new(RecordingSyncer::gated(gate.clone()));
     let worker = SyncWorker::with_jitter(
-        state.db.clone(),
+        builder.db().clone(),
         syncer.clone(),
         Duration::from_secs(600),
         Arc::new(FixedJitter(Duration::ZERO)),
     );
     worker.start_periodic();
-    let state = state.with_sync_worker(worker.clone());
+    let state = builder.with_sync_worker(worker.clone()).build();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -279,8 +293,10 @@ async fn serve_graceful_shutdown_flips_readiness_and_drains_sync_worker() {
 
 #[tokio::test]
 async fn serve_populates_connect_info_for_per_ip_rate_limiting() {
-    let (state, _clock, _key, _dir) = make_state("serve-connect-info", Some("pw-tcp")).await;
-    let state = state.with_admin_login_limiter(AdminLoginRateLimiter::with_limits(2, 10, 60_000));
+    let (builder, _clock, _key, _dir) = make_builder("serve-connect-info", Some("pw-tcp")).await;
+    let state = builder
+        .with_admin_login_limiter(AdminLoginRateLimiter::with_limits(2, 10, 60_000))
+        .build();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

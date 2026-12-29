@@ -5,17 +5,16 @@
 //! `/v1/slideshow/*`, `/v1/media/{id}/image`), and the household admin web UI
 //! (`/`, `/login`, `/logout`, `/link`, `/pair`, `/sync`).
 
-pub mod pair;
-pub mod rate_limit;
-pub mod transfer_log;
-pub mod tv;
+pub(crate) mod pair;
+pub(crate) mod rate_limit;
+pub(crate) mod transfer_log;
+pub(crate) mod tv;
 pub mod web;
 
 use std::convert::Infallible;
 use std::future::{Future, IntoFuture};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
@@ -67,7 +66,6 @@ pub struct AppStateInner {
     pub auth_cache: Option<Arc<GoogleAuthCache>>,
     pub video_origin: Option<Arc<dyn VideoOrigin>>,
     pub transfer_log: ImageTransferLog,
-    draining: Arc<AtomicBool>,
     shutdown: CancellationToken,
 }
 
@@ -78,11 +76,19 @@ impl std::ops::Deref for AppState {
     }
 }
 
+/// Composition-root configuration for [`AppState`]. [`Self::build`] consumes
+/// it, so a shared state can never be reconfigured.
+#[derive(Clone)]
+#[must_use = "call build() to obtain the AppState"]
+pub struct AppStateBuilder {
+    inner: AppStateInner,
+}
+
 impl AppState {
-    pub fn new(db: Db, cache: PassThroughCache) -> Self {
+    pub fn builder(db: Db, cache: PassThroughCache) -> AppStateBuilder {
         let clock = cache.clock();
-        Self {
-            inner: Arc::new(AppStateInner {
+        AppStateBuilder {
+            inner: AppStateInner {
                 db,
                 cache,
                 clock,
@@ -94,52 +100,52 @@ impl AppState {
                 auth_cache: None,
                 video_origin: None,
                 transfer_log: ImageTransferLog::default(),
-                draining: Arc::new(AtomicBool::new(false)),
                 shutdown: CancellationToken::new(),
-            }),
+            },
         }
     }
+}
 
-    fn with_mut(mut self, f: impl FnOnce(&mut AppStateInner)) -> Self {
-        // Builders normally run at the composition root before sharing;
-        // if the state was already cloned, fall back to cloning the inner
-        // (builder-time only, never on the request path).
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            f(inner);
-        } else {
-            let mut cloned = (*self.inner).clone();
-            f(&mut cloned);
-            self.inner = Arc::new(cloned);
-        }
+impl AppStateBuilder {
+    /// Database handle, for wiring collaborators that are added to this builder.
+    pub fn db(&self) -> &Db {
+        &self.inner.db
+    }
+
+    pub fn with_admin_auth(mut self, admin_auth: AdminAuth) -> Self {
+        self.inner.admin_auth = Some(admin_auth);
         self
     }
 
-    pub fn with_pair_limiter(self, limiter: PairingRateLimiter) -> Self {
-        self.with_mut(|i| i.pair_limiter = limiter)
+    pub fn with_admin_login_limiter(mut self, limiter: AdminLoginRateLimiter) -> Self {
+        self.inner.admin_login_limiter = limiter;
+        self
     }
 
-    pub fn with_admin_auth(self, admin_auth: AdminAuth) -> Self {
-        self.with_mut(|i| i.admin_auth = Some(admin_auth))
+    pub fn with_sync_worker(mut self, worker: SyncWorker) -> Self {
+        self.inner.sync_worker = Some(worker);
+        self
     }
 
-    pub fn with_admin_login_limiter(self, limiter: AdminLoginRateLimiter) -> Self {
-        self.with_mut(|i| i.admin_login_limiter = limiter)
+    pub fn with_account_linker(mut self, linker: Arc<dyn AccountLinker>) -> Self {
+        self.inner.account_linker = Some(linker);
+        self
     }
 
-    pub fn with_sync_worker(self, worker: SyncWorker) -> Self {
-        self.with_mut(|i| i.sync_worker = Some(worker))
+    pub fn with_auth_cache(mut self, auth_cache: Arc<GoogleAuthCache>) -> Self {
+        self.inner.auth_cache = Some(auth_cache);
+        self
     }
 
-    pub fn with_account_linker(self, linker: Arc<dyn AccountLinker>) -> Self {
-        self.with_mut(|i| i.account_linker = Some(linker))
+    pub fn with_video_origin(mut self, origin: Arc<dyn VideoOrigin>) -> Self {
+        self.inner.video_origin = Some(origin);
+        self
     }
 
-    pub fn with_auth_cache(self, auth_cache: Arc<GoogleAuthCache>) -> Self {
-        self.with_mut(|i| i.auth_cache = Some(auth_cache))
-    }
-
-    pub fn with_video_origin(self, origin: Arc<dyn VideoOrigin>) -> Self {
-        self.with_mut(|i| i.video_origin = Some(origin))
+    pub fn build(self) -> AppState {
+        AppState {
+            inner: Arc::new(self.inner),
+        }
     }
 }
 
@@ -147,25 +153,23 @@ impl AppStateInner {
     /// Flip readiness to failing and signal background cache + sync workers to
     /// stop accepting new work before draining in-flight tasks on shutdown
     /// (`rust-resilient-services` #8).
-    pub fn set_draining(&self, draining: bool) {
-        self.draining.store(draining, Ordering::SeqCst);
-        if draining {
-            self.shutdown.cancel();
-            self.cache.begin_shutdown();
-            if let Some(worker) = &self.sync_worker {
-                worker.begin_shutdown();
-            }
+    pub fn begin_drain(&self) {
+        self.shutdown.cancel();
+        self.cache.begin_shutdown();
+        if let Some(worker) = &self.sync_worker {
+            worker.begin_shutdown();
         }
     }
 
     pub fn is_draining(&self) -> bool {
-        self.draining.load(Ordering::SeqCst)
+        self.shutdown.is_cancelled()
     }
 
-    /// Server-level token cancelled by [`Self::set_draining`]; passed to
-    /// video streams so in-flight responses terminate promptly on drain.
+    /// Child of the server-level token cancelled by [`Self::begin_drain`];
+    /// passed to video streams so in-flight responses terminate promptly on
+    /// drain. Cancelling the child does not drain the server.
     pub fn shutdown_token(&self) -> CancellationToken {
-        self.shutdown.clone()
+        self.shutdown.child_token()
     }
 }
 
@@ -492,14 +496,14 @@ where
         tokio::select! {
             res = &mut server_fut => {
                 http_result = Some(res);
-                state.set_draining(true);
+                state.begin_drain();
             }
             () = &mut shutdown => {
                 tracing::info!(
                     drain_timeout_secs = drain_timeout.as_secs(),
                     "shutdown signal received; flipping readiness and draining"
                 );
-                state.set_draining(true);
+                state.begin_drain();
                 http_shutdown.cancel();
             }
         }

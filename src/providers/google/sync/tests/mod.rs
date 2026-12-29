@@ -10,13 +10,31 @@ use crate::db::accounts::AccountStatus;
 use crate::db::sync::{SyncCursor, SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
 use crate::providers::google::parse::{LibraryPage, MediaItem, MediaKind};
+use crate::providers::sync::SyncReport;
 
-use super::LibrarySource;
+use super::{LibrarySource, sync_account_with_cache_purge};
 
 mod delta;
 mod init;
 mod lifecycle;
 mod recovery;
+
+async fn sync_account(
+    db: &Db,
+    source: &dyn LibrarySource,
+    account_id: i64,
+) -> AppResult<SyncReport> {
+    sync_account_with_cancel(db, source, account_id, &CancellationToken::new()).await
+}
+
+async fn sync_account_with_cancel(
+    db: &Db,
+    source: &dyn LibrarySource,
+    account_id: i64,
+    cancel: &CancellationToken,
+) -> AppResult<SyncReport> {
+    sync_account_with_cache_purge(db, source, account_id, cancel, None).await
+}
 
 #[derive(Default)]
 pub(super) struct FakeSource {

@@ -5,9 +5,10 @@ use crate::db::sync::{DeltaCycle, SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
 use crate::providers::google::parse::{CollectionItem, LibraryPage};
 
+use super::super::LibrarySource;
 use super::super::engine::MAX_PAGES_PER_RUN;
-use super::super::{LibrarySource, sync_account, sync_account_with_cancel};
 use super::{FakeSource, item, item_count, item_keys, page, seed_ready, test_db};
+use super::{sync_account, sync_account_with_cancel};
 
 #[tokio::test]
 async fn delta_unchanged_sync_token_with_trigger_aborts() {
@@ -33,7 +34,7 @@ async fn delta_applies_items_and_deletions() {
     assert_eq!(report.deletions, 1);
     assert_eq!(item_count(&db, id).await, 1);
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S2".to_string(),
             cycle: None,
@@ -67,7 +68,7 @@ async fn crash_mid_delta_resumes_from_committed_page_without_replaying() {
     assert!(sync_account(&db, &fake1, id).await.is_err());
     // Sync token stays at S1 and mid-cycle progress (R2 -> S2) is persisted.
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: Some(DeltaCycle {
@@ -95,7 +96,7 @@ async fn crash_mid_delta_resumes_from_committed_page_without_replaying() {
     );
     assert_eq!(item_keys(&db, id).await, vec!["K1", "K2", "K3"]);
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S2".to_string(),
             cycle: None,
@@ -128,7 +129,7 @@ async fn delta_multi_step_resume_cycle_aborts_and_preserves_sync_token() {
         "{err}"
     );
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: Some(DeltaCycle {
@@ -189,7 +190,7 @@ async fn cancel_mid_delta_cycle_commits_progress_and_resumes_next_run() {
     assert_eq!(report1.items, 1);
     assert_eq!(report1.state, "paused (shutdown)");
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: Some(DeltaCycle {
@@ -217,7 +218,7 @@ async fn cancel_mid_delta_cycle_commits_progress_and_resumes_next_run() {
     );
     assert_eq!(item_keys(&db, id).await, vec!["K1", "K2", "OLD"]);
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S2".to_string(),
             cycle: None,
@@ -267,7 +268,7 @@ async fn delta_cycle_exceeding_page_budget_resumes_and_completes_on_next_run() {
         "unexpected error: {err}"
     );
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: Some(DeltaCycle {
@@ -292,7 +293,7 @@ async fn delta_cycle_exceeding_page_budget_resumes_and_completes_on_next_run() {
     assert_eq!(report2.deletions, 1);
     assert_eq!(fake.state_calls.lock().expect("l").len(), 1);
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S2".to_string(),
             cycle: None,
@@ -318,7 +319,7 @@ async fn interrupted_delta_cycle_preserves_trigger_next_and_runs_following_cycle
         .push_back(Err(AppError::Upstream("503".to_string())));
     assert!(sync_account(&db, &fake1, id).await.is_err());
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: Some(DeltaCycle {
@@ -353,7 +354,7 @@ async fn interrupted_delta_cycle_preserves_trigger_next_and_runs_following_cycle
     assert_eq!(*fake2.state_calls.lock().expect("l"), vec!["S2"]);
     assert_eq!(item_keys(&db, id).await, vec!["C1_P1", "C1_P2", "C2_P1"]);
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S3".to_string(),
             cycle: None,
@@ -388,7 +389,7 @@ async fn interrupted_delta_cycle_with_unchanged_token_and_trigger_next_still_abo
         .expect_err("unchanged sync token with trigger_next must still abort after resume");
     assert!(err.to_string().contains("sync token unchanged"), "{err}");
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: None,

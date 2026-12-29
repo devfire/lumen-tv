@@ -569,7 +569,7 @@ async fn sync_sweeps_only_after_a_whole_unshifted_listing() {
     .expect_err("stalled listing");
     assert!(matches!(err, AppError::Upstream(_)));
     assert_eq!(stored().await, 5);
-    let state = db.load_sync_state(id).await.expect("state");
+    let state = db.load_sync_cursor(id).await.expect("state").state;
     assert_eq!(state, SyncState::NeedsResync);
 
     // A resumed run has not seen the whole listing itself.

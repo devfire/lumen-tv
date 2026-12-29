@@ -15,13 +15,14 @@ async fn last_access_bump_is_throttled_to_once_per_hour() {
         bytes: b"photo".to_vec(),
         content_type: "image/jpeg".to_string(),
     }]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         origin,
         dir.path().to_path_buf(),
         cfg,
         clock.clone(),
-    );
+    )
+    .expect("cache lock");
     let item = media(acct, "MK_TOUCH");
     let key = cache_key(&item, SizeBucket::P1080);
 
@@ -84,13 +85,14 @@ async fn missing_file_on_disk_is_treated_as_miss() {
             content_type: "image/jpeg".to_string(),
         },
     ]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db,
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock,
-    );
+    )
+    .expect("cache lock");
     let item = media(acct, "MK_VANISH");
     let h1 = cache
         .get_or_fetch(&item, SizeBucket::P1080)
@@ -144,13 +146,14 @@ async fn gc_evicts_expired_lru_and_orphans() {
             content_type: "image/jpeg".to_string(),
         },
     ]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         origin,
         dir.path().to_path_buf(),
         seed_cfg,
         clock.clone(),
-    );
+    )
+    .expect("cache lock");
 
     // Item 0: will be expired (> ttl + grace = 120s).
     let h0 = cache
@@ -215,13 +218,14 @@ async fn path_traversal_in_db_entry_is_rejected_and_refetched() {
         bytes: b"safe-image".to_vec(),
         content_type: "image/jpeg".to_string(),
     }]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock,
-    );
+    )
+    .expect("cache lock");
     let item = media(acct, "MK_EVIL");
     let key = cache_key(&item, SizeBucket::P1080);
 
@@ -269,13 +273,14 @@ async fn gc_offline_refuses_to_run_while_live_cache_holds_shared_lock() {
     let dir = TestDir::new("gc-offline-lock");
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let origin = Arc::new(ScriptedOrigin::new(vec![]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         origin,
         dir.path().to_path_buf(),
         test_config(),
         clock.clone(),
-    );
+    )
+    .expect("cache lock");
 
     // Plant an active temp download and an uncommitted orphan file.
     let tmp_dir = dir.path().join(TMP_DIR_NAME);
@@ -291,16 +296,16 @@ async fn gc_offline_refuses_to_run_while_live_cache_holds_shared_lock() {
     assert!(matches!(err, AppError::CacheLocked), "got {err:?}");
     assert!(active_tmp.exists(), "temp file must remain untouched");
 
-    // Dropping `cache` releases the shared lock; `gc_offline` can now acquire
-    // the exclusive lock (and exclusive lock blocks a concurrent server start).
+    // Dropping `cache` releases its lock; `gc_offline` can now acquire it (and
+    // while held it blocks a concurrent server start).
     drop(cache);
     {
         let exclusive = CacheLock::try_exclusive(dir.path()).expect("exclusive lock");
-        let shared_err = CacheLock::try_shared(dir.path())
-            .expect_err("shared lock must fail while exclusive lock is held");
+        let second_err = CacheLock::try_exclusive(dir.path())
+            .expect_err("a second lock must fail while the first is held");
         assert!(
-            matches!(shared_err, AppError::CacheLocked),
-            "got {shared_err:?}"
+            matches!(second_err, AppError::CacheLocked),
+            "got {second_err:?}"
         );
         drop(exclusive);
     }
@@ -377,13 +382,14 @@ async fn in_process_gc_spares_entry_entering_in_flight_after_active_keys_snapsho
         },
     ]));
     let cfg = test_config();
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         origin,
         dir.path().to_path_buf(),
         cfg.clone(),
         clock.clone(),
-    );
+    )
+    .expect("cache lock");
     let item = media(acct, "MK_RACE_GC");
 
     let h1 = cache
@@ -454,13 +460,14 @@ async fn in_process_gc_does_not_delete_entry_refreshed_after_snapshot() {
         },
     ]));
     let cfg = test_config();
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         origin,
         dir.path().to_path_buf(),
         cfg.clone(),
         clock.clone(),
-    );
+    )
+    .expect("cache lock");
     let item_a = media(acct, "MK_CHANGED");
     let item_b = media(acct, "MK_IDENTICAL");
 
@@ -982,13 +989,14 @@ async fn gc_evicts_cache_entry_orphaned_by_sync_deletion_during_in_flight_fetch(
             bytes: b"deleted-while-in-flight".to_vec(),
         },
     ]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         origin,
         dir.path().to_path_buf(),
         test_config(),
         clock,
-    );
+    )
+    .expect("cache lock");
 
     let survivor_hit = cache
         .get_or_fetch(&media(acct, "MK_SURVIVOR"), SizeBucket::P1080)

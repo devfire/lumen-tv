@@ -15,29 +15,31 @@ use tokio::sync::Notify;
 use tower::ServiceExt;
 
 use crate::harness::{
-    FakeLinker, RecordingSyncer, body_string, form_post, login_and_get_cookie_and_csrf, make_state,
+    FakeLinker, RecordingSyncer, body_string, form_post, login_and_get_cookie_and_csrf,
+    make_builder,
 };
 
 #[tokio::test]
 async fn web_google_link_triggers_sync_and_failures_never_reflect_oauth_token() {
-    let (state, _clock, key, _dir) = make_state("link-web", Some("pw-link")).await;
+    let (builder, _clock, key, _dir) = make_builder("link-web", Some("pw-link")).await;
     let syncer = Arc::new(RecordingSyncer::immediate());
     let worker = SyncWorker::with_jitter(
-        state.db.clone(),
+        builder.db().clone(),
         syncer.clone(),
         Duration::from_secs(600),
         Arc::new(FixedJitter(Duration::ZERO)),
     );
 
     // Failing linker first: oauth_token must never appear in the HTML response.
-    let failing_state = state
+    let failing_state = builder
         .clone()
         .with_sync_worker(worker.clone())
         .with_account_linker(Arc::new(FakeLinker::failing(
-            state.db.clone(),
+            builder.db().clone(),
             Arc::clone(&key),
             "BadAuthentication",
-        )));
+        )))
+        .build();
     let (cookie, csrf) = login_and_get_cookie_and_csrf(&failing_state, "pw-link").await;
     let secret_cookie = "oauth2_4/SUPER_SENSITIVE_SINGLE_USE_COOKIE_VALUE";
     let r_fail = router(failing_state)
@@ -56,10 +58,11 @@ async fn web_google_link_triggers_sync_and_failures_never_reflect_oauth_token() 
     );
 
     // Successful linker persists account and triggers background sync.
-    let ok_linker = Arc::new(FakeLinker::ok(state.db.clone(), key));
-    let ok_state = state
+    let ok_linker = Arc::new(FakeLinker::ok(builder.db().clone(), key));
+    let ok_state = builder
         .with_sync_worker(worker.clone())
-        .with_account_linker(ok_linker);
+        .with_account_linker(ok_linker)
+        .build();
     let sync_done = syncer.notify.notified();
     let r_ok = router(ok_state.clone())
         .oneshot(form_post(
@@ -86,9 +89,9 @@ async fn web_google_link_triggers_sync_and_failures_never_reflect_oauth_token() 
 #[tokio::test]
 async fn web_google_link_maps_sync_outcomes_to_accurate_flash() {
     // 1. No sync_worker configured -> redirects to account_linked_no_sync (warning banner).
-    let (base_state, _clock, key, _dir) = make_state("link-flash", Some("pw-flash")).await;
-    let linker = Arc::new(FakeLinker::ok(base_state.db.clone(), Arc::clone(&key)));
-    let no_worker_state = base_state.clone().with_account_linker(linker.clone());
+    let (builder, _clock, key, _dir) = make_builder("link-flash", Some("pw-flash")).await;
+    let linker = Arc::new(FakeLinker::ok(builder.db().clone(), Arc::clone(&key)));
+    let no_worker_state = builder.clone().with_account_linker(linker.clone()).build();
     let (cookie, csrf) = login_and_get_cookie_and_csrf(&no_worker_state, "pw-flash").await;
 
     let r_no_worker = router(no_worker_state.clone())
@@ -123,13 +126,13 @@ async fn web_google_link_maps_sync_outcomes_to_accurate_flash() {
     let gate = Arc::new(Notify::new());
     let syncer = Arc::new(RecordingSyncer::gated(Arc::clone(&gate)));
     let worker = SyncWorker::with_jitter(
-        base_state.db.clone(),
+        builder.db().clone(),
         syncer.clone(),
         Duration::from_secs(600),
         Arc::new(FixedJitter(Duration::ZERO)),
     );
-    let acct = base_state
-        .db
+    let acct = builder
+        .db()
         .list_accounts()
         .await
         .expect("accounts")
@@ -140,10 +143,10 @@ async fn web_google_link_maps_sync_outcomes_to_accurate_flash() {
     worker.trigger_account(acct.id).await.expect("start sync");
     started.await;
 
-    let queued_state = base_state
-        .clone()
+    let queued_state = builder
         .with_sync_worker(worker.clone())
-        .with_account_linker(linker.clone());
+        .with_account_linker(linker.clone())
+        .build();
     let r_queued = router(queued_state.clone())
         .oneshot(form_post(
             "/link",
@@ -209,9 +212,9 @@ async fn web_google_link_maps_sync_outcomes_to_accurate_flash() {
 
 #[tokio::test]
 async fn web_link_checkbox_grants_existing_paired_tvs_access() {
-    let (state, clock, key, _dir) = make_state("link-all-tvs", Some("pw-link")).await;
-    let linker = Arc::new(FakeLinker::ok(state.db.clone(), Arc::clone(&key)));
-    let state = state.with_account_linker(linker);
+    let (builder, clock, key, _dir) = make_builder("link-all-tvs", Some("pw-link")).await;
+    let linker = Arc::new(FakeLinker::ok(builder.db().clone(), Arc::clone(&key)));
+    let state = builder.with_account_linker(linker).build();
     let (cookie, csrf) = login_and_get_cookie_and_csrf(&state, "pw-link").await;
 
     let (tv, _tok) = state
@@ -251,22 +254,23 @@ async fn web_link_checkbox_grants_existing_paired_tvs_access() {
 
 #[tokio::test]
 async fn web_account_unlink_deletes_rows_clears_auth_and_reaps_cache_files() {
-    let (mut state, clock, key, dir) = make_state("acct-unlink", Some("pw-un")).await;
+    let (builder, clock, key, dir) = make_builder("acct-unlink", Some("pw-un")).await;
     let auth_cache = Arc::new(GoogleAuthCache::new(
-        state.db.clone(),
+        builder.db().clone(),
         Arc::clone(&key),
         GoogleAuth::new().expect("auth"),
     ));
     let syncer = Arc::new(RecordingSyncer::immediate());
     let worker = SyncWorker::with_jitter(
-        state.db.clone(),
+        builder.db().clone(),
         syncer,
         Duration::from_secs(3600),
         Arc::new(FixedJitter(Duration::ZERO)),
     );
-    state = state
+    let state = builder
         .with_auth_cache(Arc::clone(&auth_cache))
-        .with_sync_worker(worker.clone());
+        .with_sync_worker(worker.clone())
+        .build();
 
     let acct = state
         .db
@@ -376,14 +380,15 @@ async fn web_account_unlink_deletes_rows_clears_auth_and_reaps_cache_files() {
 
 #[tokio::test]
 async fn web_amazon_link_reports_failure_and_success_as_amazon() {
-    let (state, _clock, key, _dir) = make_state("link-amazon", Some("pw-amz")).await;
-    let failing_state = state
+    let (builder, _clock, key, _dir) = make_builder("link-amazon", Some("pw-amz")).await;
+    let failing_state = builder
         .clone()
         .with_account_linker(Arc::new(FakeLinker::failing(
-            state.db.clone(),
+            builder.db().clone(),
             Arc::clone(&key),
             "boom",
-        )));
+        )))
+        .build();
     let (cookie, csrf) = login_and_get_cookie_and_csrf(&failing_state, "pw-amz").await;
     let form = format!(
         "csrf_token={csrf}&email=a%40example.com&session_id=s1&ubid=u1&at=SECRET_AT&tld=de"
@@ -398,9 +403,8 @@ async fn web_amazon_link_reports_failure_and_success_as_amazon() {
     assert!(html.contains("Amazon Photos verification failed"));
     assert!(!html.contains("SECRET_AT"));
 
-    let ok_state = state
-        .clone()
-        .with_account_linker(Arc::new(FakeLinker::ok(state.db.clone(), key)));
+    let linker = Arc::new(FakeLinker::ok(builder.db().clone(), key));
+    let ok_state = builder.with_account_linker(linker).build();
     let linked = router(ok_state.clone())
         .oneshot(form_post("/link/amazon", Some(&cookie), &form))
         .await

@@ -27,10 +27,10 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 const READ_POOL_MAX_CONNECTIONS: u32 = 4;
 
 pub mod accounts;
-pub mod albums;
-pub mod cache;
+pub(crate) mod albums;
+pub(crate) mod cache;
 pub mod devices;
-pub mod media;
+pub(crate) mod media;
 pub mod sync;
 
 /// Typed row IDs (defensive #15): prevents swapping adjacent `device_id` /
@@ -54,7 +54,6 @@ macro_rules! id_newtype {
 }
 id_newtype!(AccountId);
 id_newtype!(DeviceId);
-id_newtype!(MediaId);
 id_newtype!(AlbumId);
 
 /// Current UTC wall-clock time in milliseconds since Unix epoch.

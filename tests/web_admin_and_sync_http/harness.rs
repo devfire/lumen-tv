@@ -17,7 +17,7 @@ use lumen_tv::db::Db;
 use lumen_tv::db::accounts::Account;
 use lumen_tv::error::{AppError, AppResult};
 use lumen_tv::http::web::{AccountLinker, AdminAuth};
-use lumen_tv::http::{AppState, router};
+use lumen_tv::http::{AppState, AppStateBuilder, router};
 use lumen_tv::providers::sync::SyncReport;
 use lumen_tv::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
 use lumen_tv::sync_worker::AccountSyncer;
@@ -169,27 +169,37 @@ pub(crate) async fn make_state(
     label: &str,
     admin_password: Option<&str>,
 ) -> (AppState, Arc<ManualClock>, Arc<MasterKey>, TestDir) {
+    let (builder, clock, key, dir) = make_builder(label, admin_password).await;
+    (builder.build(), clock, key, dir)
+}
+
+/// Like [`make_state`], for tests that add collaborators before building.
+pub(crate) async fn make_builder(
+    label: &str,
+    admin_password: Option<&str>,
+) -> (AppStateBuilder, Arc<ManualClock>, Arc<MasterKey>, TestDir) {
     let db = Db::open_in_memory().await.expect("db");
     db.migrate().await.expect("migrate");
     let dir = TestDir::new(label);
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let key = Arc::new(MasterKey::generate().expect("key"));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         Arc::new(UnusedOrigin),
         dir.path().to_path_buf(),
         CacheConfig::default(),
         clock.clone(),
-    );
-    let mut state = AppState::new(db, cache);
+    )
+    .expect("cache lock");
+    let mut builder = AppState::builder(db, cache);
     if let Some(pw) = admin_password {
-        state = state.with_admin_auth(
+        builder = builder.with_admin_auth(
             AdminAuth::from_master_key(&key, SecretText::new(pw))
                 .expect("auth")
                 .with_session_ttl(3600),
         );
     }
-    (state, clock, key, dir)
+    (builder, clock, key, dir)
 }
 
 pub(crate) async fn body_string(resp: axum::response::Response) -> String {

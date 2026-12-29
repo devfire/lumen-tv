@@ -19,7 +19,10 @@ pub struct AccountCredentials {
     pub secret_fingerprint: String,
 }
 
-fn decode_credentials(account: &Account, key: &MasterKey) -> AppResult<AccountCredentials> {
+pub(in crate::providers::google) fn decode_credentials(
+    account: &Account,
+    key: &MasterKey,
+) -> AppResult<AccountCredentials> {
     let secret_fingerprint = account
         .secret_enc
         .as_deref()

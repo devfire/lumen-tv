@@ -14,16 +14,18 @@ use tower::ServiceExt;
 
 use crate::harness::{
     FakeLinker, RecordingSyncer, assert_web_security_headers, form_post, form_post_from,
-    login_and_get_cookie_and_csrf, make_state,
+    login_and_get_cookie_and_csrf, make_builder, make_state,
 };
 
 #[tokio::test]
 async fn login_rate_limiting_returns_429_and_recovers_after_window() {
-    let (state, clock, _key, _dir) = make_state("ratelimit", Some("pw-ok")).await;
-    let state = state.with_admin_login_limiter(AdminLoginRateLimiter::new(
-        DEFAULT_MAX_LOGIN_FAILURES,
-        60_000,
-    ));
+    let (builder, clock, _key, _dir) = make_builder("ratelimit", Some("pw-ok")).await;
+    let state = builder
+        .with_admin_login_limiter(AdminLoginRateLimiter::new(
+            DEFAULT_MAX_LOGIN_FAILURES,
+            60_000,
+        ))
+        .build();
 
     for _ in 0..DEFAULT_MAX_LOGIN_FAILURES {
         let r = router(state.clone())
@@ -54,18 +56,19 @@ async fn login_rate_limiting_returns_429_and_recovers_after_window() {
 
 #[tokio::test]
 async fn csrf_unknown_fields_and_body_cap_enforced_on_all_mutating_posts() {
-    let (state, _clock, key, _dir) = make_state("csrf", Some("pw-csrf")).await;
+    let (builder, _clock, key, _dir) = make_builder("csrf", Some("pw-csrf")).await;
     let syncer = Arc::new(RecordingSyncer::immediate());
     let worker = SyncWorker::with_jitter(
-        state.db.clone(),
+        builder.db().clone(),
         syncer.clone(),
         Duration::from_secs(600),
         Arc::new(FixedJitter(Duration::ZERO)),
     );
-    let linker = Arc::new(FakeLinker::ok(state.db.clone(), key));
-    let state = state
+    let linker = Arc::new(FakeLinker::ok(builder.db().clone(), key));
+    let state = builder
         .with_sync_worker(worker.clone())
-        .with_account_linker(linker.clone());
+        .with_account_linker(linker.clone())
+        .build();
 
     let (cookie, csrf) = login_and_get_cookie_and_csrf(&state, "pw-csrf").await;
 
@@ -125,7 +128,8 @@ async fn csrf_unknown_fields_and_body_cap_enforced_on_all_mutating_posts() {
 
 #[tokio::test]
 async fn login_rate_limiter_isolates_peer_ips_enforces_global_backstop_and_blocks_xff_spoofing() {
-    let (state, clock, _key, _dir) = make_state("login-ip-limit", Some("pw-ok")).await;
+    let (builder, clock, _key, _dir) = make_builder("login-ip-limit", Some("pw-ok")).await;
+    let state = builder.clone().build();
     let attacker = SocketAddr::from(([192, 168, 1, 99], 51000));
     let admin = SocketAddr::from(([192, 168, 1, 10], 52000));
 
@@ -193,8 +197,9 @@ async fn login_rate_limiter_isolates_peer_ips_enforces_global_backstop_and_block
     assert!(r_admin.headers().get(SET_COOKIE).is_some());
 
     // Global backstop kicks in when multiple distinct hosts combine to exceed it.
-    let global_state =
-        state.with_admin_login_limiter(AdminLoginRateLimiter::with_limits(2, 4, 60_000));
+    let global_state = builder
+        .with_admin_login_limiter(AdminLoginRateLimiter::with_limits(2, 4, 60_000))
+        .build();
     for host in [20u8, 21u8] {
         let peer = SocketAddr::from(([192, 168, 1, host], 53000));
         for _ in 0..2 {
@@ -235,8 +240,10 @@ async fn login_rate_limiter_isolates_peer_ips_enforces_global_backstop_and_block
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_login_attempts_cannot_bypass_rate_limit() {
-    let (state, _clock, _key, _dir) = make_state("login-concurrent", Some("pw-ok")).await;
-    let state = state.with_admin_login_limiter(AdminLoginRateLimiter::with_limits(5, 30, 60_000));
+    let (builder, _clock, _key, _dir) = make_builder("login-concurrent", Some("pw-ok")).await;
+    let state = builder
+        .with_admin_login_limiter(AdminLoginRateLimiter::with_limits(5, 30, 60_000))
+        .build();
     let attacker = SocketAddr::from(([192, 168, 1, 77], 55000));
 
     let barrier = Arc::new(tokio::sync::Barrier::new(20));

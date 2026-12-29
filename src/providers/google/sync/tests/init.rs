@@ -5,8 +5,9 @@ use crate::db::sync::SyncState;
 use crate::error::{AppError, AppResult};
 use crate::providers::google::parse::LibraryPage;
 
-use super::super::{LibrarySource, sync_account, sync_account_with_cancel};
+use super::super::LibrarySource;
 use super::{FakeSource, item, item_count, item_keys, page, test_db};
+use super::{sync_account, sync_account_with_cancel};
 
 #[tokio::test]
 async fn init_two_pages_reaches_ready() {
@@ -25,7 +26,7 @@ async fn init_two_pages_reaches_ready() {
     assert_eq!(report.items, 3);
     assert_eq!(item_count(&db, id).await, 3);
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: None,
@@ -47,7 +48,7 @@ async fn crash_mid_init_resumes_from_committed_page() {
         .push_back(Err(AppError::Upstream("boom".to_string())));
     assert!(sync_account(&db, &fake, id).await.is_err());
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Initializing {
             resume_token: "R1".to_string(),
             pending_sync_token: Some("S1".to_string()),
@@ -66,7 +67,7 @@ async fn crash_mid_init_resumes_from_committed_page() {
     assert_eq!(report.items, 1);
     assert_eq!(item_count(&db, id).await, 2);
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: None,
@@ -113,7 +114,7 @@ async fn init_without_sync_token_persists_needs_resync_and_resyncs_next_run() {
         .expect_err("missing sync token must fail");
     assert!(err.to_string().contains("without a sync token"), "{err}");
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::NeedsResync
     );
     // Failed init (no sync token) must not prematurely sweep already-written rows.
@@ -139,7 +140,7 @@ async fn init_without_sync_token_persists_needs_resync_and_resyncs_next_run() {
     assert!(fake2.page_calls.lock().expect("l").is_empty());
     assert_eq!(item_keys(&db, id).await, vec!["K1", "K3"]);
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: None,
@@ -160,7 +161,7 @@ async fn init_single_page_without_sync_token_persists_needs_resync() {
         .expect_err("missing sync token must fail");
     assert!(err.to_string().contains("without a sync token"), "{err}");
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::NeedsResync
     );
 }
@@ -238,7 +239,7 @@ async fn cancel_between_init_pages_commits_cleanly_and_resumes_next_run() {
     assert_eq!(report1.pages, 1);
     assert_eq!(report1.items, 1);
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Initializing {
             resume_token: "R1".to_string(),
             pending_sync_token: Some("S1".to_string()),
@@ -255,7 +256,7 @@ async fn cancel_between_init_pages_commits_cleanly_and_resumes_next_run() {
     assert_eq!(report2.pages, 1);
     assert_eq!(report2.items, 1);
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: None,
@@ -320,7 +321,7 @@ async fn sync_account_with_cancel_treats_in_flight_cancelled_rpc_as_clean_pause(
     assert_eq!(report.items, 1);
     assert_eq!(report.state, "paused (shutdown)");
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Initializing {
             resume_token: "R1".to_string(),
             pending_sync_token: Some("S1".to_string()),

@@ -368,45 +368,6 @@ pub fn peek_positions(current: Option<u64>, n: usize, count: usize) -> Vec<usize
     (0..take).map(|offset| (start + offset) % count).collect()
 }
 
-/// Select the exact `(position, media_id)` pairs in the deterministic shuffle
-/// order without sorting the entire library (O(N) via `select_nth_unstable`).
-/// Returned pairs preserve the caller's order of `positions`.
-pub fn select_at_positions(ids: &mut [i64], seed: u64, positions: &[usize]) -> Vec<(usize, i64)> {
-    if ids.is_empty() || positions.is_empty() {
-        return Vec::new();
-    }
-
-    let mut sorted_unique: Vec<usize> = positions
-        .iter()
-        .copied()
-        .filter(|&p| p < ids.len())
-        .collect();
-    sorted_unique.sort_unstable();
-    sorted_unique.dedup();
-
-    let mut by_pos: HashMap<usize, i64> = HashMap::with_capacity(sorted_unique.len());
-    let mut cursor: &mut [i64] = ids;
-    let mut base: usize = 0;
-
-    for target in sorted_unique {
-        let Some(rel) = target.checked_sub(base) else {
-            continue;
-        };
-        if rel >= cursor.len() {
-            break;
-        }
-        let (_, chosen, right) = cursor.select_nth_unstable_by_key(rel, |&id| order_key(seed, id));
-        by_pos.insert(target, *chosen);
-        cursor = right;
-        base = target.saturating_add(1);
-    }
-
-    positions
-        .iter()
-        .filter_map(|&p| by_pos.get(&p).map(|&id| (p, id)))
-        .collect()
-}
-
 /// Resolve the pre-sorted eligible photo ID list for `(device, album)` at the
 /// WAL snapshot pinned by `tx`.
 ///
@@ -604,27 +565,6 @@ pub async fn peek_slides(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn select_at_positions_matches_full_sort_across_seeds_and_wrap() {
-        for seed in [0u64, 1, 42, 0xDEAD_BEEF_CAFE_BABE, u64::MAX] {
-            for len in [1usize, 2, 3, 7, 25, 100] {
-                let base: Vec<i64> = (1..=i64::try_from(len).unwrap()).collect();
-                let mut sorted = base.clone();
-                sorted.sort_by_key(|&id| order_key(seed, id));
-
-                // Check single positions and wrapped windows.
-                for start in [0, len / 2, len.saturating_sub(1)] {
-                    let window: Vec<usize> = (0..5.min(len)).map(|i| (start + i) % len).collect();
-                    let mut work = base.clone();
-                    let got = select_at_positions(&mut work, seed, &window);
-                    let expected: Vec<(usize, i64)> =
-                        window.iter().map(|&p| (p, sorted[p])).collect();
-                    assert_eq!(got, expected, "seed={seed} len={len} start={start}");
-                }
-            }
-        }
-    }
 
     #[test]
     fn different_seeds_produce_different_orders() {

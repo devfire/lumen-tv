@@ -95,55 +95,7 @@ impl PassThroughCache {
         clock: Arc<dyn Clock>,
     ) -> AppResult<Self> {
         let dir_lock = CacheLock::try_exclusive(&cache_dir)?;
-        Ok(Self::from_parts(
-            db,
-            origin,
-            cache_dir,
-            config,
-            clock,
-            Some(dir_lock),
-        ))
-    }
-
-    pub fn new(
-        db: Db,
-        origin: Arc<dyn ImageOrigin>,
-        cache_dir: PathBuf,
-        config: CacheConfig,
-    ) -> Self {
-        Self::with_clock(db, origin, cache_dir, config, Arc::new(SystemClock))
-    }
-
-    pub fn with_clock(
-        db: Db,
-        origin: Arc<dyn ImageOrigin>,
-        cache_dir: PathBuf,
-        config: CacheConfig,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
-        let dir_lock = match CacheLock::try_exclusive(&cache_dir) {
-            Ok(lock) => Some(lock),
-            Err(err) => {
-                tracing::warn!(
-                    cache_dir = %cache_dir.display(),
-                    error = %err,
-                    "could not acquire exclusive cache directory lock"
-                );
-                None
-            }
-        };
-        Self::from_parts(db, origin, cache_dir, config, clock, dir_lock)
-    }
-
-    fn from_parts(
-        db: Db,
-        origin: Arc<dyn ImageOrigin>,
-        cache_dir: PathBuf,
-        config: CacheConfig,
-        clock: Arc<dyn Clock>,
-        dir_lock: Option<CacheLock>,
-    ) -> Self {
-        Self {
+        Ok(Self {
             inner: Arc::new(Inner {
                 db,
                 origin,
@@ -162,7 +114,7 @@ impl PassThroughCache {
                 gc_lock: tokio::sync::Mutex::new(()),
                 _dir_lock: dir_lock,
             }),
-        }
+        })
     }
 
     pub fn config(&self) -> &CacheConfig {

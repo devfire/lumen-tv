@@ -29,7 +29,7 @@ async fn page_and_state_commit_together() {
     assert_eq!(cursor.version, Some(1));
     assert_eq!(cursor.sync_generation, 1);
     assert_eq!(commit.swept_items, 0);
-    assert_eq!(db.load_sync_state(id).await.expect("state"), next);
+    assert_eq!(db.load_sync_cursor(id).await.expect("state").state, next);
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_items WHERE account_id = ?")
         .bind(id)
         .fetch_one(db.pool())
@@ -63,7 +63,7 @@ async fn page_and_state_commit_together() {
         .expect("count");
     assert_eq!(count, 1);
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: None,
@@ -174,7 +174,10 @@ async fn apply_sync_page_cas_rejects_concurrent_writers_and_rolls_back() {
     .await
     .expect("keys");
     assert_eq!(keys, vec!["MID".to_string(), "REAL".to_string()]);
-    assert_eq!(db.load_sync_state(id).await.expect("state"), mid_state);
+    assert_eq!(
+        db.load_sync_cursor(id).await.expect("state").state,
+        mid_state
+    );
 }
 
 #[tokio::test]

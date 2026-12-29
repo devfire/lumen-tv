@@ -18,13 +18,14 @@ async fn concurrent_misses_coalesce_to_one_origin_call() {
         finished: finished.clone(),
         bytes: b"shared-jpeg".to_vec(),
     }]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db,
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock,
-    );
+    )
+    .expect("cache lock");
     let item = media(acct, "MK_RACE");
 
     let mut handles = Vec::new();
@@ -63,13 +64,14 @@ async fn leader_disconnect_does_not_cancel_background_fetch() {
         finished: finished.clone(),
         bytes: b"survived-disconnect".to_vec(),
     }]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db,
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock,
-    );
+    )
+    .expect("cache lock");
     let item = media(acct, "MK_DROP");
 
     // Leader starts fetch and then disconnects (task aborted) while origin
@@ -141,13 +143,14 @@ async fn prefetch_bounds_concurrency_to_semaphore_limit() {
             bytes: b"p2".to_vec(),
         },
     ]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db,
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock,
-    );
+    )
+    .expect("cache lock");
 
     // Submit 4 items; only 2 permits exist so the extra 2 are shed immediately.
     cache.prefetch(vec![
@@ -186,13 +189,14 @@ async fn shutdown_drains_in_flight_prefetch_and_blocks_new_prefetches() {
             content_type: "image/jpeg".to_string(),
         },
     ]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock,
-    );
+    )
+    .expect("cache lock");
 
     let p1 = media(acct, "DRAIN_P1");
     let p2 = media(acct, "DRAIN_P2");
@@ -244,8 +248,14 @@ async fn shutdown_aborts_stuck_fetch_on_deadline_expiry_and_clears_in_flight() {
         finished,
         bytes: b"never-finishes".to_vec(),
     }]));
-    let cache =
-        PassThroughCache::with_clock(db, origin, dir.path().to_path_buf(), test_config(), clock);
+    let cache = PassThroughCache::try_with_clock(
+        db,
+        origin,
+        dir.path().to_path_buf(),
+        test_config(),
+        clock,
+    )
+    .expect("cache lock");
 
     let item = media(acct, "STUCK");
     cache.prefetch(vec![(item, SizeBucket::P1080)]);
@@ -277,13 +287,14 @@ async fn panicking_background_fetch_is_observed_as_join_error_and_recovers() {
             content_type: "image/jpeg".to_string(),
         },
     ]));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db,
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock,
-    );
+    )
+    .expect("cache lock");
     let item = media(acct, "PANIC_KEY");
 
     let err = cache
@@ -326,8 +337,14 @@ async fn rename_error_cleans_up_temp_file_asynchronously() {
         bytes: b"valid-image-bytes".to_vec(),
         content_type: "image/jpeg".to_string(),
     }]));
-    let cache =
-        PassThroughCache::with_clock(db, origin, dir.path().to_path_buf(), test_config(), clock);
+    let cache = PassThroughCache::try_with_clock(
+        db,
+        origin,
+        dir.path().to_path_buf(),
+        test_config(),
+        clock,
+    )
+    .expect("cache lock");
     let item = media(acct, "RENAME_FAIL");
     let key = cache_key(&item, SizeBucket::P1080);
     let content_sha = crate::crypto::sha256_hex(b"valid-image-bytes");
@@ -387,13 +404,14 @@ async fn on_demand_fetches_bound_concurrency_to_fetch_semaphore_and_complete_que
     }
 
     let origin = Arc::new(ScriptedOrigin::new(responses));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db,
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock,
-    );
+    )
+    .expect("cache lock");
 
     let mut handles = Vec::with_capacity(total_items);
     for i in 0..total_items {
@@ -466,13 +484,14 @@ async fn queued_on_demand_fetches_cancel_cleanly_on_shutdown_without_calling_ori
     }
 
     let origin = Arc::new(ScriptedOrigin::new(responses));
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db,
         origin.clone(),
         dir.path().to_path_buf(),
         test_config(),
         clock,
-    );
+    )
+    .expect("cache lock");
 
     let mut active_handles = Vec::with_capacity(FETCH_CONCURRENCY);
     for i in 0..FETCH_CONCURRENCY {

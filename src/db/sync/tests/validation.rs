@@ -8,7 +8,7 @@ async fn load_sync_state_rejects_missing_tokens_and_unknown_status() {
 
     // Missing row -> Uninitialized.
     assert_eq!(
-        db.load_sync_state(id).await.expect("missing"),
+        db.load_sync_cursor(id).await.expect("missing").state,
         SyncState::Uninitialized
     );
 
@@ -29,7 +29,7 @@ async fn load_sync_state_rejects_missing_tokens_and_unknown_status() {
         .execute(db.pool())
         .await
         .expect("seed status");
-        assert_eq!(db.load_sync_state(id).await.expect(status), expected);
+        assert_eq!(db.load_sync_cursor(id).await.expect(status).state, expected);
     }
 
     // 'ready' with NULL or empty sync_token is rejected.
@@ -45,7 +45,7 @@ async fn load_sync_state_rejects_missing_tokens_and_unknown_status() {
         .await
         .expect("seed bad ready");
         let err = db
-            .load_sync_state(id)
+            .load_sync_cursor(id)
             .await
             .expect_err("ready without sync_token must fail");
         assert!(err.to_string().contains("missing sync_token"), "{err}");
@@ -61,7 +61,7 @@ async fn load_sync_state_rejects_missing_tokens_and_unknown_status() {
     .await
     .expect("seed resume without pending");
     let err = db
-        .load_sync_state(id)
+        .load_sync_cursor(id)
         .await
         .expect_err("resume_token without pending_sync_token must fail");
     assert!(
@@ -79,7 +79,7 @@ async fn load_sync_state_rejects_missing_tokens_and_unknown_status() {
     .await
     .expect("seed pending without resume");
     let err = db
-        .load_sync_state(id)
+        .load_sync_cursor(id)
         .await
         .expect_err("pending_sync_token without resume_token must fail");
     assert!(
@@ -97,7 +97,7 @@ async fn load_sync_state_rejects_missing_tokens_and_unknown_status() {
     .await
     .expect("seed trigger without cycle");
     let err = db
-        .load_sync_state(id)
+        .load_sync_cursor(id)
         .await
         .expect_err("pending_trigger_next without active delta cycle must fail");
     assert!(
@@ -116,7 +116,10 @@ async fn load_sync_state_rejects_missing_tokens_and_unknown_status() {
     .await
     .expect("seed active delta cycle");
     assert_eq!(
-        db.load_sync_state(id).await.expect("active delta cycle"),
+        db.load_sync_cursor(id)
+            .await
+            .expect("active delta cycle")
+            .state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: Some(DeltaCycle {
@@ -140,7 +143,7 @@ async fn load_sync_state_rejects_missing_tokens_and_unknown_status() {
         .await
         .expect("seed bad initializing");
         let err = db
-            .load_sync_state(id)
+            .load_sync_cursor(id)
             .await
             .expect_err("initializing without resume_token must fail");
         assert!(err.to_string().contains("missing resume_token"), "{err}");
@@ -157,7 +160,7 @@ async fn load_sync_state_rejects_missing_tokens_and_unknown_status() {
         .await
         .expect("seed negative gen");
     let err = db
-        .load_sync_state(id)
+        .load_sync_cursor(id)
         .await
         .expect_err("negative sync_generation must fail");
     assert!(
@@ -175,7 +178,7 @@ async fn load_sync_state_rejects_missing_tokens_and_unknown_status() {
         .await
         .expect("enable check");
     let err = db
-        .load_sync_state(id)
+        .load_sync_cursor(id)
         .await
         .expect_err("unknown status must fail");
     assert!(err.to_string().contains("unknown status"), "{err}");

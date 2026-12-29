@@ -128,7 +128,8 @@ fn opt_nested_string(
     }
 }
 
-pub fn parse_media_item(raw: &[u8]) -> WireResult<MediaItem> {
+#[cfg(test)]
+fn parse_media_item(raw: &[u8]) -> WireResult<MediaItem> {
     parse_media_item_at(raw, 0)
 }
 

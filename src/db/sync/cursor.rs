@@ -65,11 +65,6 @@ impl Db {
         })
     }
 
-    /// Load the account's sync state; a missing row is `Uninitialized`.
-    pub async fn load_sync_state(&self, account_id: i64) -> AppResult<SyncState> {
-        Ok(self.load_sync_cursor(account_id).await?.state)
-    }
-
     /// Record a sync failure without touching tokens, so the next run
     /// resumes exactly where this one stopped.
     pub async fn set_sync_error(&self, account_id: i64, message: &str) -> AppResult<()> {

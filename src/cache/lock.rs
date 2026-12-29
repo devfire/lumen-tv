@@ -22,19 +22,10 @@ pub struct CacheLock {
 }
 
 impl CacheLock {
-    /// Acquire a non-blocking shared lock on `cache_dir`.
-    pub fn try_shared(cache_dir: &Path) -> AppResult<Self> {
-        Self::acquire(cache_dir, LockMode::Shared)
-    }
-
     /// Acquire a non-blocking exclusive lock on `cache_dir` (used by `lumen serve`,
     /// live `PassThroughCache` instances, and offline `lumen cache gc`). Fails with
     /// [`AppError::CacheLocked`] if another server or offline GC holds the lock.
     pub fn try_exclusive(cache_dir: &Path) -> AppResult<Self> {
-        Self::acquire(cache_dir, LockMode::Exclusive)
-    }
-
-    fn acquire(cache_dir: &Path, mode: LockMode) -> AppResult<Self> {
         std::fs::create_dir_all(cache_dir)?;
         let lock_path = cache_dir.join(CACHE_LOCK_FILE_NAME);
         let file = OpenOptions::new()
@@ -44,11 +35,7 @@ impl CacheLock {
             .truncate(false)
             .open(&lock_path)?;
 
-        let lock_res = match mode {
-            LockMode::Shared => file.try_lock_shared(),
-            LockMode::Exclusive => file.try_lock(),
-        };
-        match lock_res {
+        match file.try_lock() {
             Ok(()) => Ok(Self { _file: Some(file) }),
             Err(TryLockError::WouldBlock) => Err(AppError::CacheLocked),
             Err(TryLockError::Error(err)) if err.kind() == io::ErrorKind::Unsupported => {
@@ -62,10 +49,4 @@ impl CacheLock {
             Err(TryLockError::Error(err)) => Err(AppError::Io(err)),
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum LockMode {
-    Shared,
-    Exclusive,
 }

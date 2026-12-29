@@ -80,17 +80,18 @@ async fn transfer_log_tracks_per_tv_delivery_escapes_xss_and_feeds_json_api() {
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let master = MasterKey::generate().expect("master");
     let payload = vec![0xABu8; 24 * 1024];
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         Arc::new(StaticOrigin(payload.clone())),
         dir.path().to_path_buf(),
         CacheConfig::default(),
         clock.clone(),
-    );
+    )
+    .expect("cache lock");
     let auth = AdminAuth::from_master_key(&master, SecretText::new("pw-log"))
         .expect("auth")
         .with_session_ttl(3600);
-    let state = AppState::new(db, cache).with_admin_auth(auth);
+    let state = AppState::builder(db, cache).with_admin_auth(auth).build();
 
     let acct = state
         .db
@@ -306,14 +307,15 @@ async fn transfer_log_marks_completed_over_real_http1_socket() {
     // Use a payload larger than ReaderStream's default 4 KiB buffer and not a
     // multiple of 4 KiB, matching real JPEG transfers.
     let payload = vec![0xCDu8; 25_000];
-    let cache = PassThroughCache::with_clock(
+    let cache = PassThroughCache::try_with_clock(
         db.clone(),
         Arc::new(StaticOrigin(payload.clone())),
         dir.path().to_path_buf(),
         CacheConfig::default(),
         clock.clone(),
-    );
-    let state = AppState::new(db, cache);
+    )
+    .expect("cache lock");
+    let state = AppState::builder(db, cache).build();
 
     let acct = state
         .db

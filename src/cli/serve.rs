@@ -93,13 +93,13 @@ pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
             Some(Arc::clone(&auth_cache)),
             amazon_api,
         ));
-        let mut state = AppState::new(db.clone(), cache)
+        let mut builder = AppState::builder(db.clone(), cache)
             .with_sync_worker(sync_worker)
             .with_account_linker(linker)
             .with_auth_cache(auth_cache)
             .with_video_origin(google_video_origin);
         if let Some(admin_pw) = cfg.admin_password().cloned() {
-            state = state.with_admin_auth(AdminAuth::from_master_key(&key, admin_pw)?);
+            builder = builder.with_admin_auth(AdminAuth::from_master_key(&key, admin_pw)?);
         } else {
             tracing::warn!(
                 "LUMEN_ADMIN_PASSWORD is not set; admin web UI is disabled (fail-closed)"
@@ -117,7 +117,7 @@ pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
 
         let _report = serve(
             listener,
-            state,
+            builder.build(),
             shutdown_signal(),
             cfg.server().shutdown_drain_timeout(),
         )

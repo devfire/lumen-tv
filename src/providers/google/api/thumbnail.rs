@@ -4,7 +4,6 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{AppError, AppResult};
 use crate::providers::{FetchMeta, OriginError, validate_image_content_type};
 
 use super::super::auth::AccountAuth;
@@ -12,7 +11,6 @@ use super::GoogleApi;
 use super::body::error_body_detail;
 use super::retry::{CancellableTimeout, remaining_until, run_cancellable_timeout};
 
-const MAX_IMAGE_BODY: u64 = 64 * 1024 * 1024;
 pub(super) const MAX_MEDIA_KEY_LEN: usize = 512;
 
 pub(super) fn validate_media_key(media_key: &str) -> Result<(), OriginError> {
@@ -155,39 +153,5 @@ impl GoogleApi {
             content_type,
             bytes: total,
         })
-    }
-
-    /// Convenience in-memory wrapper over [`Self::fetch_thumbnail_to`].
-    pub async fn fetch_thumbnail(
-        &self,
-        auth: &AccountAuth,
-        media_key: &str,
-        width: u64,
-        height: u64,
-        content_version: u64,
-    ) -> AppResult<(Vec<u8>, Option<String>)> {
-        let mut buf: Vec<u8> = Vec::new();
-        let never = CancellationToken::new();
-        let meta = self
-            .fetch_thumbnail_to(
-                auth,
-                media_key,
-                width,
-                height,
-                content_version,
-                MAX_IMAGE_BODY,
-                &mut buf,
-                &never,
-            )
-            .await
-            .map_err(|e| match e {
-                OriginError::NotFound => AppError::NotFound,
-                OriginError::NeedsRelink => AppError::NeedsRelink,
-                OriginError::Cancelled => AppError::Cancelled,
-                OriginError::InvalidContentType(_)
-                | OriginError::TooLarge { .. }
-                | OriginError::Upstream(_) => AppError::Upstream(e.to_string()),
-            })?;
-        Ok((buf, Some(meta.content_type)))
     }
 }

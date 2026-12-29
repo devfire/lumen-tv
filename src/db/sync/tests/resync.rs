@@ -10,7 +10,7 @@ async fn request_resync_transitions_ready_and_initializing_via_cas() {
     // Uninitialized -> no-op.
     assert!(!db.request_resync(id).await.expect("uninit"));
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Uninitialized
     );
 
@@ -127,11 +127,17 @@ async fn migration_0009_transitions_pre_0006_ready_accounts_without_albums_to_ne
     .expect("run 0009 migration SQL");
 
     assert_eq!(
-        db.load_sync_state(legacy_id).await.expect("legacy state"),
+        db.load_sync_cursor(legacy_id)
+            .await
+            .expect("legacy state")
+            .state,
         SyncState::NeedsResync
     );
     assert_eq!(
-        db.load_sync_state(modern_id).await.expect("modern state"),
+        db.load_sync_cursor(modern_id)
+            .await
+            .expect("modern state")
+            .state,
         SyncState::Ready {
             sync_token: "S_NEW".to_string(),
             cycle: None,

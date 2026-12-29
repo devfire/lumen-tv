@@ -106,12 +106,13 @@ async fn dropping_worker_without_shutdown_breaks_scheduler_and_janitor_cycles() 
     let (db, _ids) = seed_db(1).await;
     let cache_dir_guard = tempfile::tempdir().expect("temp cache dir");
     let cache_dir = cache_dir_guard.path().to_path_buf();
-    let cache = PassThroughCache::new(
+    let cache = PassThroughCache::try_new(
         db.clone(),
         Arc::new(NoopOrigin),
         cache_dir,
         crate::config::CacheConfig::default(),
-    );
+    )
+    .expect("cache lock");
 
     tokio::time::pause();
 

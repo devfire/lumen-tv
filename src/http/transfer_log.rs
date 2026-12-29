@@ -216,7 +216,8 @@ impl<R, F> MeteredReader<R, F>
 where
     F: FnOnce(TransferMetrics),
 {
-    pub fn new(inner: R, on_finish: F) -> Self {
+    #[cfg(test)]
+    fn new(inner: R, on_finish: F) -> Self {
         Self {
             inner,
             expected_bytes: None,

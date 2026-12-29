@@ -56,12 +56,6 @@ impl LoginAttemptGuard {
     pub fn record_success(self) {
         self.limiter.clear_key(&self.peer_ip);
     }
-
-    /// Explicitly retain the reserved slot as a failure (equivalent to dropping
-    /// the guard).
-    pub fn record_failure(self) {
-        // Reservation was already recorded atomically in `try_acquire`.
-    }
 }
 
 impl Default for AdminLoginRateLimiter {

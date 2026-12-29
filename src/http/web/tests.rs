@@ -83,8 +83,7 @@ fn login_rate_limiter_locks_and_recovers_after_window() {
     let ip_c = IpAddr::from([192, 168, 1, 30]);
 
     for i in 0..3 {
-        let guard = limiter.try_acquire(ip_a, t0 + i * 1000).expect("allowed");
-        guard.record_failure();
+        let _guard = limiter.try_acquire(ip_a, t0 + i * 1000).expect("allowed");
     }
     let wait = limiter.try_acquire(ip_a, t0 + 5000).expect_err("locked");
     assert!((55..=56).contains(&wait));
@@ -98,14 +97,8 @@ fn login_rate_limiter_locks_and_recovers_after_window() {
     // Successful login from ip_b cleared its slot without wiping ip_a's
     // failures from the global backstop (still 3). Two more failures from
     // ip_b hit the global backstop of 5.
-    limiter
-        .try_acquire(ip_b, t0 + 6000)
-        .expect("global 4")
-        .record_failure();
-    limiter
-        .try_acquire(ip_b, t0 + 7000)
-        .expect("global 5")
-        .record_failure();
+    let _fourth = limiter.try_acquire(ip_b, t0 + 6000).expect("global 4");
+    let _fifth = limiter.try_acquire(ip_b, t0 + 7000).expect("global 5");
     let global_wait = limiter
         .try_acquire(ip_c, t0 + 8000)
         .expect_err("global backstop");

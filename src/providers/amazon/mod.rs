@@ -2,9 +2,9 @@
 //! [`AmazonImageOrigin`] implementing [`ImageOrigin`].
 
 pub mod api;
-pub mod auth;
+pub(crate) mod auth;
 mod http;
-pub mod parse;
+pub(crate) mod parse;
 pub mod sync;
 
 #[cfg(test)]

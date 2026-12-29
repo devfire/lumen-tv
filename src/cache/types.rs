@@ -1,6 +1,5 @@
 //! Public value types, clock, and error types for the image cache.
 
-use std::io;
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -74,8 +73,6 @@ pub enum CacheError {
     Upstream(String),
     #[error("database error: {0}")]
     Db(#[from] AppError),
-    #[error("cache i/o error: {0}")]
-    Io(#[from] io::Error),
     #[error("cache internal error: {0}")]
     Internal(String),
 }
@@ -87,7 +84,6 @@ impl From<CacheError> for AppError {
             CacheError::NeedsRelink => Self::NeedsRelink,
             CacheError::Upstream(msg) => Self::Upstream(msg),
             CacheError::Db(e) => e,
-            CacheError::Io(e) => Self::Io(e),
             CacheError::Internal(msg) => Self::Internal(msg),
         }
     }

@@ -7,7 +7,8 @@ use crate::error::{AppError, AppResult};
 use crate::providers::google::parse::{CollectionItem, LibraryPage, parse_library_page};
 use crate::providers::google::wire::{Wire, encode_fields};
 
-use super::super::{LibrarySource, sync_account, sync_account_lifecycle};
+use super::super::{LibrarySource, sync_account_lifecycle};
+use super::sync_account;
 use super::{FakeSource, item, item_keys, page, seed_ready, test_db, test_encrypted_account};
 
 #[tokio::test]
@@ -42,7 +43,7 @@ async fn malformed_deletion_fails_page_without_advancing_sync_token() {
 
     // Sync token must remain at S1 and the failure must be surfaced in last_error.
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: None,
@@ -128,7 +129,7 @@ async fn concurrent_sync_conflict_aborts_without_clobbering_winner_or_inserting_
     // Winner's token S2, items (FRESH only, no GHOST), and NULL last_error
     // must remain completely intact.
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S2".to_string(),
             cycle: None,
@@ -230,7 +231,7 @@ async fn needs_resync_sweeps_upstream_deletions_across_multi_page_crash_resume()
         ]
     );
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Initializing {
             resume_token: "R1".to_string(),
             pending_sync_token: Some("S3".to_string()),
@@ -259,7 +260,7 @@ async fn needs_resync_sweeps_upstream_deletions_across_multi_page_crash_resume()
         vec!["K_KEEP_P1", "K_KEEP_P2", "K_NEW"]
     );
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S3".to_string(),
             cycle: None,
@@ -298,7 +299,7 @@ async fn needs_resync_empty_listing_sweeps_all_stale_items() {
     assert_eq!(report.deletions, 2);
     assert!(item_keys(&db, id).await.is_empty());
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::Ready {
             sync_token: "S2".to_string(),
             cycle: None,
@@ -421,7 +422,7 @@ async fn stale_token_rejection_transitions_ready_and_initializing_to_needs_resyn
         .expect_err("must return SyncTokenRejected");
     assert!(matches!(err, AppError::SyncTokenRejected(_)), "{err:?}");
     assert_eq!(
-        db.load_sync_state(id).await.expect("state"),
+        db.load_sync_cursor(id).await.expect("state").state,
         SyncState::NeedsResync
     );
 }
