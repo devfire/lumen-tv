@@ -60,11 +60,23 @@ pub(super) fn remaining_until(deadline: Instant) -> Option<Duration> {
     (deadline > now).then(|| deadline.saturating_duration_since(now))
 }
 
-fn is_auth_failure(status: reqwest::StatusCode) -> bool {
-    matches!(
-        status,
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-    ) || status.is_redirection()
+/// Whether a status condemns the account credential depends on the endpoint.
+/// A per-item image `403`/redirect may be one forbidden node, while `401`
+/// anywhere, or a sign-in redirect from an account-level endpoint, signals
+/// expired cookies (#41).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthScope {
+    Account,
+    PerItem,
+}
+
+fn is_auth_failure(status: reqwest::StatusCode, scope: AuthScope) -> bool {
+    match scope {
+        AuthScope::Account => {
+            status == reqwest::StatusCode::UNAUTHORIZED || status.is_redirection()
+        }
+        AuthScope::PerItem => status == reqwest::StatusCode::UNAUTHORIZED,
+    }
 }
 
 fn is_retryable_status(status: reqwest::StatusCode) -> bool {
@@ -144,6 +156,7 @@ async fn sleep_backoff(
 
 pub(super) async fn send_with_retry<F>(
     op: &'static str,
+    scope: AuthScope,
     policy: RetryPolicy,
     deadline: Instant,
     cancel: &CancellationToken,
@@ -197,7 +210,7 @@ where
         };
 
         let status = resp.status();
-        if is_auth_failure(status) {
+        if is_auth_failure(status, scope) {
             return Err(SendError::NeedsRelink);
         }
         if is_retryable_status(status) && attempt + 1 < max_attempts {
