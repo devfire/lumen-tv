@@ -4,9 +4,9 @@ use tokio_util::sync::CancellationToken;
 use crate::db::Db;
 use crate::db::sync::{SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
+use crate::model::{CollectionItem, LibraryPage};
 use crate::providers::google::parse::parse_library_page;
 use crate::providers::google::wire::{Wire, encode_fields};
-use crate::providers::model::{CollectionItem, LibraryPage};
 
 use super::super::{LibrarySource, sync_account_lifecycle};
 use super::sync_account;
@@ -83,15 +83,16 @@ async fn concurrent_sync_conflict_aborts_without_clobbering_winner_or_inserting_
                 .apply_sync_page(
                     self.account_id,
                     &cur,
-                    &[item("FRESH")],
-                    &["ALIVE".to_string()],
+                    &LibraryPage {
+                        items: vec![item("FRESH")],
+                        deletions: vec!["ALIVE".to_string()],
+                        ..Default::default()
+                    },
                     &SyncState::Ready {
                         sync_token: "S2".to_string(),
                         cycle: None,
                     },
                     SyncGenerationOp::Preserve,
-                    &[],
-                    &[],
                 )
                 .await?;
             // Return our stale view that still carries GHOST and S_STALE.
@@ -196,12 +197,9 @@ async fn needs_resync_sweeps_upstream_deletions_across_multi_page_crash_resume()
     db.apply_sync_page(
         id,
         &cur,
-        &[],
-        &[],
+        &LibraryPage::default(),
         &SyncState::NeedsResync,
         SyncGenerationOp::Preserve,
-        &[],
-        &[],
     )
     .await
     .expect("mark needs_resync");
@@ -279,12 +277,9 @@ async fn needs_resync_empty_listing_sweeps_all_stale_items() {
     db.apply_sync_page(
         id,
         &cur,
-        &[],
-        &[],
+        &LibraryPage::default(),
         &SyncState::NeedsResync,
         SyncGenerationOp::Preserve,
-        &[],
-        &[],
     )
     .await
     .expect("mark needs_resync");
@@ -316,28 +311,29 @@ async fn stale_token_rejection_transitions_ready_and_initializing_to_needs_resyn
     db.apply_sync_page(
         id,
         &init_cur,
-        &[item("KEEP"), item("STALE")],
-        &[],
+        &LibraryPage {
+            items: vec![item("KEEP"), item("STALE")],
+            collections: vec![
+                CollectionItem {
+                    collection_key: "ALB_KEEP".to_string(),
+                    title: Some("Keep".to_string()),
+                    item_count: 1,
+                    collection_type: 1,
+                },
+                CollectionItem {
+                    collection_key: "ALB_STALE".to_string(),
+                    title: Some("Stale".to_string()),
+                    item_count: 1,
+                    collection_type: 1,
+                },
+            ],
+            ..Default::default()
+        },
         &SyncState::Ready {
             sync_token: "S_STALE".to_string(),
             cycle: None,
         },
         SyncGenerationOp::StampAndSweep { generation: 1 },
-        &[
-            CollectionItem {
-                collection_key: "ALB_KEEP".to_string(),
-                title: Some("Keep".to_string()),
-                item_count: 1,
-                collection_type: 1,
-            },
-            CollectionItem {
-                collection_key: "ALB_STALE".to_string(),
-                title: Some("Stale".to_string()),
-                item_count: 1,
-                collection_type: 1,
-            },
-        ],
-        &[],
     )
     .await
     .expect("seed ready");
@@ -397,15 +393,12 @@ async fn stale_token_rejection_transitions_ready_and_initializing_to_needs_resyn
     db.apply_sync_page(
         id,
         &ready_cur,
-        &[],
-        &[],
+        &LibraryPage::default(),
         &SyncState::Initializing {
             resume_token: "R_STALE".to_string(),
             pending_sync_token: Some("S_PEND".to_string()),
         },
         SyncGenerationOp::Stamp { generation: 3 },
-        &[],
-        &[],
     )
     .await
     .expect("seed initializing");

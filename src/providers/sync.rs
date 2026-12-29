@@ -7,7 +7,8 @@ pub(crate) mod lifecycle;
 use crate::db::Db;
 use crate::db::sync::{SyncCursor, SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
-use crate::providers::model::{CachePurgeTarget, LibraryPage, SyncReport};
+use crate::model::LibraryPage;
+use crate::providers::model::{CachePurgeTarget, SyncReport};
 
 pub(crate) fn next_generation(current: i64) -> AppResult<i64> {
     current
@@ -57,16 +58,7 @@ impl<'a> SyncRun<'a> {
         let account_id = self.account_id;
         let commit = self
             .db
-            .apply_sync_page(
-                account_id,
-                &self.cursor,
-                &page.items,
-                &page.deletions,
-                next,
-                gen_op,
-                &page.collections,
-                &page.collection_deletions,
-            )
+            .apply_sync_page(account_id, &self.cursor, page, next, gen_op)
             .await?;
         self.cursor = commit.cursor;
 

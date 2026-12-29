@@ -3,7 +3,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::sync::{DeltaCycle, SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
-use crate::providers::model::{CollectionItem, LibraryPage};
+use crate::model::{CollectionItem, LibraryPage};
 
 use super::super::LibrarySource;
 use super::super::engine::MAX_PAGES_PER_RUN;
@@ -404,28 +404,29 @@ async fn delta_collection_deletion_removes_album_and_reports_count() {
     db.apply_sync_page(
         id,
         &init_cur,
-        &[item("K1")],
-        &[],
+        &LibraryPage {
+            items: vec![item("K1")],
+            collections: vec![
+                CollectionItem {
+                    collection_key: "ALB_KEEP".to_string(),
+                    title: Some("Keep".to_string()),
+                    item_count: 1,
+                    collection_type: 1,
+                },
+                CollectionItem {
+                    collection_key: "ALB_DEL".to_string(),
+                    title: Some("Deleted".to_string()),
+                    item_count: 0,
+                    collection_type: 1,
+                },
+            ],
+            ..Default::default()
+        },
         &SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: None,
         },
         SyncGenerationOp::StampAndSweep { generation: 1 },
-        &[
-            CollectionItem {
-                collection_key: "ALB_KEEP".to_string(),
-                title: Some("Keep".to_string()),
-                item_count: 1,
-                collection_type: 1,
-            },
-            CollectionItem {
-                collection_key: "ALB_DEL".to_string(),
-                title: Some("Deleted".to_string()),
-                item_count: 0,
-                collection_type: 1,
-            },
-        ],
-        &[],
     )
     .await
     .expect("seed");

@@ -1,6 +1,6 @@
 use crate::db::Db;
-use crate::providers::MediaKind;
-use crate::providers::model::MediaItem;
+use crate::model::MediaItem;
+use crate::model::MediaKind;
 
 mod page;
 mod resync;

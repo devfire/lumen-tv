@@ -9,7 +9,7 @@ use lumen_tv::config::Config;
 use lumen_tv::db::Db;
 use lumen_tv::db::accounts::Account;
 use lumen_tv::error::AppError;
-use lumen_tv::providers::ProviderKind;
+use lumen_tv::model::ProviderKind;
 
 /// Open the existing DB, migrate it, run `f`, and always close the DB.
 /// The result of `f` (or of migration) is returned unchanged.

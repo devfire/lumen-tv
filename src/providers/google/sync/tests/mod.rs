@@ -9,8 +9,9 @@ use crate::db::Db;
 use crate::db::accounts::AccountStatus;
 use crate::db::sync::{SyncCursor, SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
-use crate::providers::MediaKind;
-use crate::providers::model::{LibraryPage, MediaItem, SyncReport};
+use crate::model::MediaKind;
+use crate::model::{LibraryPage, MediaItem};
+use crate::providers::model::SyncReport;
 
 use super::{LibrarySource, sync_account_with_cache_purge};
 
@@ -142,15 +143,15 @@ pub(super) async fn seed_ready(
     db.apply_sync_page(
         id,
         &initial,
-        items,
-        &[],
+        &LibraryPage {
+            items: items.to_vec(),
+            ..Default::default()
+        },
         &SyncState::Ready {
             sync_token: sync_token.to_string(),
             cycle: None,
         },
         SyncGenerationOp::Stamp { generation: 1 },
-        &[],
-        &[],
     )
     .await
     .expect("seed ready")

@@ -1,5 +1,5 @@
 use crate::db::sync::{SyncGenerationOp, SyncState};
-use crate::providers::model::CollectionItem;
+use crate::model::{CollectionItem, LibraryPage};
 
 use super::{item, test_db};
 
@@ -20,15 +20,15 @@ async fn request_resync_transitions_ready_and_initializing_via_cas() {
         .apply_sync_page(
             id,
             &initial,
-            &[item("K1")],
-            &[],
+            &LibraryPage {
+                items: vec![item("K1")],
+                ..Default::default()
+            },
             &SyncState::Ready {
                 sync_token: "S1".to_string(),
                 cycle: None,
             },
             SyncGenerationOp::StampAndSweep { generation: 3 },
-            &[],
-            &[],
         )
         .await
         .expect("ready")
@@ -47,15 +47,12 @@ async fn request_resync_transitions_ready_and_initializing_via_cas() {
         .apply_sync_page(
             id,
             &after,
-            &[],
-            &[],
+            &LibraryPage::default(),
             &SyncState::Initializing {
                 resume_token: "R1".to_string(),
                 pending_sync_token: Some("S2".to_string()),
             },
             SyncGenerationOp::Stamp { generation: 4 },
-            &[],
-            &[],
         )
         .await
         .expect("init")
@@ -83,15 +80,15 @@ async fn migration_0009_transitions_pre_0006_ready_accounts_without_albums_to_ne
     db.apply_sync_page(
         legacy_id,
         &c1,
-        &[item("OLD1")],
-        &[],
+        &LibraryPage {
+            items: vec![item("OLD1")],
+            ..Default::default()
+        },
         &SyncState::Ready {
             sync_token: "S_OLD".to_string(),
             cycle: None,
         },
         SyncGenerationOp::StampAndSweep { generation: 1 },
-        &[],
-        &[],
     )
     .await
     .expect("seed legacy");
@@ -101,20 +98,21 @@ async fn migration_0009_transitions_pre_0006_ready_accounts_without_albums_to_ne
     db.apply_sync_page(
         modern_id,
         &c2,
-        &[item("NEW1")],
-        &[],
+        &LibraryPage {
+            items: vec![item("NEW1")],
+            collections: vec![CollectionItem {
+                collection_key: "ALB1".to_string(),
+                title: Some("Trip".to_string()),
+                item_count: 1,
+                collection_type: 1,
+            }],
+            ..Default::default()
+        },
         &SyncState::Ready {
             sync_token: "S_NEW".to_string(),
             cycle: None,
         },
         SyncGenerationOp::StampAndSweep { generation: 1 },
-        &[CollectionItem {
-            collection_key: "ALB1".to_string(),
-            title: Some("Trip".to_string()),
-            item_count: 1,
-            collection_type: 1,
-        }],
-        &[],
     )
     .await
     .expect("seed modern");

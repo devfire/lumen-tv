@@ -186,15 +186,15 @@ async fn gc_evicts_expired_lru_and_orphans() {
     let stale_tmp = dir.path().join(TMP_DIR_NAME).join("tmp-orphan.part");
     std::fs::write(&stale_tmp, b"partial").expect("tmp");
 
-    let report = gc_impl(
-        &db,
-        dir.path(),
-        &gc_cfg,
-        clock.as_ref(),
-        &HashSet::new(),
-        Some(&cache.inner.in_flight),
-        None,
-    )
+    let report = gc_impl(GcScope {
+        db: &db,
+        cache_dir: dir.path(),
+        config: &gc_cfg,
+        clock: clock.as_ref(),
+        active_keys: &HashSet::new(),
+        in_flight: Some(&cache.inner.in_flight),
+        orphan_min_age: None,
+    })
     .await
     .expect("gc");
     assert_eq!(report.expired_removed, 1);
@@ -411,15 +411,15 @@ async fn in_process_gc_spares_entry_entering_in_flight_after_active_keys_snapsho
     // Simulate GC having snapshotted `active_keys` BEFORE `refresh_handle`
     // started (passing an empty `active_keys` set while `in_flight` contains
     // the key). Re-checking `in_flight` must spare both the DB row and temp file.
-    let report = gc_impl(
-        &db,
-        dir.path(),
-        &cfg,
-        clock.as_ref(),
-        &HashSet::new(),
-        Some(&cache.inner.in_flight),
-        None,
-    )
+    let report = gc_impl(GcScope {
+        db: &db,
+        cache_dir: dir.path(),
+        config: &cfg,
+        clock: clock.as_ref(),
+        active_keys: &HashSet::new(),
+        in_flight: Some(&cache.inner.in_flight),
+        orphan_min_age: None,
+    })
     .await
     .expect("gc_impl");
     assert_eq!(report.expired_removed, 0);
@@ -498,15 +498,17 @@ async fn in_process_gc_does_not_delete_entry_refreshed_after_snapshot() {
     // Now run GC using the stale pre-refresh snapshot. Conditional deletes
     // must observe 0 rows affected and spare both refreshed DB rows and files.
     let report = gc_with_snapshot(
-        &db,
-        dir.path(),
-        &cfg,
-        clock.as_ref(),
+        GcScope {
+            db: &db,
+            cache_dir: dir.path(),
+            config: &cfg,
+            clock: clock.as_ref(),
+            active_keys: &HashSet::new(),
+            in_flight: Some(&cache.inner.in_flight),
+            orphan_min_age: None,
+        },
         stale_snapshot,
         &HashSet::new(),
-        &HashSet::new(),
-        Some(&cache.inner.in_flight),
-        None,
     )
     .await
     .expect("gc_with_snapshot");
@@ -740,9 +742,10 @@ async fn sync_purges_cached_files_for_deleted_swept_trashed_archived_and_locked_
     use std::collections::VecDeque;
 
     use crate::db::sync::{SyncGenerationOp, SyncState};
-    use crate::providers::MediaKind;
+    use crate::model::MediaKind;
+    use crate::model::{LibraryPage, MediaItem};
     use crate::providers::google::sync::{LibrarySource, sync_account_with_cache_purge};
-    use crate::providers::model::{CachePurgeTarget, LibraryPage, MediaItem};
+    use crate::providers::model::CachePurgeTarget;
     use tokio_util::sync::CancellationToken;
 
     struct FakeLibrary {
@@ -845,15 +848,15 @@ async fn sync_purges_cached_files_for_deleted_swept_trashed_archived_and_locked_
     db.apply_sync_page(
         acct,
         &initial_cursor,
-        &initial_items,
-        &[],
+        &LibraryPage {
+            items: initial_items.to_vec(),
+            ..Default::default()
+        },
         &SyncState::Ready {
             sync_token: "S1".to_string(),
             cycle: None,
         },
         SyncGenerationOp::StampAndSweep { generation: 1 },
-        &[],
-        &[],
     )
     .await
     .expect("seed sync");

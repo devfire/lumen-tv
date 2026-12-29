@@ -17,8 +17,8 @@ use super::wire::{
     nested_string, nested_varint, parse_fields, sub_fields,
 };
 
-use crate::providers::MediaKind;
-use crate::providers::model::{CollectionItem, LibraryPage, MediaItem};
+use crate::model::MediaKind;
+use crate::model::{CollectionItem, LibraryPage, MediaItem};
 
 fn media_kind_from_google_type(t: u64) -> MediaKind {
     match t {

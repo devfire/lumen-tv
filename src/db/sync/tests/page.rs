@@ -1,5 +1,6 @@
 use crate::db::sync::{DeltaCycle, SyncGenerationOp, SyncState};
 use crate::error::AppError;
+use crate::model::LibraryPage;
 
 use super::{item, test_db};
 
@@ -16,12 +17,12 @@ async fn page_and_state_commit_together() {
         .apply_sync_page(
             id,
             &initial,
-            &[item("K1"), item("K2")],
-            &[],
+            &LibraryPage {
+                items: vec![item("K1"), item("K2")],
+                ..Default::default()
+            },
             &next,
             SyncGenerationOp::Stamp { generation: 1 },
-            &[],
-            &[],
         )
         .await
         .expect("apply");
@@ -42,15 +43,16 @@ async fn page_and_state_commit_together() {
         .apply_sync_page(
             id,
             &cursor,
-            &[item("K1")],
-            &["K2".to_string()],
+            &LibraryPage {
+                items: vec![item("K1")],
+                deletions: vec!["K2".to_string()],
+                ..Default::default()
+            },
             &SyncState::Ready {
                 sync_token: "S1".to_string(),
                 cycle: None,
             },
             SyncGenerationOp::StampAndSweep { generation: 1 },
-            &[],
-            &[],
         )
         .await
         .expect("reapply");
@@ -84,15 +86,15 @@ async fn apply_sync_page_cas_rejects_concurrent_writers_and_rolls_back() {
         .apply_sync_page(
             id,
             &init_b,
-            &[item("REAL")],
-            &[],
+            &LibraryPage {
+                items: vec![item("REAL")],
+                ..Default::default()
+            },
             &SyncState::Ready {
                 sync_token: "S1".to_string(),
                 cycle: None,
             },
             SyncGenerationOp::StampAndSweep { generation: 1 },
-            &[],
-            &[],
         )
         .await
         .expect("process B wins initial insert")
@@ -102,15 +104,15 @@ async fn apply_sync_page_cas_rejects_concurrent_writers_and_rolls_back() {
         .apply_sync_page(
             id,
             &init_a,
-            &[item("GHOST_INIT")],
-            &[],
+            &LibraryPage {
+                items: vec![item("GHOST_INIT")],
+                ..Default::default()
+            },
             &SyncState::Ready {
                 sync_token: "S_A".to_string(),
                 cycle: None,
             },
             SyncGenerationOp::StampAndSweep { generation: 1 },
-            &[],
-            &[],
         )
         .await
         .expect_err("process A must fail CAS on initial insert");
@@ -133,12 +135,12 @@ async fn apply_sync_page_cas_rejects_concurrent_writers_and_rolls_back() {
         .apply_sync_page(
             id,
             &snap_a,
-            &[item("MID")],
-            &[],
+            &LibraryPage {
+                items: vec![item("MID")],
+                ..Default::default()
+            },
             &mid_state,
             SyncGenerationOp::Preserve,
-            &[],
-            &[],
         )
         .await
         .expect("mid-cycle commit succeeds")
@@ -151,15 +153,16 @@ async fn apply_sync_page_cas_rejects_concurrent_writers_and_rolls_back() {
         .apply_sync_page(
             id,
             &snap_b,
-            &[item("GHOST_MID")],
-            &["REAL".to_string()],
+            &LibraryPage {
+                items: vec![item("GHOST_MID")],
+                deletions: vec!["REAL".to_string()],
+                ..Default::default()
+            },
             &SyncState::Ready {
                 sync_token: "S_B".to_string(),
                 cycle: None,
             },
             SyncGenerationOp::Preserve,
-            &[],
-            &[],
         )
         .await
         .expect_err("stale mid-cycle snapshot must fail CAS");
@@ -197,15 +200,15 @@ async fn apply_sync_page_stamp_and_sweep_isolates_accounts_and_preserves_mid_cyc
         .apply_sync_page(
             a1,
             &c1,
-            &[item("KEEP"), item("STALE")],
-            &[],
+            &LibraryPage {
+                items: vec![item("KEEP"), item("STALE")],
+                ..Default::default()
+            },
             &SyncState::Ready {
                 sync_token: "S1".to_string(),
                 cycle: None,
             },
             SyncGenerationOp::StampAndSweep { generation: 1 },
-            &[],
-            &[],
         )
         .await
         .expect("seed a1")
@@ -214,15 +217,15 @@ async fn apply_sync_page_stamp_and_sweep_isolates_accounts_and_preserves_mid_cyc
     db.apply_sync_page(
         a2,
         &c2,
-        &[item("OTHER_ACCT")],
-        &[],
+        &LibraryPage {
+            items: vec![item("OTHER_ACCT")],
+            ..Default::default()
+        },
         &SyncState::Ready {
             sync_token: "S_OTHER".to_string(),
             cycle: None,
         },
         SyncGenerationOp::Preserve,
-        &[],
-        &[],
     )
     .await
     .expect("seed a2");
@@ -238,8 +241,7 @@ async fn apply_sync_page_stamp_and_sweep_isolates_accounts_and_preserves_mid_cyc
         .apply_sync_page(
             a1,
             &c1,
-            &[],
-            &[],
+            &LibraryPage::default(),
             &SyncState::Ready {
                 sync_token: "S1".to_string(),
                 cycle: Some(DeltaCycle {
@@ -249,8 +251,6 @@ async fn apply_sync_page_stamp_and_sweep_isolates_accounts_and_preserves_mid_cyc
                 }),
             },
             SyncGenerationOp::Preserve,
-            &[],
-            &[],
         )
         .await
         .expect("mid-cycle")
@@ -268,15 +268,15 @@ async fn apply_sync_page_stamp_and_sweep_isolates_accounts_and_preserves_mid_cyc
         .apply_sync_page(
             a1,
             &c1,
-            &[item("KEEP")],
-            &[],
+            &LibraryPage {
+                items: vec![item("KEEP")],
+                ..Default::default()
+            },
             &SyncState::Initializing {
                 resume_token: "IR1".to_string(),
                 pending_sync_token: Some("S3".to_string()),
             },
             SyncGenerationOp::Stamp { generation: 2 },
-            &[],
-            &[],
         )
         .await
         .expect("stamp gen 2")
@@ -295,15 +295,15 @@ async fn apply_sync_page_stamp_and_sweep_isolates_accounts_and_preserves_mid_cyc
         .apply_sync_page(
             a1,
             &c1,
-            &[item("NEW")],
-            &[],
+            &LibraryPage {
+                items: vec![item("NEW")],
+                ..Default::default()
+            },
             &SyncState::Ready {
                 sync_token: "S3".to_string(),
                 cycle: None,
             },
             SyncGenerationOp::StampAndSweep { generation: 2 },
-            &[],
-            &[],
         )
         .await
         .expect("sweep gen 2");

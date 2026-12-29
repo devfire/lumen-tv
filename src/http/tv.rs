@@ -29,9 +29,8 @@ use tokio_util::io::ReaderStream;
 use crate::cache::CacheHit;
 use crate::db::media::MediaRecord;
 use crate::error::{AppError, AppResult};
-use crate::providers::{
-    ByteRangeHeader, MediaKind, MediaRef, OriginError, SizeBucket, VideoResponse,
-};
+use crate::model::MediaKind;
+use crate::providers::{ByteRangeHeader, MediaRef, OriginError, SizeBucket, VideoResponse};
 use crate::slideshow::{self, SlideEntry};
 
 use self::slide_request::{PeekQuery, SlideRequest, parse_bucket};
@@ -123,7 +122,7 @@ pub async fn get_albums(
     State(state): State<AppState>,
     DeviceAuth(device): DeviceAuth,
 ) -> AppResult<Json<AlbumsResponse>> {
-    let summaries = state.db.list_albums_for_device(device.id).await?;
+    let summaries = slideshow::list_albums(&state.db, &state.slideshow_cache, device.id).await?;
     let albums = summaries
         .into_iter()
         .map(|s| AlbumDto {
@@ -172,7 +171,8 @@ pub async fn get_me(
     DeviceAuth(device): DeviceAuth,
 ) -> AppResult<Json<MeResponse>> {
     let accounts = state.db.device_accounts(device.id).await?;
-    let item_count = state.db.count_eligible_media(device.id).await?;
+    let item_count =
+        slideshow::eligible_count(&state.db, &state.slideshow_cache, device.id).await?;
     let accounts = accounts
         .into_iter()
         .map(|a| MeAccount {
@@ -202,6 +202,7 @@ pub async fn get_slideshow_next(
 ) -> AppResult<Json<SlideResponse>> {
     let next = slideshow::next_slide(
         &state.db,
+        &state.slideshow_cache,
         &device,
         query.position,
         slideshow::PREFETCH_LOOKAHEAD,
@@ -238,9 +239,15 @@ pub async fn get_slideshow_prev(
         query,
     }: SlideRequest,
 ) -> AppResult<Json<SlideResponse>> {
-    let (entry, total) = slideshow::prev_slide(&state.db, &device, query.position, album.as_ref())
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let (entry, total) = slideshow::prev_slide(
+        &state.db,
+        &state.slideshow_cache,
+        &device,
+        query.position,
+        album.as_ref(),
+    )
+    .await?
+    .ok_or(AppError::NotFound)?;
 
     Ok(Json(SlideResponse {
         position: entry.position,
@@ -264,8 +271,15 @@ pub async fn get_slideshow_peek(
         .unwrap_or(slideshow::DEFAULT_PEEK)
         .min(slideshow::MAX_PEEK);
 
-    let (entries, total) =
-        slideshow::peek_slides(&state.db, &device, query.position, n, album.as_ref()).await?;
+    let (entries, total) = slideshow::peek_slides(
+        &state.db,
+        &state.slideshow_cache,
+        &device,
+        query.position,
+        n,
+        album.as_ref(),
+    )
+    .await?;
     let items = entries
         .iter()
         .map(|entry| slide_entry_to_peek(entry, bucket))

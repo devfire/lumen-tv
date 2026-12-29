@@ -6,8 +6,8 @@ use sqlx::Row;
 use crate::db::media::is_slideshow_eligible;
 use crate::db::{Db, now_ms, rollback_tx};
 use crate::error::{AppError, AppResult};
-use crate::providers::ProviderKind;
-use crate::providers::model::{CollectionItem, MediaItem};
+use crate::model::ProviderKind;
+use crate::model::{CollectionItem, LibraryPage, MediaItem};
 
 use super::{PurgedCacheFile, SyncCursor, SyncGenerationOp, SyncPageCommit, SyncState};
 
@@ -313,17 +313,13 @@ impl Db {
     /// compare-and-swap against `expected`. Returns the updated [`SyncPageCommit`]
     /// on success, or [`AppError::SyncConflict`] (with the entire transaction
     /// rolled back) if another sync process concurrently modified `sync_state`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn apply_sync_page(
         &self,
         account_id: i64,
         expected: &SyncCursor,
-        items: &[MediaItem],
-        deletions: &[String],
+        page: &LibraryPage,
         next: &SyncState,
         gen_op: SyncGenerationOp,
-        collections: &[CollectionItem],
-        collection_deletions: &[String],
     ) -> AppResult<SyncPageCommit> {
         next.validate_for_persist()?;
         let (next_generation, sweep) = gen_op.resolve(expected.sync_generation, next)?;
@@ -367,14 +363,20 @@ impl Db {
             &mut tx,
             account_id,
             &account_provider,
-            items,
+            &page.items,
             next_generation,
             &mut purged_cache_files,
         )
         .await?;
-        delete_media_items(&mut tx, account_id, deletions, &mut purged_cache_files).await?;
-        upsert_albums(&mut tx, account_id, collections, next_generation).await?;
-        delete_albums(&mut tx, account_id, collection_deletions).await?;
+        delete_media_items(
+            &mut tx,
+            account_id,
+            &page.deletions,
+            &mut purged_cache_files,
+        )
+        .await?;
+        upsert_albums(&mut tx, account_id, &page.collections, next_generation).await?;
+        delete_albums(&mut tx, account_id, &page.collection_deletions).await?;
 
         let (swept_items, swept_albums) = if sweep {
             sweep_stale_generation(

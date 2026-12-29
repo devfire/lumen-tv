@@ -6,7 +6,7 @@ use crate::crypto::{SecretText, constant_time_eq, is_sha256_hex, random_token, s
 use crate::db::accounts::AccountStatus;
 use crate::db::{Db, rollback_tx};
 use crate::error::{AppError, AppResult};
-use crate::providers::ProviderKind;
+use crate::model::ProviderKind;
 
 use super::{
     Device, DeviceAccountSummary, DeviceDashboardRow, LAST_SEEN_THROTTLE_MS, device_from_row,

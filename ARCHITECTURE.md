@@ -10,12 +10,13 @@ notes; this file maps the modules and records the rules that span them.
 | `src/main.rs`, `src/cli/` | The `lumen` CLI, where concrete parts are wired together |
 | `src/config.rs` | Defaults, TOML file and environment overlay |
 | `src/crypto.rs` | Credential encryption, secret wrappers, token generation and hashing |
+| `src/model.rs` | Library types shared by providers and storage |
 | `src/db/`, `migrations/` | SQLite persistence (runtime-checked sqlx queries) |
-| `src/providers/` | Provider-neutral ports, models, sync lifecycle and the HTTP retry layer |
+| `src/providers/` | Provider-neutral ports, sync lifecycle and the HTTP retry layer |
 | `src/providers/google/`, `src/providers/amazon/` | Everything specific to one upstream |
 | `src/sync_worker.rs` | Periodic and on-demand sync, cache janitor |
 | `src/cache.rs` | Disk image cache |
-| `src/slideshow.rs` | Slideshow ordering |
+| `src/slideshow.rs`, `src/slideshow/` | Slideshow ordering and its caches |
 | `src/http/`, `templates/` | TV API, pairing and admin web UI |
 
 ## Rules that span modules

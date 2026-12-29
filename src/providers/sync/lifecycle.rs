@@ -2,9 +2,9 @@
 //! around a provider's credential decoding and sync run.
 
 use crate::db::Db;
-use crate::db::accounts::{Account, AccountStatus};
+use crate::db::accounts::{AccountStatus, SealedAccount};
 use crate::error::{AppError, AppResult};
-use crate::providers::ProviderKind;
+use crate::model::ProviderKind;
 
 use crate::providers::model::SyncReport;
 
@@ -88,14 +88,15 @@ pub(crate) async fn sync_lifecycle<C, D, F, Fut>(
     run_sync: F,
 ) -> AppResult<SyncReport>
 where
-    D: FnOnce(&Account) -> AppResult<C>,
+    D: FnOnce(&SealedAccount) -> AppResult<C>,
     F: FnOnce(C) -> Fut,
     Fut: Future<Output = AppResult<SyncReport>>,
 {
-    let account = db
-        .get_account(account_id)
+    let sealed = db
+        .get_sealed_account(account_id)
         .await?
         .ok_or(AppError::NotFound)?;
+    let account = &sealed.account;
     if account.provider != provider {
         return Err(AppError::Internal(format!(
             "account {account_id} is provider {}, expected {}",
@@ -108,7 +109,7 @@ where
     let mut phase = SyncPhase::BeforeSyncing;
 
     let result: AppResult<SyncReport> = async {
-        let credentials = decode(&account)?;
+        let credentials = decode(&sealed)?;
 
         if prior_status != AccountStatus::NeedsRelink {
             let updated = db

@@ -220,13 +220,14 @@ impl GoogleAuthCache {
         &self,
         account_id: i64,
     ) -> Result<(Arc<AccountAuth>, i64), OriginError> {
-        let Some(account) = self.db.get_account(account_id).await.map_err(|e| {
+        let Some(sealed) = self.db.get_sealed_account(account_id).await.map_err(|e| {
             OriginError::Upstream(format!("failed loading account {account_id}: {e}"))
         })?
         else {
             self.invalidate_account(account_id);
             return Err(OriginError::NotFound);
         };
+        let account = &sealed.account;
 
         if account.status == AccountStatus::NeedsRelink {
             self.invalidate_account_if_generation(account_id, account.secret_generation);
@@ -234,7 +235,7 @@ impl GoogleAuthCache {
         }
 
         let secret_generation = account.secret_generation;
-        let Some(secret_blob) = account.secret_enc.as_deref() else {
+        let Some(secret_blob) = sealed.secret_enc.as_deref() else {
             self.invalidate_account_if_generation(account_id, secret_generation);
             return Err(OriginError::NeedsRelink);
         };
@@ -242,7 +243,7 @@ impl GoogleAuthCache {
 
         let auth = self
             .get_or_insert_with(account_id, secret_generation, fingerprint, || {
-                decode_credentials(&account, &self.master_key)
+                decode_credentials(&sealed, &self.master_key)
             })
             .map_err(|e| OriginError::Upstream(e.to_string()))?;
         Ok((auth, secret_generation))
@@ -731,7 +732,7 @@ mod tests {
         let media = MediaRef {
             media_id: 1,
             account_id: acct.id,
-            provider: crate::providers::ProviderKind::Google,
+            provider: crate::model::ProviderKind::Google,
             provider_key: "KEY1".to_string(),
             content_version: 0,
             width: Some(1280),
@@ -937,7 +938,7 @@ mod tests {
         let media = MediaRef {
             media_id: 1,
             account_id: acct.id,
-            provider: crate::providers::ProviderKind::Google,
+            provider: crate::model::ProviderKind::Google,
             provider_key: "KEY1".to_string(),
             content_version: 0,
             width: Some(1280),
@@ -1029,7 +1030,7 @@ mod tests {
         let media = MediaRef {
             media_id: 1,
             account_id: acct.id,
-            provider: crate::providers::ProviderKind::Google,
+            provider: crate::model::ProviderKind::Google,
             provider_key: "KEY1".to_string(),
             content_version: 0,
             width: Some(1280),
@@ -1162,7 +1163,7 @@ mod tests {
         let media = MediaRef {
             media_id: 1,
             account_id: acct.id,
-            provider: crate::providers::ProviderKind::Google,
+            provider: crate::model::ProviderKind::Google,
             provider_key: "KEY1".to_string(),
             content_version: 0,
             width: Some(1280),

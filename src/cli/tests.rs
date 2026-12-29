@@ -187,7 +187,7 @@ fn pair_and_google_lifecycle_cli_subcommands_parse() {
 async fn unlink_rejects_account_of_other_provider() {
     use lumen_tv::db::Db;
     use lumen_tv::error::AppError;
-    use lumen_tv::providers::ProviderKind;
+    use lumen_tv::model::ProviderKind;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let data_dir = dir.path().join("data");

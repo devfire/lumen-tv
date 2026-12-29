@@ -17,7 +17,7 @@ use sqlx::Row;
 use crate::crypto::SecretText;
 use crate::db::accounts::AccountStatus;
 use crate::error::{AppError, AppResult};
-use crate::providers::ProviderKind;
+use crate::model::ProviderKind;
 
 mod pairing;
 mod store;

@@ -14,8 +14,9 @@ use crate::db::Db;
 use crate::db::accounts::AccountStatus;
 use crate::db::sync::SyncState;
 use crate::error::{AppError, AppResult};
+use crate::model::{MediaKind, ProviderKind};
 use crate::providers::http::{Jitter, RetryPolicy};
-use crate::providers::{ImageOrigin, MediaKind, MediaRef, OriginError, ProviderKind, SizeBucket};
+use crate::providers::{ImageOrigin, MediaRef, OriginError, SizeBucket};
 
 use super::api::AmazonApi;
 use super::auth::{AmazonCookies, AmazonRegion, MAX_COOKIES_INPUT_BYTES};
@@ -397,8 +398,8 @@ impl AmazonLibrarySource for ScriptedAmazonSource {
     }
 }
 
-fn dummy_item(key: &str) -> crate::providers::model::MediaItem {
-    crate::providers::model::MediaItem {
+fn dummy_item(key: &str) -> crate::model::MediaItem {
+    crate::model::MediaItem {
         media_key: key.to_string(),
         dedup_key: format!("md5-{key}"),
         kind: MediaKind::Photo,

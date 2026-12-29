@@ -2,9 +2,9 @@
 
 use crate::crypto::{MasterKey, SecretText, sha256_hex};
 use crate::db::Db;
-use crate::db::accounts::Account;
+use crate::db::accounts::SealedAccount;
 use crate::error::{AppError, AppResult};
-use crate::providers::ProviderKind;
+use crate::model::ProviderKind;
 use crate::providers::model::SyncReport;
 use crate::providers::sync::lifecycle::sync_lifecycle;
 
@@ -20,15 +20,16 @@ pub struct AccountCredentials {
 }
 
 pub(in crate::providers::google) fn decode_credentials(
-    account: &Account,
+    sealed: &SealedAccount,
     key: &MasterKey,
 ) -> AppResult<AccountCredentials> {
-    let secret_fingerprint = account
+    let secret_fingerprint = sealed
         .secret_enc
         .as_deref()
         .map(sha256_hex)
         .unwrap_or_default();
-    let master_token = account.master_token(key)?;
+    let master_token = sealed.master_token(key)?;
+    let account = &sealed.account;
     let email = account
         .email
         .clone()

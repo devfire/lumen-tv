@@ -13,7 +13,7 @@ use sqlx::Row;
 
 use crate::crypto::{MasterKey, SecretText};
 use crate::error::{AppError, AppResult};
-use crate::providers::ProviderKind;
+use crate::model::ProviderKind;
 
 use super::resync::ResyncPolicy;
 use super::sync::PurgedCacheFile;
@@ -56,7 +56,6 @@ pub struct Account {
     pub id: i64,
     pub provider: ProviderKind,
     pub email: Option<String>,
-    pub secret_enc: Option<Vec<u8>>,
     pub android_id: Option<String>,
     pub status: AccountStatus,
     pub secret_generation: i64,
@@ -64,6 +63,15 @@ pub struct Account {
     /// Last successful sync completion (`sync_state.last_sync_at`, ms).
     pub last_sync_at: Option<i64>,
     pub created_at: i64,
+}
+
+/// An [`Account`] together with its encrypted credentials, read in one row so
+/// the ciphertext always matches `account.secret_generation`. Only code that
+/// authenticates against a provider needs this.
+#[derive(Debug, Clone)]
+pub struct SealedAccount {
+    pub account: Account,
+    pub secret_enc: Option<Vec<u8>>,
 }
 
 /// Result of deleting an account, including committed cache file paths that
@@ -100,6 +108,27 @@ fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
 
+/// `accounts` joined with `sync_state`, selecting the columns read by
+/// [`account_from_row`] plus `$extra_columns`.
+macro_rules! select_accounts_sql {
+    ($extra_columns:literal, $tail:literal) => {
+        concat!(
+            "SELECT a.id, a.provider, a.email, a.android_id, a.status, \
+                    a.secret_generation, a.created_at, a.resync_interval_secs, s.last_sync_at",
+            $extra_columns,
+            " FROM accounts a LEFT JOIN sync_state s ON s.account_id = a.id ",
+            $tail
+        )
+    };
+}
+
+fn sealed_account_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<SealedAccount> {
+    Ok(SealedAccount {
+        account: account_from_row(row)?,
+        secret_enc: row.try_get("secret_enc")?,
+    })
+}
+
 fn account_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<Account> {
     let provider_raw: String = row.try_get("provider")?;
     let provider: ProviderKind = provider_raw.parse()?;
@@ -109,7 +138,6 @@ fn account_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<Account> {
         id: row.try_get("id")?,
         provider,
         email: row.try_get("email")?,
-        secret_enc: row.try_get("secret_enc")?,
         android_id: row.try_get("android_id")?,
         status,
         secret_generation: row.try_get("secret_generation")?,
@@ -119,7 +147,7 @@ fn account_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<Account> {
     })
 }
 
-impl Account {
+impl SealedAccount {
     /// Decrypt the stored master token. Fails if the row has no secret or
     /// the ciphertext belongs to a different account/key (AAD mismatch).
     pub fn master_token(&self, key: &MasterKey) -> AppResult<SecretText> {
@@ -127,7 +155,8 @@ impl Account {
             .secret_enc
             .as_deref()
             .ok_or(AppError::Crypto("account has no stored secret"))?;
-        let plain = key.decrypt(blob, &account_aad(self.id, self.provider))?;
+        let Account { id, provider, .. } = self.account;
+        let plain = key.decrypt(blob, &account_aad(id, provider))?;
         // Borrow as UTF-8 first so `plain` (Zeroizing) is zeroized on drop
         // on both success and error paths; never move it into String::from_utf8.
         let text = std::str::from_utf8(&plain)
@@ -231,16 +260,10 @@ impl Db {
         .execute(&mut *tx)
         .await?;
 
-        let row = sqlx::query(
-            "SELECT a.id, a.provider, a.email, a.secret_enc, a.android_id, a.status, \
-                    a.secret_generation, a.created_at, a.resync_interval_secs, s.last_sync_at \
-             FROM accounts a \
-             LEFT JOIN sync_state s ON s.account_id = a.id \
-             WHERE a.id = ?",
-        )
-        .bind(account_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let row = sqlx::query(select_accounts_sql!("", "WHERE a.id = ?"))
+            .bind(account_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         tx.commit().await?;
 
         row.as_ref()
@@ -252,40 +275,40 @@ impl Db {
     }
 
     pub async fn get_account(&self, account_id: i64) -> AppResult<Option<Account>> {
-        let row = sqlx::query(
-            "SELECT a.id, a.provider, a.email, a.secret_enc, a.android_id, a.status, \
-                    a.secret_generation, a.created_at, a.resync_interval_secs, s.last_sync_at \
-             FROM accounts a \
-             LEFT JOIN sync_state s ON s.account_id = a.id \
-             WHERE a.id = ?",
-        )
-        .bind(account_id)
-        .fetch_optional(&self.read_pool)
-        .await?;
+        let row = sqlx::query(select_accounts_sql!("", "WHERE a.id = ?"))
+            .bind(account_id)
+            .fetch_optional(&self.read_pool)
+            .await?;
         row.as_ref().map(account_from_row).transpose()
     }
 
+    /// [`Self::get_account`] including the encrypted credentials.
+    pub async fn get_sealed_account(&self, account_id: i64) -> AppResult<Option<SealedAccount>> {
+        let row = sqlx::query(select_accounts_sql!(", a.secret_enc", "WHERE a.id = ?"))
+            .bind(account_id)
+            .fetch_optional(&self.read_pool)
+            .await?;
+        row.as_ref().map(sealed_account_from_row).transpose()
+    }
+
     pub async fn list_accounts(&self) -> AppResult<Vec<Account>> {
-        let rows = sqlx::query(
-            "SELECT a.id, a.provider, a.email, a.secret_enc, a.android_id, a.status, \
-                    a.secret_generation, a.created_at, a.resync_interval_secs, s.last_sync_at \
-             FROM accounts a \
-             LEFT JOIN sync_state s ON s.account_id = a.id \
-             ORDER BY a.id",
-        )
-        .fetch_all(&self.read_pool)
-        .await?;
+        let rows = sqlx::query(select_accounts_sql!("", "ORDER BY a.id"))
+            .fetch_all(&self.read_pool)
+            .await?;
         rows.iter().map(account_from_row).collect()
     }
 
     /// Verify every account with stored encrypted credentials can be decrypted
     /// with `key`. Read-only; returns the count of accounts verified.
     pub async fn verify_account_credentials(&self, key: &MasterKey) -> AppResult<usize> {
-        let accounts = self.list_accounts().await?;
+        let rows = sqlx::query(select_accounts_sql!(", a.secret_enc", "ORDER BY a.id"))
+            .fetch_all(&self.read_pool)
+            .await?;
         let mut verified = 0usize;
-        for account in &accounts {
-            if account.secret_enc.is_some() {
-                let _token = account.master_token(key)?;
+        for row in &rows {
+            let sealed = sealed_account_from_row(row)?;
+            if sealed.secret_enc.is_some() {
+                let _token = sealed.master_token(key)?;
                 verified += 1;
             }
         }
@@ -464,6 +487,21 @@ mod tests {
         (db, MasterKey::generate().expect("key"))
     }
 
+    async fn sealed(db: &Db, account_id: i64) -> SealedAccount {
+        db.get_sealed_account(account_id)
+            .await
+            .expect("get")
+            .expect("some")
+    }
+
+    async fn stored_token(db: &Db, key: &MasterKey, account_id: i64) -> String {
+        let token = sealed(db, account_id)
+            .await
+            .master_token(key)
+            .expect("decrypt");
+        token.expose().to_string()
+    }
+
     #[tokio::test]
     async fn upsert_roundtrip_decrypts_updates_android_id_and_bumps_generation() {
         let (db, key) = test_db().await;
@@ -471,10 +509,7 @@ mod tests {
             .upsert_google_account(&key, "a@b.c", &SecretText::new("master-1"), "android-first")
             .await
             .expect("insert");
-        assert_eq!(
-            first.master_token(&key).expect("decrypt").expose(),
-            "master-1"
-        );
+        assert_eq!(stored_token(&db, &key, first.id).await, "master-1");
         assert_eq!(first.android_id.as_deref(), Some("android-first"));
         assert_eq!(first.secret_generation, 1);
 
@@ -496,10 +531,7 @@ mod tests {
         assert_eq!(second.android_id.as_deref(), Some("android-second"));
         assert_eq!(second.status, AccountStatus::Ok);
         assert_eq!(second.secret_generation, 2);
-        assert_eq!(
-            second.master_token(&key).expect("decrypt").expose(),
-            "master-2"
-        );
+        assert_eq!(stored_token(&db, &key, second.id).await, "master-2");
 
         // sync_state row created exactly once for the account.
         let state: String =
@@ -522,8 +554,8 @@ mod tests {
             .upsert_google_account(&key, "b@b.c", &SecretText::new("master-b"), "android-b")
             .await
             .expect("b");
-        let mut swapped = b.clone();
-        swapped.secret_enc = a.secret_enc.clone();
+        let mut swapped = sealed(&db, b.id).await;
+        swapped.secret_enc = sealed(&db, a.id).await.secret_enc;
         assert!(swapped.master_token(&key).is_err());
     }
 

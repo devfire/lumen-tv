@@ -11,9 +11,10 @@ use tokio::sync::Notify;
 
 use crate::config::CacheConfig;
 use crate::db::Db;
-use crate::providers::{FetchMeta, ImageOrigin, ProviderKind};
+use crate::model::ProviderKind;
+use crate::providers::{FetchMeta, ImageOrigin};
 
-use super::gc::{gc_impl, gc_with_snapshot, scan_cache_files};
+use super::gc::{GcScope, gc_impl, gc_with_snapshot, scan_cache_files};
 use super::paths::{rel_path_for_object, representation_etag, resolve_entry_path};
 use super::{
     CacheError, CacheLock, CacheStatus, FETCH_CONCURRENCY, OFFLINE_ORPHAN_GRACE, PassThroughCache,

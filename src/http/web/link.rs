@@ -8,7 +8,7 @@ use crate::crypto::SecretText;
 use crate::db::accounts::Account;
 use crate::error::{AppError, AppResult};
 use crate::http::AppState;
-use crate::providers::ProviderKind;
+use crate::model::ProviderKind;
 use crate::providers::amazon::auth::AmazonRegion;
 use crate::sync_worker::TriggerOutcome;
 

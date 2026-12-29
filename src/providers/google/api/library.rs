@@ -5,8 +5,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
+use crate::model::LibraryPage;
 use crate::providers::http::{Call, Sent};
-use crate::providers::model::LibraryPage;
 
 use super::super::auth::AccountAuth;
 use super::super::parse::parse_library_page;

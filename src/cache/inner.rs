@@ -15,7 +15,7 @@ use crate::db::Db;
 use crate::error::AppResult;
 use crate::providers::ImageOrigin;
 
-use super::gc::{GcReport, gc_impl};
+use super::gc::{GcReport, GcScope, gc_impl};
 use super::lock::CacheLock;
 use super::types::{CacheDrainReport, Clock, CommittedObject, SharedFetchError};
 
@@ -236,15 +236,15 @@ impl Inner {
     pub(super) async fn run_gc(&self) -> AppResult<GcReport> {
         let _gc_guard = self.gc_lock.lock().await;
         let active_keys = self.snapshot_active_keys();
-        let report = gc_impl(
-            &self.db,
-            &self.cache_dir,
-            &self.config,
-            self.clock.as_ref(),
-            &active_keys,
-            Some(&self.in_flight),
-            None,
-        )
+        let report = gc_impl(GcScope {
+            db: &self.db,
+            cache_dir: &self.cache_dir,
+            config: &self.config,
+            clock: self.clock.as_ref(),
+            active_keys: &active_keys,
+            in_flight: Some(&self.in_flight),
+            orphan_min_age: None,
+        })
         .await?;
         self.approx_bytes
             .store(report.bytes_remaining, Ordering::SeqCst);

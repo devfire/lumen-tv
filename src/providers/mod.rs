@@ -14,7 +14,6 @@ pub mod sync;
 
 use std::io;
 use std::pin::Pin;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -26,74 +25,7 @@ use tokio::io::AsyncWrite;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::media::MediaRecord;
-use crate::error::AppError;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProviderKind {
-    Google,
-    Amazon,
-}
-
-impl ProviderKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Google => "google",
-            Self::Amazon => "amazon",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "google" => Some(Self::Google),
-            "amazon" => Some(Self::Amazon),
-            _ => None,
-        }
-    }
-}
-
-impl FromStr for ProviderKind {
-    type Err = AppError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s).ok_or_else(|| AppError::Internal(format!("unknown provider {s:?}")))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MediaKind {
-    Photo,
-    Video,
-    Other,
-}
-
-impl MediaKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Photo => "photo",
-            Self::Video => "video",
-            Self::Other => "other",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "photo" => Some(Self::Photo),
-            "video" => Some(Self::Video),
-            "other" => Some(Self::Other),
-            _ => None,
-        }
-    }
-}
-
-impl FromStr for MediaKind {
-    type Err = AppError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s).ok_or_else(|| AppError::Internal(format!("unknown media kind {s:?}")))
-    }
-}
+use crate::model::ProviderKind;
 
 /// Fixed image size buckets, which maximise cache
 /// hits; the TV never invents arbitrary pixel sizes.

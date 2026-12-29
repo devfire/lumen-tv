@@ -1,4 +1,5 @@
 use crate::db::sync::{DeltaCycle, SyncGenerationOp, SyncState};
+use crate::model::LibraryPage;
 
 use super::test_db;
 
@@ -192,15 +193,12 @@ async fn apply_sync_page_rejects_invalid_tokens_and_generation_ops() {
         .apply_sync_page(
             id,
             &cursor,
-            &[],
-            &[],
+            &LibraryPage::default(),
             &SyncState::Ready {
                 sync_token: String::new(),
                 cycle: None,
             },
             SyncGenerationOp::Preserve,
-            &[],
-            &[],
         )
         .await
         .expect_err("empty ready sync_token must fail");
@@ -210,8 +208,7 @@ async fn apply_sync_page_rejects_invalid_tokens_and_generation_ops() {
         .apply_sync_page(
             id,
             &cursor,
-            &[],
-            &[],
+            &LibraryPage::default(),
             &SyncState::Ready {
                 sync_token: "S1".to_string(),
                 cycle: Some(DeltaCycle {
@@ -221,8 +218,6 @@ async fn apply_sync_page_rejects_invalid_tokens_and_generation_ops() {
                 }),
             },
             SyncGenerationOp::Preserve,
-            &[],
-            &[],
         )
         .await
         .expect_err("empty delta resume_token must fail");
@@ -232,8 +227,7 @@ async fn apply_sync_page_rejects_invalid_tokens_and_generation_ops() {
         .apply_sync_page(
             id,
             &cursor,
-            &[],
-            &[],
+            &LibraryPage::default(),
             &SyncState::Ready {
                 sync_token: "S1".to_string(),
                 cycle: Some(DeltaCycle {
@@ -243,8 +237,6 @@ async fn apply_sync_page_rejects_invalid_tokens_and_generation_ops() {
                 }),
             },
             SyncGenerationOp::Preserve,
-            &[],
-            &[],
         )
         .await
         .expect_err("empty delta pending_sync_token must fail");
@@ -257,15 +249,12 @@ async fn apply_sync_page_rejects_invalid_tokens_and_generation_ops() {
         .apply_sync_page(
             id,
             &cursor,
-            &[],
-            &[],
+            &LibraryPage::default(),
             &SyncState::Initializing {
                 resume_token: String::new(),
                 pending_sync_token: Some("S1".to_string()),
             },
             SyncGenerationOp::Stamp { generation: 1 },
-            &[],
-            &[],
         )
         .await
         .expect_err("empty initializing resume_token must fail");
@@ -275,15 +264,12 @@ async fn apply_sync_page_rejects_invalid_tokens_and_generation_ops() {
         .apply_sync_page(
             id,
             &cursor,
-            &[],
-            &[],
+            &LibraryPage::default(),
             &SyncState::Initializing {
                 resume_token: "R1".to_string(),
                 pending_sync_token: Some("S1".to_string()),
             },
             SyncGenerationOp::StampAndSweep { generation: 1 },
-            &[],
-            &[],
         )
         .await
         .expect_err("sweep during initializing must fail");
@@ -293,8 +279,7 @@ async fn apply_sync_page_rejects_invalid_tokens_and_generation_ops() {
         .apply_sync_page(
             id,
             &cursor,
-            &[],
-            &[],
+            &LibraryPage::default(),
             &SyncState::Ready {
                 sync_token: "S1".to_string(),
                 cycle: Some(DeltaCycle {
@@ -304,8 +289,6 @@ async fn apply_sync_page_rejects_invalid_tokens_and_generation_ops() {
                 }),
             },
             SyncGenerationOp::StampAndSweep { generation: 1 },
-            &[],
-            &[],
         )
         .await
         .expect_err("sweep with active delta cycle must fail");
@@ -316,15 +299,12 @@ async fn apply_sync_page_rejects_invalid_tokens_and_generation_ops() {
         .apply_sync_page(
             id,
             &cursor,
-            &[],
-            &[],
+            &LibraryPage::default(),
             &SyncState::Ready {
                 sync_token: "S1".to_string(),
                 cycle: None,
             },
             SyncGenerationOp::StampAndSweep { generation: 2 },
-            &[],
-            &[],
         )
         .await
         .expect("gen 2")
@@ -333,15 +313,12 @@ async fn apply_sync_page_rejects_invalid_tokens_and_generation_ops() {
         .apply_sync_page(
             id,
             &cur2,
-            &[],
-            &[],
+            &LibraryPage::default(),
             &SyncState::Ready {
                 sync_token: "S2".to_string(),
                 cycle: None,
             },
             SyncGenerationOp::Stamp { generation: 1 },
-            &[],
-            &[],
         )
         .await
         .expect_err("decreasing sync_generation must fail");

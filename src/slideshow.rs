@@ -6,8 +6,13 @@
 //! deleted/trashed items vanish automatically, and `next`/`prev`/`peek` wrap
 //! cleanly around the library length.
 
+mod cache;
+
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+pub(crate) use cache::SlideshowCache;
+use cache::SlideshowScope;
 
 use crate::db::albums::{AlbumRecord, AlbumSummary};
 use crate::db::devices::Device;
@@ -21,271 +26,6 @@ pub const MAX_PEEK: usize = 8;
 pub const DEFAULT_PEEK: usize = 3;
 /// Number of upcoming items prefetched in the background after `next`.
 pub const PREFETCH_LOOKAHEAD: usize = 3;
-
-/// Maximum number of cached ordered id lists (whole-library + per-album across
-/// devices) retained in memory at once.
-const MAX_CACHED_LISTS: usize = 64;
-/// Maximum number of cached per-device album summary lists retained at once.
-const MAX_CACHED_ALBUM_LISTS: usize = 64;
-/// Soft upper bound on total cached photo IDs (~16 MiB of `i64`s).
-const MAX_CACHED_IDS: usize = 2_000_000;
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum SlideshowScope {
-    All,
-    Album {
-        account_id: i64,
-        collection_key: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
-    device_id: i64,
-    scope: SlideshowScope,
-}
-
-struct CacheEntry {
-    generation: i64,
-    seed: u64,
-    /// Eligible photo IDs pre-sorted by `(shuffle_hash(seed, id), id)`.
-    ordered_ids: Arc<[i64]>,
-    last_used: u64,
-}
-
-struct AlbumCacheEntry {
-    generation: i64,
-    albums: Arc<[AlbumSummary]>,
-    last_used: u64,
-}
-
-#[derive(Default)]
-struct SlideshowCacheInner {
-    entries: HashMap<CacheKey, CacheEntry>,
-    albums: HashMap<i64, AlbumCacheEntry>,
-    total_ids: usize,
-    tick: u64,
-    max_seen_generation: i64,
-    #[cfg(test)]
-    hits: u64,
-    #[cfg(test)]
-    misses: u64,
-    #[cfg(test)]
-    album_hits: u64,
-    #[cfg(test)]
-    album_misses: u64,
-}
-
-/// Bounded in-memory cache of pre-sorted eligible photo ID lists per
-/// `(device_id, scope)`, validated against SQLite's `library_generation`.
-///
-/// Uses `std::sync::Mutex` with microsecond-short critical sections (never
-/// held across `.await`).
-#[derive(Default)]
-pub(crate) struct SlideshowCache {
-    inner: Mutex<SlideshowCacheInner>,
-}
-
-impl SlideshowCache {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    fn lock(&self) -> MutexGuard<'_, SlideshowCacheInner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn get(
-        &self,
-        device_id: i64,
-        seed: u64,
-        scope: &SlideshowScope,
-        generation: i64,
-    ) -> Option<Arc<[i64]>> {
-        let mut inner = self.lock();
-        let key = CacheKey {
-            device_id,
-            scope: scope.clone(),
-        };
-        if let Some(entry) = inner.entries.get(&key)
-            && entry.generation == generation
-            && entry.seed == seed
-        {
-            let ids = Arc::clone(&entry.ordered_ids);
-            inner.tick = inner.tick.saturating_add(1);
-            let tick = inner.tick;
-            if let Some(entry) = inner.entries.get_mut(&key) {
-                entry.last_used = tick;
-            }
-            #[cfg(test)]
-            {
-                inner.hits = inner.hits.saturating_add(1);
-            }
-            return Some(ids);
-        }
-        #[cfg(test)]
-        {
-            inner.misses = inner.misses.saturating_add(1);
-        }
-        None
-    }
-
-    /// Return the cached whole-library eligible photo count for `device_id` if
-    /// present at `generation`.
-    pub(crate) fn get_count(&self, device_id: i64, generation: i64) -> Option<usize> {
-        let inner = self.lock();
-        let key = CacheKey {
-            device_id,
-            scope: SlideshowScope::All,
-        };
-        inner
-            .entries
-            .get(&key)
-            .filter(|entry| entry.generation == generation)
-            .map(|entry| entry.ordered_ids.len())
-    }
-
-    fn advance_generation(inner: &mut SlideshowCacheInner, generation: i64) {
-        if generation > inner.max_seen_generation {
-            inner.max_seen_generation = generation;
-            let max_gen = inner.max_seen_generation;
-            inner.entries.retain(|_, entry| entry.generation >= max_gen);
-            inner.albums.retain(|_, entry| entry.generation >= max_gen);
-            inner.total_ids = inner.entries.values().map(|e| e.ordered_ids.len()).sum();
-        }
-    }
-
-    fn insert(
-        &self,
-        device_id: i64,
-        seed: u64,
-        scope: SlideshowScope,
-        generation: i64,
-        ordered_ids: Arc<[i64]>,
-    ) {
-        let mut inner = self.lock();
-        if generation < inner.max_seen_generation {
-            return;
-        }
-        let key = CacheKey { device_id, scope };
-
-        Self::advance_generation(&mut inner, generation);
-
-        if let Some(old) = inner.entries.remove(&key) {
-            inner.total_ids = inner.total_ids.saturating_sub(old.ordered_ids.len());
-        }
-
-        let new_len = ordered_ids.len();
-        while !inner.entries.is_empty()
-            && (inner.entries.len() >= MAX_CACHED_LISTS
-                || inner.total_ids.saturating_add(new_len) > MAX_CACHED_IDS)
-        {
-            let Some(lru_key) = inner
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(evicted) = inner.entries.remove(&lru_key) {
-                inner.total_ids = inner.total_ids.saturating_sub(evicted.ordered_ids.len());
-            }
-        }
-
-        inner.tick = inner.tick.saturating_add(1);
-        let last_used = inner.tick;
-        inner.total_ids = inner.total_ids.saturating_add(new_len);
-        inner.entries.insert(
-            key,
-            CacheEntry {
-                generation,
-                seed,
-                ordered_ids,
-                last_used,
-            },
-        );
-    }
-
-    /// Return the cached album summaries for `device_id` if present at
-    /// `generation`.
-    pub(crate) fn get_albums(
-        &self,
-        device_id: i64,
-        generation: i64,
-    ) -> Option<Arc<[AlbumSummary]>> {
-        let mut inner = self.lock();
-        if let Some(entry) = inner.albums.get(&device_id)
-            && entry.generation == generation
-        {
-            let albums = Arc::clone(&entry.albums);
-            inner.tick = inner.tick.saturating_add(1);
-            let tick = inner.tick;
-            if let Some(entry) = inner.albums.get_mut(&device_id) {
-                entry.last_used = tick;
-            }
-            #[cfg(test)]
-            {
-                inner.album_hits = inner.album_hits.saturating_add(1);
-            }
-            return Some(albums);
-        }
-        #[cfg(test)]
-        {
-            inner.album_misses = inner.album_misses.saturating_add(1);
-        }
-        None
-    }
-
-    pub(crate) fn insert_albums(
-        &self,
-        device_id: i64,
-        generation: i64,
-        albums: Arc<[AlbumSummary]>,
-    ) {
-        let mut inner = self.lock();
-        if generation < inner.max_seen_generation {
-            return;
-        }
-        Self::advance_generation(&mut inner, generation);
-
-        inner.albums.remove(&device_id);
-        while inner.albums.len() >= MAX_CACHED_ALBUM_LISTS {
-            let Some(lru_key) = inner
-                .albums
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(&k, _)| k)
-            else {
-                break;
-            };
-            inner.albums.remove(&lru_key);
-        }
-
-        inner.tick = inner.tick.saturating_add(1);
-        let last_used = inner.tick;
-        inner.albums.insert(
-            device_id,
-            AlbumCacheEntry {
-                generation,
-                albums,
-                last_used,
-            },
-        );
-    }
-
-    #[cfg(test)]
-    fn stats(&self) -> (u64, u64, usize) {
-        let inner = self.lock();
-        (inner.hits, inner.misses, inner.entries.len())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn album_stats(&self) -> (u64, u64, usize) {
-        let inner = self.lock();
-        (inner.album_hits, inner.album_misses, inner.albums.len())
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlideEntry {
@@ -375,7 +115,7 @@ pub fn peek_positions(current: Option<u64>, n: usize, count: usize) -> Vec<usize
 /// reflects the exact snapshot pinned by `tx`, so subsequent item lookups in
 /// `tx` cannot observe torn deletes or trashes.
 async fn ordered_eligible_ids(
-    db: &Db,
+    cache: &SlideshowCache,
     tx: &mut ReadTx<'_>,
     device: &Device,
     album: Option<&AlbumRecord>,
@@ -389,10 +129,7 @@ async fn ordered_eligible_ids(
         None => SlideshowScope::All,
     };
 
-    if let Some(cached) =
-        db.slideshow_cache
-            .get(device.id, device.slideshow_seed, &scope, generation)
-    {
+    if let Some(cached) = cache.ordered_ids(device.id, device.slideshow_seed, &scope, generation) {
         return Ok(cached);
     }
 
@@ -405,7 +142,7 @@ async fn ordered_eligible_ids(
     };
     ids.sort_unstable_by_key(|&id| order_key(device.slideshow_seed, id));
     let ordered: Arc<[i64]> = ids.into();
-    db.slideshow_cache.insert(
+    cache.insert_ordered_ids(
         device.id,
         device.slideshow_seed,
         scope,
@@ -415,11 +152,52 @@ async fn ordered_eligible_ids(
     Ok(ordered)
 }
 
+/// Count of eligible deduplicated media visible to `device_id`, answered from
+/// the cached slideshow order when that is current.
+pub async fn eligible_count(db: &Db, cache: &SlideshowCache, device_id: i64) -> AppResult<u64> {
+    let generation = db.library_generation().await?;
+    match cache.library_len(device_id, generation) {
+        Some(len) => Ok(u64::try_from(len).unwrap_or(u64::MAX)),
+        None => db.count_eligible_media(device_id).await,
+    }
+}
+
+/// List all albums visible to `device_id` that have at least one eligible
+/// slideshow photo (see [`ReadTx::list_albums_for_device`]), cached per
+/// library generation.
+pub async fn list_albums(
+    db: &Db,
+    cache: &SlideshowCache,
+    device_id: i64,
+) -> AppResult<Vec<AlbumSummary>> {
+    let fast_gen = db.library_generation().await?;
+    if let Some(cached) = cache.albums(device_id, fast_gen) {
+        return Ok(cached.to_vec());
+    }
+
+    // A miss pins a single WAL read snapshot so the generation and the
+    // window-sort query reflect the exact same state.
+    let mut tx = db.begin_read().await?;
+    let generation = tx.library_generation().await?;
+    if generation != fast_gen
+        && let Some(cached) = cache.albums(device_id, generation)
+    {
+        tx.finish().await?;
+        return Ok(cached.to_vec());
+    }
+    let summaries = tx.list_albums_for_device(device_id).await?;
+    tx.finish().await?;
+
+    cache.insert_albums(device_id, generation, summaries.clone().into());
+    Ok(summaries)
+}
+
 /// Fetch the next slide for `device`, plus up to `prefetch_count` subsequent
 /// items for background cache prefetching. Returns `Ok(None)` if the device
 /// has no eligible photos.
 pub async fn next_slide(
     db: &Db,
+    cache: &SlideshowCache,
     device: &Device,
     position: Option<u64>,
     prefetch_count: usize,
@@ -429,7 +207,7 @@ pub async fn next_slide(
     // id scan and the item lookup so a concurrent sync commit cannot delete or
     // trash `cur_id` between queries and cause a spurious 404.
     let mut tx = db.begin_read().await?;
-    let ordered = ordered_eligible_ids(db, &mut tx, device, album).await?;
+    let ordered = ordered_eligible_ids(cache, &mut tx, device, album).await?;
     let count = ordered.len();
     let Some(pos) = next_position(position, count) else {
         tx.finish().await?;
@@ -479,12 +257,13 @@ pub async fn next_slide(
 /// Fetch the previous slide for `device`. Returns `Ok(None)` if empty.
 pub async fn prev_slide(
     db: &Db,
+    cache: &SlideshowCache,
     device: &Device,
     position: Option<u64>,
     album: Option<&AlbumRecord>,
 ) -> AppResult<Option<(SlideEntry, u64)>> {
     let mut tx = db.begin_read().await?;
-    let ordered = ordered_eligible_ids(db, &mut tx, device, album).await?;
+    let ordered = ordered_eligible_ids(cache, &mut tx, device, album).await?;
     let count = ordered.len();
     let Some(pos) = prev_position(position, count) else {
         tx.finish().await?;
@@ -518,13 +297,14 @@ pub async fn prev_slide(
 /// Peek up to `min(n, MAX_PEEK, total)` upcoming slides without mutating state.
 pub async fn peek_slides(
     db: &Db,
+    cache: &SlideshowCache,
     device: &Device,
     position: Option<u64>,
     n: usize,
     album: Option<&AlbumRecord>,
 ) -> AppResult<(Vec<SlideEntry>, u64)> {
     let mut tx = db.begin_read().await?;
-    let ordered = ordered_eligible_ids(db, &mut tx, device, album).await?;
+    let ordered = ordered_eligible_ids(cache, &mut tx, device, album).await?;
     let count = ordered.len();
     let total = u64::try_from(count).unwrap_or(u64::MAX);
     let positions = peek_positions(position, n, count);
@@ -618,6 +398,7 @@ mod tests {
         let _cleanup = Cleanup(dir.clone());
         let db_path = dir.join("lumen.db");
 
+        let cache = SlideshowCache::default();
         let reader_db = Db::open(&db_path).await.expect("open reader");
         reader_db.migrate().await.expect("migrate");
         let writer_db = Db::open(&db_path).await.expect("open writer");
@@ -697,24 +478,32 @@ mod tests {
         // At least 10 photos are always eligible; snapshot-consistent navigation
         // must never return None or a truncated peek list.
         for pos in 0..40u64 {
-            let next = next_slide(&reader_db, &device, Some(pos), PREFETCH_LOOKAHEAD, None)
-                .await
-                .expect("next_slide")
-                .expect("non-empty library must never yield None");
+            let next = next_slide(
+                &reader_db,
+                &cache,
+                &device,
+                Some(pos),
+                PREFETCH_LOOKAHEAD,
+                None,
+            )
+            .await
+            .expect("next_slide")
+            .expect("non-empty library must never yield None");
             assert!(next.total >= 10);
             assert!(next.current.item.is_slideshow_eligible());
             assert_eq!(next.prefetch.len(), PREFETCH_LOOKAHEAD);
 
-            let (prev_entry, prev_total) = prev_slide(&reader_db, &device, Some(pos), None)
+            let (prev_entry, prev_total) = prev_slide(&reader_db, &cache, &device, Some(pos), None)
                 .await
                 .expect("prev_slide")
                 .expect("non-empty library must never yield None");
             assert!(prev_total >= 10);
             assert!(prev_entry.item.is_slideshow_eligible());
 
-            let (peek_entries, peek_total) = peek_slides(&reader_db, &device, Some(pos), 4, None)
-                .await
-                .expect("peek_slides");
+            let (peek_entries, peek_total) =
+                peek_slides(&reader_db, &cache, &device, Some(pos), 4, None)
+                    .await
+                    .expect("peek_slides");
             assert!(peek_total >= 10);
             assert_eq!(peek_entries.len(), 4);
         }
@@ -783,32 +572,43 @@ mod tests {
         .await
         .expect("insert acct2 photo");
 
-        // First call populates whole-library cache (1 miss, 0 hits).
-        let first = next_slide(&db, &device, None, PREFETCH_LOOKAHEAD, None)
+        let cache = SlideshowCache::default();
+        // A hit leaves the stored allocation in place; a miss replaces it.
+        let cached_all = async || {
+            let generation = db.library_generation().await.expect("generation");
+            cache
+                .ordered_ids(device.id, 77, &SlideshowScope::All, generation)
+                .expect("cached")
+        };
+
+        // First call populates whole-library cache.
+        let first = next_slide(&db, &cache, &device, None, PREFETCH_LOOKAHEAD, None)
             .await
             .expect("next 1")
             .expect("some");
         assert_eq!(first.total, 5);
-        assert_eq!(db.slideshow_cache.stats(), (0, 1, 1));
+        assert_eq!(cache.list_count(), 1);
+        let populated = cached_all().await;
 
         // Subsequent next/prev/peek hit the cache without rescanning.
-        let second = next_slide(&db, &device, Some(0), PREFETCH_LOOKAHEAD, None)
+        let second = next_slide(&db, &cache, &device, Some(0), PREFETCH_LOOKAHEAD, None)
             .await
             .expect("next 2")
             .expect("some");
         assert_eq!(second.total, 5);
-        let (_prev, prev_total) = prev_slide(&db, &device, Some(1), None)
+        let (_prev, prev_total) = prev_slide(&db, &cache, &device, Some(1), None)
             .await
             .expect("prev")
             .expect("some");
         assert_eq!(prev_total, 5);
-        let (peeked, peek_total) = peek_slides(&db, &device, Some(0), 3, None)
+        let (peeked, peek_total) = peek_slides(&db, &cache, &device, Some(0), 3, None)
             .await
             .expect("peek");
         assert_eq!(peek_total, 5);
         assert_eq!(peeked.len(), 3);
-        assert_eq!(db.slideshow_cache.stats(), (3, 1, 1));
-        assert_eq!(db.count_eligible_media(device.id).await.expect("count"), 5);
+        assert!(Arc::ptr_eq(&populated, &cached_all().await));
+        let count = eligible_count(&db, &cache, device.id);
+        assert_eq!(count.await.expect("count"), 5);
 
         // Album-scoped navigation caches separately.
         let album = db
@@ -816,17 +616,49 @@ mod tests {
             .await
             .expect("get album")
             .expect("album");
-        let alb_first = next_slide(&db, &device, None, 1, Some(&album))
+        let alb_first = next_slide(&db, &cache, &device, None, 1, Some(&album))
             .await
             .expect("album next 1")
             .expect("some");
         assert_eq!(alb_first.total, 2);
-        let alb_second = next_slide(&db, &device, Some(0), 1, Some(&album))
+        let alb_second = next_slide(&db, &cache, &device, Some(0), 1, Some(&album))
             .await
             .expect("album next 2")
             .expect("some");
         assert_eq!(alb_second.total, 2);
-        assert_eq!(db.slideshow_cache.stats(), (4, 2, 2));
+        assert_eq!(cache.list_count(), 2);
+
+        // Album summaries are cached until the library generation moves.
+        let albums = list_albums(&db, &cache, device.id).await.expect("albums");
+        assert_eq!(albums[0].album.title.as_deref(), Some("Trips"));
+        let cached_albums = async || {
+            let generation = db.library_generation().await.expect("generation");
+            cache.albums(device.id, generation).expect("cached albums")
+        };
+        let populated_albums = cached_albums().await;
+        sqlx::query("UPDATE albums SET sync_generation = 2, updated_at = 999 WHERE id = ?")
+            .bind(album_id)
+            .execute(db.pool())
+            .await
+            .expect("touch sync_generation");
+        assert_eq!(
+            list_albums(&db, &cache, device.id).await.expect("albums"),
+            albums
+        );
+        assert!(Arc::ptr_eq(&populated_albums, &cached_albums().await));
+        sqlx::query("UPDATE albums SET title = 'Kyoto' WHERE id = ?")
+            .bind(album_id)
+            .execute(db.pool())
+            .await
+            .expect("rename album");
+        let renamed = list_albums(&db, &cache, device.id).await.expect("albums");
+        assert_eq!(renamed[0].album.title.as_deref(), Some("Kyoto"));
+        let populated = next_slide(&db, &cache, &device, Some(1), 1, None)
+            .await
+            .expect("repopulate")
+            .expect("some");
+        assert_eq!(populated.total, 5);
+        let populated = cached_all().await;
 
         // Non-eligibility update (e.g., unchanged resync bumping updated_at/sync_generation)
         // must NOT bump library_generation or invalidate the cache.
@@ -842,11 +674,11 @@ mod tests {
             db.library_generation().await.expect("gen after"),
             gen_before
         );
-        let _ = next_slide(&db, &device, Some(1), 1, None)
+        let _ = next_slide(&db, &cache, &device, Some(1), 1, None)
             .await
             .expect("still cached")
             .expect("some");
-        assert_eq!(db.slideshow_cache.stats(), (5, 2, 2));
+        assert!(Arc::ptr_eq(&populated, &cached_all().await));
 
         // Trashing a photo bumps generation and invalidates the cache.
         sqlx::query(
@@ -857,60 +689,24 @@ mod tests {
         .await
         .expect("trash");
         assert!(db.library_generation().await.expect("gen trashed") > gen_before);
-        let after_trash = next_slide(&db, &device, None, 1, None)
+        let after_trash = next_slide(&db, &cache, &device, None, 1, None)
             .await
             .expect("after trash")
             .expect("some");
         assert_eq!(after_trash.total, 4);
-        assert_eq!(db.count_eligible_media(device.id).await.expect("count"), 4);
+        let count = eligible_count(&db, &cache, device.id);
+        assert_eq!(count.await.expect("count"), 4);
 
         // Linking a second account to the device bumps generation and exposes acct2's photo.
         db.link_device_accounts(device.id, &[acct2])
             .await
             .expect("link acct2");
-        let after_link = next_slide(&db, &device, None, 1, None)
+        let after_link = next_slide(&db, &cache, &device, None, 1, None)
             .await
             .expect("after link")
             .expect("some");
         assert_eq!(after_link.total, 5);
-        assert_eq!(db.count_eligible_media(device.id).await.expect("count"), 5);
-    }
-
-    #[test]
-    fn slideshow_cache_enforces_lru_bounds_and_generation_monotonicity() {
-        let cache = SlideshowCache::new();
-        for device_id in 1..=i64::try_from(MAX_CACHED_LISTS + 5).unwrap() {
-            cache.insert(
-                device_id,
-                42,
-                SlideshowScope::All,
-                10,
-                Arc::from([device_id]),
-            );
-        }
-        let (_, _, len) = cache.stats();
-        assert_eq!(len, MAX_CACHED_LISTS);
-        // Oldest devices (1..=5) were evicted; newest device is retained.
-        assert!(cache.get(1, 42, &SlideshowScope::All, 10).is_none());
-        assert!(
-            cache
-                .get(
-                    i64::try_from(MAX_CACHED_LISTS + 5).unwrap(),
-                    42,
-                    &SlideshowScope::All,
-                    10,
-                )
-                .is_some()
-        );
-
-        // Inserting a newer generation prunes older-generation entries.
-        cache.insert(999, 42, SlideshowScope::All, 11, Arc::from([1, 2, 3]));
-        let (_, _, len_after_prune) = cache.stats();
-        assert_eq!(len_after_prune, 1);
-
-        // A late-arriving older generation must never overwrite or pollute the cache.
-        cache.insert(1, 42, SlideshowScope::All, 10, Arc::from([1]));
-        assert!(cache.get(1, 42, &SlideshowScope::All, 10).is_none());
-        assert!(cache.get(999, 42, &SlideshowScope::All, 11).is_some());
+        let count = eligible_count(&db, &cache, device.id);
+        assert_eq!(count.await.expect("count"), 5);
     }
 }

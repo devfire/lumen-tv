@@ -5,7 +5,7 @@ use std::path::Path;
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::accounts::Account;
 use lumen_tv::error::AppError;
-use lumen_tv::providers::ProviderKind;
+use lumen_tv::model::ProviderKind;
 use lumen_tv::providers::amazon::api::AmazonApi;
 use lumen_tv::providers::amazon::link_amazon_account;
 use lumen_tv::providers::amazon::sync::{

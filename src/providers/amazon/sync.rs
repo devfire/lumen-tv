@@ -18,8 +18,9 @@ use crate::crypto::MasterKey;
 use crate::db::Db;
 use crate::db::sync::{SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
-use crate::providers::ProviderKind;
-use crate::providers::model::{CachePurgeTarget, LibraryPage, SyncReport};
+use crate::model::LibraryPage;
+use crate::model::ProviderKind;
+use crate::providers::model::{CachePurgeTarget, SyncReport};
 use crate::providers::sync::lifecycle::sync_lifecycle;
 use crate::providers::sync::{SyncRun, next_generation};
 

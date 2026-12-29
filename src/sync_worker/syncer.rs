@@ -10,7 +10,7 @@ use crate::cache::PassThroughCache;
 use crate::crypto::MasterKey;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::providers::ProviderKind;
+use crate::model::ProviderKind;
 use crate::providers::amazon::api::AmazonApi;
 use crate::providers::amazon::sync::{AmazonLibrary, sync_amazon_account, sync_amazon_lifecycle};
 use crate::providers::google::GoogleAuthCache;

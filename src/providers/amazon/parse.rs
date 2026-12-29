@@ -9,8 +9,8 @@
 use serde::Deserialize;
 
 use crate::error::{AppError, AppResult};
-use crate::providers::MediaKind;
-use crate::providers::model::MediaItem;
+use crate::model::MediaItem;
+use crate::model::MediaKind;
 
 /// Maximum node ID length accepted from upstream (matches Google's key cap).
 pub const MAX_NODE_ID_LEN: usize = 512;

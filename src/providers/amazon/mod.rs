@@ -20,7 +20,8 @@ use crate::crypto::{MasterKey, SecretText};
 use crate::db::Db;
 use crate::db::accounts::{Account, AccountStatus};
 use crate::error::{AppError, AppResult};
-use crate::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, ProviderKind, SizeBucket};
+use crate::model::ProviderKind;
+use crate::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
 
 use self::api::AmazonApi;
 use self::auth::AmazonCookies;
@@ -90,12 +91,17 @@ impl ImageOrigin for AmazonImageOrigin {
         out: &mut (dyn AsyncWrite + Send + Unpin),
         cancel: &CancellationToken,
     ) -> Result<FetchMeta, OriginError> {
-        let Some(account) = self.db.get_account(item.account_id).await.map_err(|e| {
-            OriginError::Upstream(format!("failed loading account {}: {e}", item.account_id))
-        })?
+        let Some(sealed) = self
+            .db
+            .get_sealed_account(item.account_id)
+            .await
+            .map_err(|e| {
+                OriginError::Upstream(format!("failed loading account {}: {e}", item.account_id))
+            })?
         else {
             return Err(OriginError::NotFound);
         };
+        let account = &sealed.account;
         if account.provider != ProviderKind::Amazon {
             return Err(OriginError::Upstream(format!(
                 "account {} is provider {}, expected amazon",
@@ -108,7 +114,7 @@ impl ImageOrigin for AmazonImageOrigin {
         }
 
         let secret_generation = account.secret_generation;
-        let secret = account
+        let secret = sealed
             .master_token(&self.master_key)
             .map_err(|_| OriginError::NeedsRelink)?;
         let cookies = AmazonCookies::from_storage_secret(&secret)

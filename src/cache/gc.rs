@@ -78,292 +78,277 @@ pub async fn gc_offline(
         .map_err(|e| AppError::Internal(format!("cache lock task failed: {e}")))??;
 
     let empty = HashSet::new();
-    let report = gc_impl(
+    let report = gc_impl(GcScope {
         db,
         cache_dir,
         config,
         clock,
-        &empty,
-        None,
-        Some(OFFLINE_ORPHAN_GRACE),
-    )
+        active_keys: &empty,
+        in_flight: None,
+        orphan_min_age: Some(OFFLINE_ORPHAN_GRACE),
+    })
     .await?;
     drop(lock);
     Ok(report)
 }
 
-pub(super) async fn gc_impl(
-    db: &Db,
-    cache_dir: &Path,
-    config: &CacheConfig,
-    clock: &dyn Clock,
-    active_keys: &HashSet<String>,
-    in_flight: Option<&InFlightMap>,
-    orphan_min_age: Option<Duration>,
-) -> AppResult<GcReport> {
-    let entries = db.list_cache_entries_lru().await?;
-    let ineligible_keys = db.list_ineligible_cache_keys().await?;
-    gc_with_snapshot(
-        db,
-        cache_dir,
-        config,
-        clock,
-        entries,
-        &ineligible_keys,
-        active_keys,
-        in_flight,
-        orphan_min_age,
-    )
-    .await
+/// What one garbage collection pass works on.
+#[derive(Clone, Copy)]
+pub(super) struct GcScope<'a> {
+    pub(super) db: &'a Db,
+    pub(super) cache_dir: &'a Path,
+    pub(super) config: &'a CacheConfig,
+    pub(super) clock: &'a dyn Clock,
+    /// Keys that must not be evicted, in addition to `in_flight`.
+    pub(super) active_keys: &'a HashSet<String>,
+    pub(super) in_flight: Option<&'a InFlightMap>,
+    /// Orphan files younger than this are left alone.
+    pub(super) orphan_min_age: Option<Duration>,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) async fn gc_impl(scope: GcScope<'_>) -> AppResult<GcReport> {
+    let entries = scope.db.list_cache_entries_lru().await?;
+    let ineligible_keys = scope.db.list_ineligible_cache_keys().await?;
+    gc_with_snapshot(scope, entries, &ineligible_keys).await
+}
+
 pub(super) async fn gc_with_snapshot(
-    db: &Db,
-    cache_dir: &Path,
-    config: &CacheConfig,
-    clock: &dyn Clock,
+    scope: GcScope<'_>,
     entries: Vec<CacheEntry>,
     ineligible_keys: &HashSet<String>,
-    active_keys: &HashSet<String>,
-    in_flight: Option<&InFlightMap>,
-    orphan_min_age: Option<Duration>,
 ) -> AppResult<GcReport> {
-    let now = clock.now_ms();
-    let max_age_ms = secs_to_ms(config.ttl_secs).saturating_add(secs_to_ms(config.grace_secs));
-    let neg_ttl_ms = secs_to_ms(config.neg_ttl_secs);
-
-    let mut report = GcReport::default();
-    let mut surviving: Vec<(CacheEntry, PathBuf, u64)> = Vec::new();
-    let mut live_paths: HashSet<PathBuf> = HashSet::new();
-    let mut total_bytes: u64 = 0;
-
-    // Pass 1: remove expired entries and rows whose file vanished. Every delete
-    // re-checks `in_flight` and uses a conditional DELETE so a concurrent
-    // refresh can never have its new row or file deleted by a stale snapshot.
-    for entry in entries {
-        let age_ms = now.saturating_sub(entry.fetched_at);
-        let key_busy = active_keys.contains(&entry.key) || is_key_in_flight(in_flight, &entry.key);
-        let is_ineligible = ineligible_keys.contains(&entry.key);
-        match entry.path.as_deref() {
-            None => {
-                if (is_ineligible || age_ms >= neg_ttl_ms)
-                    && !key_busy
-                    && db
-                        .delete_cache_entry_if_unchanged(
-                            &entry.key,
-                            entry.fetched_at,
-                            entry.last_access,
-                            None,
-                        )
-                        .await?
-                {
-                    if is_ineligible {
-                        report.ineligible_removed += 1;
-                    } else {
-                        report.expired_removed += 1;
-                    }
-                }
-            }
-            Some(rel_path) => {
-                let Ok(full_path) = resolve_entry_path(cache_dir, rel_path) else {
-                    if !key_busy {
-                        if db
-                            .delete_cache_entry_if_unchanged(
-                                &entry.key,
-                                entry.fetched_at,
-                                entry.last_access,
-                                Some(rel_path),
-                            )
-                            .await?
-                        {
-                            report.missing_file_removed += 1;
-                        } else {
-                            account_for_current_entry(
-                                db,
-                                cache_dir,
-                                &entry.key,
-                                &mut total_bytes,
-                                &mut live_paths,
-                            )
-                            .await?;
-                        }
-                    }
-                    continue;
-                };
-                if !tokio::fs::try_exists(&full_path).await.unwrap_or(false) {
-                    if !key_busy {
-                        if db
-                            .delete_cache_entry_if_unchanged(
-                                &entry.key,
-                                entry.fetched_at,
-                                entry.last_access,
-                                Some(rel_path),
-                            )
-                            .await?
-                        {
-                            report.missing_file_removed += 1;
-                        } else {
-                            account_for_current_entry(
-                                db,
-                                cache_dir,
-                                &entry.key,
-                                &mut total_bytes,
-                                &mut live_paths,
-                            )
-                            .await?;
-                        }
-                    }
-                    continue;
-                }
-                let bytes = u64::try_from(entry.bytes).unwrap_or(0);
-                if (is_ineligible || age_ms >= max_age_ms) && !key_busy {
-                    if db
-                        .delete_cache_entry_if_unchanged(
-                            &entry.key,
-                            entry.fetched_at,
-                            entry.last_access,
-                            Some(rel_path),
-                        )
-                        .await?
-                    {
-                        remove_file_if_exists(&full_path).await;
-                        if is_ineligible {
-                            report.ineligible_removed += 1;
-                        } else {
-                            report.expired_removed += 1;
-                        }
-                        report.bytes_freed = report.bytes_freed.saturating_add(bytes);
-                    } else {
-                        account_for_current_entry(
-                            db,
-                            cache_dir,
-                            &entry.key,
-                            &mut total_bytes,
-                            &mut live_paths,
-                        )
-                        .await?;
-                    }
-                } else {
-                    total_bytes = total_bytes.saturating_add(bytes);
-                    surviving.push((entry, full_path, bytes));
-                }
-            }
-        }
-    }
-
-    // Pass 2: LRU-evict surviving entries while over max_bytes.
-    live_paths.reserve(surviving.len());
-    for (entry, full_path, bytes) in surviving {
-        let key_busy = active_keys.contains(&entry.key) || is_key_in_flight(in_flight, &entry.key);
-        if total_bytes > config.max_bytes && !key_busy {
-            if db
-                .delete_cache_entry_if_unchanged(
-                    &entry.key,
-                    entry.fetched_at,
-                    entry.last_access,
-                    entry.path.as_deref(),
-                )
-                .await?
-            {
-                remove_file_if_exists(&full_path).await;
-                total_bytes = total_bytes.saturating_sub(bytes);
-                report.lru_evicted += 1;
-                report.bytes_freed = report.bytes_freed.saturating_add(bytes);
-            } else {
-                total_bytes = total_bytes.saturating_sub(bytes);
-                account_for_current_entry(
-                    db,
-                    cache_dir,
-                    &entry.key,
-                    &mut total_bytes,
-                    &mut live_paths,
-                )
-                .await?;
-            }
-        } else {
-            live_paths.insert(full_path);
-        }
-    }
-
-    // Pass 3: reap orphan committed files (crash between rename & DB insert,
-    // or superseded content-addressed files) and leftover temp files under
-    // `<cache_dir>/.tmp`.
-    let scan_dir = cache_dir.to_path_buf();
-    let disk_files = tokio::task::spawn_blocking(move || scan_cache_files(&scan_dir))
-        .await
-        .map_err(|e| AppError::Internal(format!("cache gc scan task failed: {e}")))?;
-
-    for candidate in disk_files {
-        if live_paths.contains(&candidate.path) {
-            continue;
-        }
-        if let Some(ref k) = candidate.associated_key {
-            if active_keys.contains(k) {
-                continue;
-            }
-            if is_key_in_flight(in_flight, k) {
-                continue;
-            }
-            // Re-check DB before unlinking committed-looking files so a
-            // download that finished concurrently during GC is never reaped,
-            // while superseded content-addressed files for the same key are
-            // still recognized as orphans.
-            if !candidate.is_temp
-                && let Some(entry) = db.get_cache_entry(k).await?
-                && let Some(rel) = entry.path.as_deref()
-                && resolve_entry_path(cache_dir, rel).ok().as_deref()
-                    == Some(candidate.path.as_path())
-            {
-                continue;
-            }
-        }
-        let meta = match tokio::fs::metadata(&candidate.path).await {
-            Ok(m) => m,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                tracing::warn!(
-                    path = %candidate.path.display(),
-                    error = %err,
-                    "skipping cache orphan candidate after metadata error"
-                );
-                continue;
-            }
-        };
-        if let Some(min_age) = orphan_min_age
-            && !is_older_than_grace(&meta, now, min_age)
-        {
-            continue;
-        }
-        let size = meta.len();
-        if remove_file_if_exists(&candidate.path).await {
-            report.orphans_removed += 1;
-            report.bytes_freed = report.bytes_freed.saturating_add(size);
-        }
-    }
-
-    report.bytes_remaining = total_bytes;
-    Ok(report)
+    let mut run = GcRun {
+        scope,
+        report: GcReport::default(),
+        total_bytes: 0,
+        live_paths: HashSet::new(),
+    };
+    let surviving = run.expire(entries, ineligible_keys).await?;
+    run.evict_lru(surviving).await?;
+    run.reap_orphans().await?;
+    run.report.bytes_remaining = run.total_bytes;
+    Ok(run.report)
 }
 
-/// When a conditional delete observes that an entry changed concurrently (e.g.
-/// a refresh replaced the row with a new content-addressed path), preserve the
-/// refreshed row's byte accounting and protect its file from Pass 3.
-async fn account_for_current_entry(
-    db: &Db,
-    cache_dir: &Path,
-    key: &str,
-    total_bytes: &mut u64,
-    live_paths: &mut HashSet<PathBuf>,
-) -> AppResult<()> {
-    if let Some(current) = db.get_cache_entry(key).await?
-        && let Some(cur_rel) = current.path.as_deref()
-        && let Ok(cur_path) = resolve_entry_path(cache_dir, cur_rel)
-    {
-        *total_bytes = total_bytes.saturating_add(u64::try_from(current.bytes).unwrap_or(0));
-        live_paths.insert(cur_path);
+/// A cache entry that outlived [`GcRun::expire`], with its file on disk.
+struct Survivor {
+    entry: CacheEntry,
+    full_path: PathBuf,
+    bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+enum EvictReason {
+    Expired,
+    Ineligible,
+    MissingFile,
+    Lru,
+}
+
+struct GcRun<'a> {
+    scope: GcScope<'a>,
+    report: GcReport,
+    /// Bytes held by the rows that remain.
+    total_bytes: u64,
+    /// Files that the orphan pass must keep.
+    live_paths: HashSet<PathBuf>,
+}
+
+impl GcRun<'_> {
+    fn is_busy(&self, key: &str) -> bool {
+        self.scope.active_keys.contains(key) || is_key_in_flight(self.scope.in_flight, key)
     }
-    Ok(())
+
+    /// Delete `entry`'s row, and its `file` if given, unless the row changed
+    /// since the snapshot; a concurrent refresh can then never have its new
+    /// row or file deleted.
+    async fn evict(
+        &mut self,
+        entry: &CacheEntry,
+        reason: EvictReason,
+        file: Option<&Path>,
+    ) -> AppResult<()> {
+        let deleted = self
+            .scope
+            .db
+            .delete_cache_entry_if_unchanged(
+                &entry.key,
+                entry.fetched_at,
+                entry.last_access,
+                entry.path.as_deref(),
+            )
+            .await?;
+        if !deleted {
+            return self.account_for_current_entry(&entry.key).await;
+        }
+        let counter = match reason {
+            EvictReason::Expired => &mut self.report.expired_removed,
+            EvictReason::Ineligible => &mut self.report.ineligible_removed,
+            EvictReason::MissingFile => &mut self.report.missing_file_removed,
+            EvictReason::Lru => &mut self.report.lru_evicted,
+        };
+        *counter += 1;
+        if let Some(file) = file {
+            remove_file_if_exists(file).await;
+            let bytes = u64::try_from(entry.bytes).unwrap_or(0);
+            self.report.bytes_freed = self.report.bytes_freed.saturating_add(bytes);
+        }
+        Ok(())
+    }
+
+    /// When a conditional delete observes that an entry changed concurrently
+    /// (e.g. a refresh replaced the row with a new content-addressed path),
+    /// preserve the refreshed row's byte accounting and protect its file from
+    /// the orphan pass.
+    async fn account_for_current_entry(&mut self, key: &str) -> AppResult<()> {
+        if let Some(current) = self.scope.db.get_cache_entry(key).await?
+            && let Some(cur_rel) = current.path.as_deref()
+            && let Ok(cur_path) = resolve_entry_path(self.scope.cache_dir, cur_rel)
+        {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_add(u64::try_from(current.bytes).unwrap_or(0));
+            self.live_paths.insert(cur_path);
+        }
+        Ok(())
+    }
+
+    /// Pass 1: remove expired and ineligible entries and rows whose file
+    /// vanished.
+    async fn expire(
+        &mut self,
+        entries: Vec<CacheEntry>,
+        ineligible_keys: &HashSet<String>,
+    ) -> AppResult<Vec<Survivor>> {
+        let config = self.scope.config;
+        let now = self.scope.clock.now_ms();
+        let max_age_ms = secs_to_ms(config.ttl_secs).saturating_add(secs_to_ms(config.grace_secs));
+        let neg_ttl_ms = secs_to_ms(config.neg_ttl_secs);
+
+        let mut surviving = Vec::new();
+        for entry in entries {
+            let age_ms = now.saturating_sub(entry.fetched_at);
+            let busy = self.is_busy(&entry.key);
+            let stale_reason = |max_age: i64| {
+                if ineligible_keys.contains(&entry.key) {
+                    Some(EvictReason::Ineligible)
+                } else {
+                    (age_ms >= max_age).then_some(EvictReason::Expired)
+                }
+            };
+            let Some(rel_path) = entry.path.as_deref() else {
+                if !busy && let Some(reason) = stale_reason(neg_ttl_ms) {
+                    self.evict(&entry, reason, None).await?;
+                }
+                continue;
+            };
+            let full_path = match resolve_entry_path(self.scope.cache_dir, rel_path) {
+                Ok(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => path,
+                Ok(_) | Err(_) => {
+                    if !busy {
+                        self.evict(&entry, EvictReason::MissingFile, None).await?;
+                    }
+                    continue;
+                }
+            };
+            match stale_reason(max_age_ms) {
+                Some(reason) if !busy => {
+                    self.evict(&entry, reason, Some(&full_path)).await?;
+                }
+                Some(_) | None => {
+                    let bytes = u64::try_from(entry.bytes).unwrap_or(0);
+                    self.total_bytes = self.total_bytes.saturating_add(bytes);
+                    surviving.push(Survivor {
+                        entry,
+                        full_path,
+                        bytes,
+                    });
+                }
+            }
+        }
+        Ok(surviving)
+    }
+
+    /// Pass 2: LRU-evict surviving entries while over `max_bytes`.
+    async fn evict_lru(&mut self, surviving: Vec<Survivor>) -> AppResult<()> {
+        self.live_paths.reserve(surviving.len());
+        for survivor in surviving {
+            let Survivor {
+                entry,
+                full_path,
+                bytes,
+            } = survivor;
+            if self.total_bytes > self.scope.config.max_bytes && !self.is_busy(&entry.key) {
+                // A row that changed since the snapshot is re-added at its
+                // current size by `evict`.
+                self.total_bytes = self.total_bytes.saturating_sub(bytes);
+                self.evict(&entry, EvictReason::Lru, Some(&full_path))
+                    .await?;
+            } else {
+                self.live_paths.insert(full_path);
+            }
+        }
+        Ok(())
+    }
+
+    /// Pass 3: reap orphan committed files (crash between rename & DB insert,
+    /// or superseded content-addressed files) and leftover temp files under
+    /// `<cache_dir>/.tmp`.
+    async fn reap_orphans(&mut self) -> AppResult<()> {
+        let now = self.scope.clock.now_ms();
+        let scan_dir = self.scope.cache_dir.to_path_buf();
+        let disk_files = tokio::task::spawn_blocking(move || scan_cache_files(&scan_dir))
+            .await
+            .map_err(|e| AppError::Internal(format!("cache gc scan task failed: {e}")))?;
+
+        for candidate in disk_files {
+            if self.live_paths.contains(&candidate.path) {
+                continue;
+            }
+            if let Some(ref k) = candidate.associated_key {
+                if self.is_busy(k) {
+                    continue;
+                }
+                // Re-check DB before unlinking committed-looking files so a
+                // download that finished concurrently during GC is never
+                // reaped, while superseded content-addressed files for the
+                // same key are still recognized as orphans.
+                if !candidate.is_temp
+                    && let Some(entry) = self.scope.db.get_cache_entry(k).await?
+                    && let Some(rel) = entry.path.as_deref()
+                    && resolve_entry_path(self.scope.cache_dir, rel)
+                        .ok()
+                        .as_deref()
+                        == Some(candidate.path.as_path())
+                {
+                    continue;
+                }
+            }
+            let meta = match tokio::fs::metadata(&candidate.path).await {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %candidate.path.display(),
+                        error = %err,
+                        "skipping cache orphan candidate after metadata error"
+                    );
+                    continue;
+                }
+            };
+            if let Some(min_age) = self.scope.orphan_min_age
+                && !is_older_than_grace(&meta, now, min_age)
+            {
+                continue;
+            }
+            let size = meta.len();
+            if remove_file_if_exists(&candidate.path).await {
+                self.report.orphans_removed += 1;
+                self.report.bytes_freed = self.report.bytes_freed.saturating_add(size);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn is_older_than_grace(meta: &std::fs::Metadata, now_ms: i64, min_age: Duration) -> bool {

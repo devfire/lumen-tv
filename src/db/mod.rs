@@ -9,28 +9,21 @@
 //! writes or each other.
 
 use std::collections::HashSet;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlx::migrate::Migrator;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
 use crate::error::{AppError, AppResult};
-use crate::slideshow::SlideshowCache;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
-
-/// Maximum concurrent read-only SQLite connections for file-backed WAL
-/// databases.
-const READ_POOL_MAX_CONNECTIONS: u32 = 4;
 
 pub mod accounts;
 pub(crate) mod albums;
 pub(crate) mod cache;
 pub mod devices;
 pub(crate) mod media;
+mod open;
 pub mod resync;
 pub mod sync;
 
@@ -46,139 +39,9 @@ pub fn now_ms() -> i64 {
 pub struct Db {
     pool: SqlitePool,
     read_pool: SqlitePool,
-    pub(crate) slideshow_cache: Arc<SlideshowCache>,
-}
-
-async fn open_read_pool(path: &Path) -> AppResult<SqlitePool> {
-    let options = SqliteConnectOptions::new()
-        .filename(path)
-        .read_only(true)
-        .create_if_missing(false)
-        .busy_timeout(Duration::from_secs(5));
-    let pool = SqlitePoolOptions::new()
-        .max_connections(READ_POOL_MAX_CONNECTIONS)
-        .connect_with(options)
-        .await?;
-    Ok(pool)
 }
 
 impl Db {
-    pub async fn open(path: &Path) -> AppResult<Self> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let read_pool = match open_read_pool(path).await {
-            Ok(rp) => rp,
-            Err(err) => {
-                pool.close().await;
-                return Err(err);
-            }
-        };
-        Ok(Self {
-            pool,
-            read_pool,
-            slideshow_cache: Arc::new(SlideshowCache::new()),
-        })
-    }
-
-    /// Open an existing SQLite database in read-write mode without creating
-    /// parent directories or a missing database file.
-    pub async fn open_existing(path: &Path) -> AppResult<Self> {
-        match tokio::fs::metadata(path).await {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(AppError::config(format!(
-                    "database not found at {} (run `lumen init` first)",
-                    path.display()
-                )));
-            }
-            Err(err) => return Err(AppError::Io(err)),
-        }
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(false)
-            .journal_mode(SqliteJournalMode::Wal)
-            .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let read_pool = match open_read_pool(path).await {
-            Ok(rp) => rp,
-            Err(err) => {
-                pool.close().await;
-                return Err(err);
-            }
-        };
-        Ok(Self {
-            pool,
-            read_pool,
-            slideshow_cache: Arc::new(SlideshowCache::new()),
-        })
-    }
-
-    /// Open an existing SQLite database in read-only mode without creating
-    /// parent directories, creating a missing database file, or changing the
-    /// journal mode.
-    pub async fn open_read_only(path: &Path) -> AppResult<Self> {
-        match tokio::fs::metadata(path).await {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(AppError::config(format!(
-                    "database not found at {} (run `lumen init` first)",
-                    path.display()
-                )));
-            }
-            Err(err) => return Err(AppError::Io(err)),
-        }
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .read_only(true)
-            .create_if_missing(false)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let read_pool = pool.clone();
-        Ok(Self {
-            pool,
-            read_pool,
-            slideshow_cache: Arc::new(SlideshowCache::new()),
-        })
-    }
-
-    /// In-memory database for tests.
-    pub async fn open_in_memory() -> AppResult<Self> {
-        let options = SqliteConnectOptions::new()
-            .in_memory(true)
-            .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let read_pool = pool.clone();
-        Ok(Self {
-            pool,
-            read_pool,
-            slideshow_cache: Arc::new(SlideshowCache::new()),
-        })
-    }
-
     pub async fn migrate(&self) -> AppResult<()> {
         MIGRATOR.run(&self.pool).await?;
         Ok(())
@@ -334,7 +197,12 @@ pub struct DbCounts {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
     use super::*;
+    use crate::model::LibraryPage;
 
     #[tokio::test]
     async fn migrate_is_idempotent_and_schema_present() {
@@ -822,8 +690,13 @@ mod tests {
         .await
         .expect("insert must wait for busy_timeout instead of SQLITE_BUSY_SNAPSHOT");
         assert_eq!(inserted.secret_generation, 1);
+        let stored = serve_db
+            .get_sealed_account(inserted.id)
+            .await
+            .expect("get")
+            .expect("some");
         assert_eq!(
-            inserted.master_token(&key).expect("decrypt").expose(),
+            stored.master_token(&key).expect("decrypt").expose(),
             "master-1"
         );
 
@@ -842,8 +715,13 @@ mod tests {
         .expect("relink must wait for busy_timeout instead of SQLITE_BUSY_SNAPSHOT");
         assert_eq!(relinked.id, inserted.id);
         assert_eq!(relinked.secret_generation, 2);
+        let stored = serve_db
+            .get_sealed_account(relinked.id)
+            .await
+            .expect("get")
+            .expect("some");
         assert_eq!(
-            relinked.master_token(&key).expect("decrypt").expose(),
+            stored.master_token(&key).expect("decrypt").expose(),
             "master-2"
         );
 
@@ -928,15 +806,12 @@ mod tests {
                 .apply_sync_page(
                     acct_id,
                     &cursor,
-                    &[],
-                    &[],
+                    &LibraryPage::default(),
                     &SyncState::Ready {
                         sync_token: "S1".to_string(),
                         cycle: None,
                     },
                     SyncGenerationOp::StampAndSweep { generation: 1 },
-                    &[],
-                    &[],
                 )
                 .await
         })

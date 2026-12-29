@@ -35,6 +35,7 @@ use crate::db::devices::Device;
 use crate::error::{AppError, AppResult, UnauthorizedReason};
 use crate::providers::VideoOrigin;
 use crate::providers::google::GoogleAuthCache;
+use crate::slideshow::SlideshowCache;
 use crate::sync_worker::{SyncDrainReport, SyncWorker};
 
 use self::pair::PairingRateLimiter;
@@ -66,6 +67,7 @@ pub struct AppStateInner {
     pub auth_cache: Option<Arc<GoogleAuthCache>>,
     pub video_origin: Option<Arc<dyn VideoOrigin>>,
     pub transfer_log: ImageTransferLog,
+    slideshow_cache: Arc<SlideshowCache>,
     shutdown: CancellationToken,
 }
 
@@ -100,6 +102,7 @@ impl AppState {
                 auth_cache: None,
                 video_origin: None,
                 transfer_log: ImageTransferLog::default(),
+                slideshow_cache: Arc::default(),
                 shutdown: CancellationToken::new(),
             },
         }

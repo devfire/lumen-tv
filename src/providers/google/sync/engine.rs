@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::sync::{DeltaCycle, SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
-use crate::providers::model::LibraryPage;
+use crate::model::LibraryPage;
 use crate::providers::sync::{SyncRun, next_generation};
 
 use super::LibrarySource;

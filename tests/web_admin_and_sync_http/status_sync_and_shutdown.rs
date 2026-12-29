@@ -140,15 +140,12 @@ async fn post_sync_full_mode_transitions_account_to_needs_resync_and_rejects_inv
         .apply_sync_page(
             account_id,
             &initial,
-            &[],
-            &[],
+            &lumen_tv::model::LibraryPage::default(),
             &SyncState::Ready {
                 sync_token: "S1".to_string(),
                 cycle: None,
             },
             SyncGenerationOp::StampAndSweep { generation: 1 },
-            &[],
-            &[],
         )
         .await
         .expect("seed ready");

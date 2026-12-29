@@ -19,7 +19,7 @@
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteExecutor};
 
 use crate::error::{AppError, AppResult};
-use crate::providers::{MediaKind, ProviderKind};
+use crate::model::{MediaKind, ProviderKind};
 
 use super::{Db, ReadTx};
 
@@ -55,6 +55,24 @@ macro_rules! slideshow_eligible_sql {
     };
 }
 pub(crate) use slideshow_eligible_sql;
+
+/// SQL expression (on table alias `m`) naming the copy group a media item
+/// belongs to within its account.
+macro_rules! dedup_group_sql {
+    () => {
+        "CASE WHEN m.dedup_key = '' THEN m.provider_key ELSE m.dedup_key END"
+    };
+}
+pub(crate) use dedup_group_sql;
+
+/// SQL `ORDER BY` terms (on table alias `m`) that put a copy group's
+/// representative first.
+macro_rules! representative_order_sql {
+    () => {
+        "m.content_version DESC, (COALESCE(m.width, 0) * COALESCE(m.height, 0)) DESC, m.id ASC"
+    };
+}
+pub(crate) use representative_order_sql;
 
 /// Shared slideshow-eligibility predicate; keep in lockstep with
 /// [`slideshow_eligible_sql!`]. Every eligibility decision (slideshow,
@@ -164,22 +182,20 @@ async fn list_eligible_media_ids_scoped_exec<'e, E>(
 where
     E: SqliteExecutor<'e>,
 {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(concat!(
         "WITH ranked AS ( \
              SELECT \
                  m.id, \
                  ROW_NUMBER() OVER ( \
-                     PARTITION BY m.account_id, \
-                         CASE WHEN m.dedup_key = '' THEN m.provider_key ELSE m.dedup_key END \
-                     ORDER BY \
-                         m.content_version DESC, \
-                         (COALESCE(m.width, 0) * COALESCE(m.height, 0)) DESC, \
-                         m.id ASC \
-                 ) AS rn \
+                     PARTITION BY m.account_id, ",
+        dedup_group_sql!(),
+        " ORDER BY ",
+        representative_order_sql!(),
+        " ) AS rn \
              FROM media_items m \
              INNER JOIN device_accounts da \
                  ON da.account_id = m.account_id AND da.device_id = ",
-    );
+    ));
     qb.push_bind(device_id);
     qb.push(" WHERE ");
     qb.push(slideshow_eligible_sql!());
@@ -256,10 +272,6 @@ impl Db {
 
     /// Exact count of eligible deduplicated media visible to `device_id`.
     pub async fn count_eligible_media(&self, device_id: i64) -> AppResult<u64> {
-        let generation = self.library_generation().await?;
-        if let Some(cached) = self.slideshow_cache.get_count(device_id, generation) {
-            return Ok(u64::try_from(cached).unwrap_or(u64::MAX));
-        }
         let count: i64 = sqlx::query_scalar(concat!(
             "SELECT COUNT(*) FROM ( \
                  SELECT 1 \
@@ -268,9 +280,9 @@ impl Db {
                      ON da.account_id = m.account_id AND da.device_id = ? \
                  WHERE ",
             slideshow_eligible_sql!(),
-            " GROUP BY m.account_id, \
-                     CASE WHEN m.dedup_key = '' THEN m.provider_key ELSE m.dedup_key END \
-             )",
+            " GROUP BY m.account_id, ",
+            dedup_group_sql!(),
+            " )",
         ))
         .bind(device_id)
         .fetch_one(&self.read_pool)
