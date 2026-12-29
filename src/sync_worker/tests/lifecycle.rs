@@ -56,13 +56,13 @@ async fn per_account_lock_prevents_overlapping_syncs_and_allows_rerun_after_comp
 }
 
 #[tokio::test]
-async fn periodic_scheduler_honours_interval_plus_jitter_and_skips_needs_relink() {
+async fn periodic_scheduler_dispatches_overdue_on_startup_and_skips_needs_relink() {
     let (db, ids) = seed_db(2).await;
     db.set_account_status(ids[1], AccountStatus::NeedsRelink)
         .await
         .expect("mark relink");
-    // The due check is wall-clock based, so backdate both accounts: the
-    // inherited 60s interval has elapsed long before the first tick.
+    // Both accounts are overdue (created 2 minutes ago, 60s interval), so
+    // the scheduler must dispatch on its first load, not after a sleep.
     let created_at = crate::db::now_ms() - 120_000;
     for id in &ids {
         sqlx::query("UPDATE accounts SET created_at = ? WHERE id = ?")
@@ -72,10 +72,6 @@ async fn periodic_scheduler_honours_interval_plus_jitter_and_skips_needs_relink(
             .await
             .expect("backdate account");
     }
-
-    // Pause Tokio time after SQLite pool initialization so sqlx's
-    // background worker thread does not race auto-advancing acquire timers.
-    tokio::time::pause();
 
     let syncer = Arc::new(CountingSyncer::new());
     let worker = SyncWorker::with_jitter(
@@ -88,21 +84,42 @@ async fn periodic_scheduler_honours_interval_plus_jitter_and_skips_needs_relink(
     // Calling start_periodic twice must be idempotent.
     worker.start_periodic();
 
-    // Advance 65s (< 60s + 10s jitter): no tick yet.
-    tokio::time::advance(Duration::from_secs(65)).await;
+    syncer.notify.notified().await;
     tokio::task::yield_now().await;
-    assert!(syncer.calls().is_empty());
-
-    // Advance past 70s: tick fires for ids[0] only (ids[1] is needs_relink).
-    let notified = syncer.notify.notified();
-    tokio::time::advance(Duration::from_secs(6)).await;
-    notified.await;
 
     let report = worker
         .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(2))
         .await;
     assert!(!report.timed_out);
     assert_eq!(syncer.calls(), vec![ids[0]]);
+}
+
+#[tokio::test]
+async fn next_sleep_is_time_until_due_not_a_full_interval() {
+    let (db, _ids) = seed_db(1).await;
+    let worker = SyncWorker::with_jitter(
+        db.clone(),
+        Arc::new(CountingSyncer::new()),
+        Duration::from_secs(1800),
+        Arc::new(FixedJitter(Duration::ZERO)),
+    );
+    let accounts = db.list_accounts().await.expect("accounts");
+    let created_at = accounts[0].created_at;
+    // 4 minutes after the base time, the next tick is due in the remaining
+    // 26 minutes, not a fresh 30-minute interval (the skipped-tick bug).
+    assert_eq!(
+        worker
+            .inner
+            .next_sleep_duration(&accounts, created_at + 240_000),
+        Duration::from_secs(1560)
+    );
+    // Already overdue accounts wake immediately.
+    assert_eq!(
+        worker
+            .inner
+            .next_sleep_duration(&accounts, created_at + 1_800_000),
+        Duration::ZERO
+    );
 }
 
 #[tokio::test]

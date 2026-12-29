@@ -77,10 +77,11 @@ pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
             google_syncer,
             amazon_syncer,
         ));
-        let sync_worker = SyncWorker::new(
+        let sync_worker = SyncWorker::with_clock(
             db.clone(),
             syncer,
             Duration::from_secs(cfg.sync().interval_secs),
+            cache.clock(),
         );
         sync_worker.start_periodic();
         sync_worker.start_cache_janitor(cache.clone(), DEFAULT_CACHE_GC_INTERVAL);

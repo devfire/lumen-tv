@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use crate::cache::Clock;
 use crate::db::Db;
 use crate::db::accounts::{
     Account, AccountStatus, RESYNC_MANUAL_ONLY_SECS, effective_resync_interval_secs,
@@ -37,6 +38,8 @@ pub(super) struct Inner {
     pub(super) concurrency_sem: Arc<Semaphore>,
     /// Tracked background tasks; std::sync::Mutex is never held across `.await`.
     pub(super) tasks: Mutex<JoinSet<WorkerTaskKind>>,
+    pub(super) clock: Arc<dyn Clock>,
+    pub(super) schedule_changed: Arc<Notify>,
     pub(super) scheduler_started: AtomicBool,
     pub(super) janitor_started: AtomicBool,
     pub(super) panicked_tasks: AtomicUsize,
@@ -168,22 +171,63 @@ impl Inner {
         true
     }
 
-    pub(super) fn next_sleep_duration(&self, accounts: &[Account]) -> Duration {
+    fn effective_interval_secs(&self, account: &Account) -> i64 {
         let default_secs = i64::try_from(self.interval.as_secs()).unwrap_or(i64::MAX);
-        let mut base_secs = default_secs;
+        effective_resync_interval_secs(account.resync_interval_secs, default_secs)
+    }
+
+    /// Next due time (ms) for `account`, or `None` when it is never
+    /// periodically due (needs-relink or manual-only).
+    fn account_due_ms(&self, account: &Account) -> Option<i64> {
+        if account.status == AccountStatus::NeedsRelink {
+            return None;
+        }
+        let effective = self.effective_interval_secs(account);
+        if effective == RESYNC_MANUAL_ONLY_SECS {
+            return None;
+        }
+        let base_ms = account.last_sync_at.unwrap_or(account.created_at);
+        Some(base_ms.saturating_add(effective.saturating_mul(1000)))
+    }
+
+    pub(super) fn account_sync_in_flight(&self, account_id: i64) -> bool {
+        let Ok(map) = self.account_locks.lock() else {
+            return false;
+        };
+        let Some(lock) = map.get(&account_id) else {
+            return false;
+        };
+        lock.try_lock().is_err()
+    }
+
+    /// Sleep until the earliest account is due (anchored to its last
+    /// completed sync, so sync duration does not skip a tick), plus jitter
+    /// bounded by that account's interval. Accounts already syncing are
+    /// excluded: their next due is computed from their fresh
+    /// `last_sync_at` once they finish and are reloaded. With no due-able
+    /// account, poll after the server-default interval (a settings change
+    /// wakes the scheduler earlier via `schedule_changed`).
+    pub(super) fn next_sleep_duration(&self, accounts: &[Account], now_ms: i64) -> Duration {
+        let mut earliest: Option<(i64, i64)> = None;
         for account in accounts {
-            if account.status == AccountStatus::NeedsRelink {
+            if account.status == AccountStatus::Syncing
+                || self.account_sync_in_flight(account.id)
+            {
                 continue;
             }
-            let effective =
-                effective_resync_interval_secs(account.resync_interval_secs, default_secs);
-            if effective > RESYNC_MANUAL_ONLY_SECS {
-                base_secs = base_secs.min(effective);
+            if let Some(due_ms) = self.account_due_ms(account) {
+                let effective = self.effective_interval_secs(account);
+                if earliest.is_none_or(|(d, _)| due_ms < d) {
+                    earliest = Some((due_ms, effective));
+                }
             }
         }
-        let base = Duration::from_secs(u64::try_from(base_secs.max(1)).unwrap_or(1));
-        let max_jitter = (base / 4).min(MAX_JITTER);
-        base.saturating_add(self.jitter.jitter(max_jitter))
+        let Some((due_ms, effective)) = earliest else {
+            return self.interval;
+        };
+        let wait = Duration::from_millis(u64::try_from(due_ms.saturating_sub(now_ms).max(0)).unwrap_or(0));
+        let max_jitter = (Duration::from_secs(u64::try_from(effective.max(1)).unwrap_or(1)) / 4).min(MAX_JITTER);
+        wait.saturating_add(self.jitter.jitter(max_jitter))
     }
 
     pub(super) fn acquire_account_sync_guard(
@@ -290,16 +334,8 @@ impl Inner {
     /// elapsed since its last completed sync, or since it was linked when
     /// it has never synced. Manual-only accounts are never due.
     fn account_is_due(&self, account: &Account, now_ms: i64) -> bool {
-        if account.status == AccountStatus::NeedsRelink {
-            return false;
-        }
-        let default_secs = i64::try_from(self.interval.as_secs()).unwrap_or(i64::MAX);
-        let effective = effective_resync_interval_secs(account.resync_interval_secs, default_secs);
-        if effective == RESYNC_MANUAL_ONLY_SECS {
-            return false;
-        }
-        let base_ms = account.last_sync_at.unwrap_or(account.created_at);
-        now_ms >= base_ms.saturating_add(effective.saturating_mul(1000))
+        self.account_due_ms(account)
+            .is_some_and(|due_ms| now_ms >= due_ms)
     }
 
     pub(super) fn dispatch_eligible_accounts(

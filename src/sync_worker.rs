@@ -39,11 +39,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::PassThroughCache;
+use crate::cache::{Clock, PassThroughCache, SystemClock};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 
@@ -74,12 +74,33 @@ impl SyncWorker {
         interval: Duration,
         jitter: Arc<dyn JitterSource>,
     ) -> Self {
+        Self::with_jitter_and_clock(db, syncer, interval, jitter, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(
+        db: Db,
+        syncer: Arc<dyn AccountSyncer>,
+        interval: Duration,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::with_jitter_and_clock(db, syncer, interval, Arc::new(RandomJitter), clock)
+    }
+
+    pub fn with_jitter_and_clock(
+        db: Db,
+        syncer: Arc<dyn AccountSyncer>,
+        interval: Duration,
+        jitter: Arc<dyn JitterSource>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 db,
                 syncer,
                 interval: interval.max(Duration::from_secs(1)),
                 jitter,
+                clock,
+                schedule_changed: Arc::new(Notify::new()),
                 shutdown: CancellationToken::new(),
                 account_locks: Mutex::new(HashMap::new()),
                 pending_reruns: Arc::new(Mutex::new(HashSet::new())),
@@ -92,6 +113,12 @@ impl SyncWorker {
         }
     }
 
+    /// Wake the periodic scheduler so it reloads accounts and recomputes
+    /// the next due time (e.g. after a resync-interval change).
+    pub fn notify_schedule_changed(&self) {
+        self.inner.schedule_changed.notify_one();
+    }
+
     /// Configured server-default periodic interval: the tick length when no
     /// account sets a shorter interval, and the fallback effective interval
     /// for accounts inheriting it (Settings page shows this value).
@@ -99,8 +126,6 @@ impl SyncWorker {
         self.inner.interval
     }
 
-    /// Start the periodic jittered sync scheduler (idempotent; at most one
-    /// scheduler runs per worker).
     pub fn start_periodic(&self) {
         if self
             .inner
@@ -113,50 +138,37 @@ impl SyncWorker {
         let weak = Arc::downgrade(&self.inner);
         let shutdown = self.inner.shutdown.clone();
         if !self.inner.spawn_tracked(async move {
-            // Accounts from the previous tick drive the next sleep length
-            // (shortest effective per-account interval); empty on the first
-            // tick, which sleeps the server-default interval as before.
-            let mut tick_accounts: Vec<crate::db::accounts::Account> = Vec::new();
             loop {
+                // Load accounts before computing any sleep (including the
+                // first), dispatch what is already due, then sleep only
+                // until the earliest next due time.
                 let Some(inner) = weak.upgrade() else {
                     tracing::debug!("periodic sync scheduler exiting: worker dropped");
                     break;
                 };
-                let delay = inner.next_sleep_duration(&tick_accounts);
-                // Drop strong Arc before awaiting so dropping SyncWorker breaks
-                // cleanly with no Inner -> JoinSet -> task -> Arc<Inner> cycle.
+                let db = inner.db.clone();
+                let clock = Arc::clone(&inner.clock);
+                let schedule_changed = Arc::clone(&inner.schedule_changed);
+                let fallback_delay = inner.interval;
                 drop(inner);
 
-                tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => {
-                        tracing::debug!("periodic sync scheduler exiting on shutdown");
-                        break;
-                    }
-                    () = tokio::time::sleep(delay) => {}
-                }
-                if shutdown.is_cancelled() {
-                    break;
-                }
-                let db = {
-                    let Some(inner) = weak.upgrade() else {
-                        tracing::debug!("periodic sync scheduler exiting: worker dropped");
-                        break;
-                    };
-                    inner.db.clone()
-                };
                 let accounts = match db.list_accounts().await {
                     Ok(accounts) => accounts,
                     Err(err) => {
                         tracing::warn!(error = %err, "periodic sync tick failed to list accounts");
-                        continue;
+                        tokio::select! {
+                            biased;
+                            () = shutdown.cancelled() => break,
+                            () = schedule_changed.notified() => continue,
+                            () = tokio::time::sleep(fallback_delay) => continue,
+                        }
                     }
                 };
                 let Some(inner) = weak.upgrade() else {
                     tracing::debug!("periodic sync scheduler exiting: worker dropped");
                     break;
                 };
-                match inner.dispatch_due_accounts(&accounts, crate::db::now_ms()) {
+                match inner.dispatch_due_accounts(&accounts, clock.now_ms()) {
                     Ok(summary) => {
                         tracing::debug!(
                             started = summary.started,
@@ -171,7 +183,26 @@ impl SyncWorker {
                         tracing::warn!(error = %err, "periodic sync tick failed to dispatch");
                     }
                 }
-                tick_accounts = accounts;
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                let delay = inner.next_sleep_duration(&accounts, clock.now_ms());
+                // Drop strong Arc before awaiting so dropping SyncWorker breaks
+                // cleanly with no Inner -> JoinSet -> task -> Arc<Inner> cycle.
+                drop(inner);
+
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {
+                        tracing::debug!("periodic sync scheduler exiting on shutdown");
+                        break;
+                    }
+                    () = schedule_changed.notified() => {}
+                    () = tokio::time::sleep(delay) => {}
+                }
+                if shutdown.is_cancelled() {
+                    break;
+                }
             }
             WorkerTaskKind::Scheduler
         }) {
@@ -353,13 +384,7 @@ impl SyncWorker {
 
     /// True if `account_id` currently has an active sync holding its per-account lock.
     pub fn is_account_syncing(&self, account_id: i64) -> bool {
-        let Ok(map) = self.inner.account_locks.lock() else {
-            return false;
-        };
-        let Some(lock) = map.get(&account_id) else {
-            return false;
-        };
-        lock.try_lock().is_err()
+        self.inner.account_sync_in_flight(account_id)
     }
 
     /// Drop idle per-account lock and pending-rerun state for an unlinked

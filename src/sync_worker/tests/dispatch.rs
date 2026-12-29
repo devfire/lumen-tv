@@ -6,8 +6,17 @@ use super::*;
 async fn periodic_tick_syncs_all_accounts_beyond_concurrency_cap_without_starvation() {
     let (db, ids) = seed_db(6).await;
     assert!(ids.len() > MAX_CONCURRENT_SYNCS);
-
-    tokio::time::pause();
+    // Backdate so every account is already due when the scheduler loads
+    // them on startup (no periodic sleep needs to elapse first).
+    let created_at = crate::db::now_ms() - 120_000;
+    for id in &ids {
+        sqlx::query("UPDATE accounts SET created_at = ? WHERE id = ?")
+            .bind(created_at)
+            .bind(id)
+            .execute(db.pool())
+            .await
+            .expect("backdate account");
+    }
 
     let syncer = Arc::new(BatchGatedSyncer::new());
     let worker = SyncWorker::with_jitter(
@@ -17,15 +26,6 @@ async fn periodic_tick_syncs_all_accounts_beyond_concurrency_cap_without_starvat
         Arc::new(FixedJitter(Duration::ZERO)),
     );
     worker.start_periodic();
-    // Let the spawned scheduler task run to its first sleep(60s) at T=0
-    // before advancing paused time.
-    tokio::task::yield_now().await;
-
-    // Advance one periodic tick, then resume real time immediately so
-    // paused-time auto-advance cannot trip sqlx's acquire timeout under load
-    // while the scheduler queries SQLite or arms its next 60s sleep.
-    tokio::time::advance(Duration::from_secs(61)).await;
-    tokio::time::resume();
     while syncer.active.load(Ordering::SeqCst) < MAX_CONCURRENT_SYNCS {
         syncer.started.notified().await;
     }

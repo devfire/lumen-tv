@@ -203,6 +203,9 @@ pub(super) async fn post_resync_interval(
             .await
         {
             Ok(true) => {
+                if let Some(worker) = &state.sync_worker {
+                    worker.notify_schedule_changed();
+                }
                 tracing::info!(
                     account_id,
                     interval_secs,
