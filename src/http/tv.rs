@@ -1,6 +1,7 @@
 //! TV API endpoints (all authenticated via [`DeviceAuth`]).
 //!
 //! - `GET /v1/me` — device identity, linked accounts + status, eligible item count
+//! - `DELETE /v1/me` — self-revoke: delete the calling TV's pairing so its token stops working
 //! - `GET /v1/slideshow/next?position=N&size=1080p` — deterministic next slide + bounded background prefetch
 //! - `GET /v1/slideshow/prev?position=N&size=1080p` — deterministic previous slide
 //! - `GET /v1/slideshow/peek?position=N&n=3&size=1080p` — look ahead up to 8 slides
@@ -188,6 +189,17 @@ pub async fn get_me(
         accounts,
         item_count,
     }))
+}
+
+/// `DELETE /v1/me` — self-revoke: the calling TV deletes its own pairing, so
+/// its bearer token stops working immediately (the client calls this on
+/// sign-out, best-effort, before clearing its local token).
+pub async fn delete_me(
+    State(state): State<AppState>,
+    DeviceAuth(device): DeviceAuth,
+) -> AppResult<StatusCode> {
+    state.db.revoke_device(device.id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /v1/slideshow/next?position=N&size=1080p`

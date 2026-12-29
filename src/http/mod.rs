@@ -420,7 +420,7 @@ fn v1_router() -> Router<AppState> {
         .layer(DefaultBodyLimit::max(MAX_PAIR_REQUEST_BYTES));
 
     Router::new()
-        .route("/me", get(tv::get_me))
+        .route("/me", get(tv::get_me).delete(tv::delete_me))
         .route("/albums", get(tv::get_albums))
         .route("/slideshow/next", get(tv::get_slideshow_next))
         .route("/slideshow/prev", get(tv::get_slideshow_prev))
