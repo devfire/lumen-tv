@@ -1,14 +1,15 @@
 //! Settings page: per-account preferences (currently the periodic resync
 //! frequency for each linked account).
 
+use std::time::Duration;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 
-use crate::db::accounts::{
-    AccountStatus, DEFAULT_RESYNC_INTERVAL_SECS, MIN_RESYNC_INTERVAL_SECS, RESYNC_MANUAL_ONLY_SECS,
-    effective_resync_interval_secs,
-};
+use crate::config::DEFAULT_SYNC_INTERVAL_SECS;
+use crate::db::accounts::AccountStatus;
+use crate::db::resync::{MIN_RESYNC_INTERVAL, ResyncPolicy};
 use crate::http::AppState;
 
 use super::accounts::account_label;
@@ -21,25 +22,24 @@ use super::templates::{
 };
 
 /// Explicit preset intervals (seconds) offered besides inherit/manual.
-const PRESET_INTERVAL_SECS: &[i64] = &[300, 900, 1800, 3600, 21600, 43200, 86400, 604800];
+const PRESET_INTERVAL_SECS: &[u64] = &[300, 900, 1800, 3600, 21600, 43200, 86400, 604800];
 
-fn format_interval(secs: i64) -> String {
-    fn plural(n: i64, unit: &str) -> String {
+fn format_interval(period: Duration) -> String {
+    fn plural(n: u64, unit: &str) -> String {
         if n == 1 {
             format!("Every 1 {unit}")
         } else {
             format!("Every {n} {unit}s")
         }
     }
-    if secs == RESYNC_MANUAL_ONLY_SECS {
-        "Manual only".to_string()
-    } else if secs % 604_800 == 0 {
+    let secs = period.as_secs();
+    if secs.is_multiple_of(604_800) {
         plural(secs / 604_800, "week")
-    } else if secs % 86_400 == 0 {
+    } else if secs.is_multiple_of(86_400) {
         plural(secs / 86_400, "day")
-    } else if secs % 3600 == 0 {
+    } else if secs.is_multiple_of(3600) {
         plural(secs / 3600, "hour")
-    } else if secs % 60 == 0 {
+    } else if secs.is_multiple_of(60) {
         plural(secs / 60, "minute")
     } else {
         format!("Every {secs} seconds")
@@ -59,52 +59,48 @@ fn format_until(now_ms: i64, due_ms: i64) -> String {
     }
 }
 
-fn default_interval_secs(state: &AppState) -> i64 {
+fn default_interval(state: &AppState) -> Duration {
     state
         .sync_worker
         .as_ref()
-        .map(|worker| {
-            i64::try_from(worker.default_interval().as_secs())
-                .unwrap_or(DEFAULT_RESYNC_INTERVAL_SECS)
+        .map_or(Duration::from_secs(DEFAULT_SYNC_INTERVAL_SECS), |worker| {
+            worker.default_interval()
         })
-        .unwrap_or(DEFAULT_RESYNC_INTERVAL_SECS)
-        .max(MIN_RESYNC_INTERVAL_SECS)
+        .max(MIN_RESYNC_INTERVAL)
 }
 
-fn interval_options(stored: Option<i64>, default_secs: i64) -> Vec<ResyncIntervalOptionView> {
+fn interval_options(stored: ResyncPolicy, default: Duration) -> Vec<ResyncIntervalOptionView> {
     let mut options = vec![ResyncIntervalOptionView {
         value: String::new(),
-        label: format!("Server default ({})", format_interval(default_secs)),
-        selected: stored.is_none(),
+        label: format!("Server default ({})", format_interval(default)),
+        selected: stored == ResyncPolicy::Inherit,
     }];
     options.push(ResyncIntervalOptionView {
         value: "manual".to_string(),
         label: "Manual only (no periodic resync)".to_string(),
-        selected: stored == Some(RESYNC_MANUAL_ONLY_SECS),
+        selected: stored == ResyncPolicy::ManualOnly,
     });
-    for secs in PRESET_INTERVAL_SECS {
+    for &secs in PRESET_INTERVAL_SECS {
+        let period = Duration::from_secs(secs);
         options.push(ResyncIntervalOptionView {
             value: secs.to_string(),
-            label: format_interval(*secs),
-            selected: stored == Some(*secs),
+            label: format_interval(period),
+            selected: stored == ResyncPolicy::Every(period),
         });
     }
     options
 }
 
-/// Parse the submitted select value: outer `None` is invalid input, inner
-/// `None` means inherit the server default.
-fn parse_resync_interval(raw: Option<&str>) -> Option<Option<i64>> {
+/// Parse the submitted select value; `None` is invalid input.
+fn parse_resync_policy(raw: Option<&str>) -> Option<ResyncPolicy> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        None => Some(None),
-        Some("manual") => Some(Some(RESYNC_MANUAL_ONLY_SECS)),
+        None => Some(ResyncPolicy::Inherit),
+        Some("manual") => Some(ResyncPolicy::ManualOnly),
         Some(text) => {
-            let secs: i64 = text.parse().ok()?;
-            if secs == RESYNC_MANUAL_ONLY_SECS || PRESET_INTERVAL_SECS.contains(&secs) {
-                Some(Some(secs))
-            } else {
-                None
-            }
+            let secs: u64 = text.parse().ok()?;
+            PRESET_INTERVAL_SECS
+                .contains(&secs)
+                .then(|| ResyncPolicy::Every(Duration::from_secs(secs)))
         }
     }
 }
@@ -114,7 +110,7 @@ pub(super) async fn get_settings(
     session: AdminSession,
     Query(query): Query<SettingsQuery>,
 ) -> Result<Response, WebError> {
-    let default_secs = default_interval_secs(&state);
+    let default = default_interval(&state);
     let now_ms = state.clock.now_ms();
     let rows = state
         .db
@@ -124,24 +120,26 @@ pub(super) async fn get_settings(
     let accounts = rows
         .into_iter()
         .map(|row| {
-            let effective = effective_resync_interval_secs(row.resync_interval_secs, default_secs);
-            let effective_label = match row.resync_interval_secs {
-                None => format!("Server default ({})", format_interval(effective)),
-                Some(RESYNC_MANUAL_ONLY_SECS) => "Manual only".to_string(),
-                Some(secs) => format_interval(secs),
-            };
-            let next_due_label = if effective == RESYNC_MANUAL_ONLY_SECS {
-                "Never (manual only)".to_string()
-            } else if row.status == AccountStatus::NeedsRelink {
-                "After relinking".to_string()
-            } else {
-                match row.last_sync_at {
-                    None => "Not synced yet".to_string(),
-                    Some(last_sync_at) => format_until(
-                        now_ms,
-                        last_sync_at.saturating_add(effective.saturating_mul(1000)),
-                    ),
+            let period = row.resync_policy.period(default);
+            let effective_label = match row.resync_policy {
+                ResyncPolicy::Inherit => {
+                    format!("Server default ({})", format_interval(default))
                 }
+                ResyncPolicy::ManualOnly => "Manual only".to_string(),
+                ResyncPolicy::Every(every) => format_interval(every),
+            };
+            let next_due_label = match period {
+                None => "Never (manual only)".to_string(),
+                Some(_) if row.status == AccountStatus::NeedsRelink => {
+                    "After relinking".to_string()
+                }
+                Some(period) => match row.last_sync_at {
+                    None => "Not synced yet".to_string(),
+                    Some(last_sync_at) => {
+                        let period_ms = i64::try_from(period.as_millis()).unwrap_or(i64::MAX);
+                        format_until(now_ms, last_sync_at.saturating_add(period_ms))
+                    }
+                },
             };
             SettingsAccountView {
                 id: row.id,
@@ -150,7 +148,7 @@ pub(super) async fn get_settings(
                 effective_label,
                 last_sync_label: row.last_sync_at.map(|ts| format_age(now_ms, ts)),
                 next_due_label,
-                options: interval_options(row.resync_interval_secs, default_secs),
+                options: interval_options(row.resync_policy, default),
             }
         })
         .collect();
@@ -165,7 +163,7 @@ pub(super) async fn get_settings(
             csrf_token: session.csrf_token(),
             notice,
             warning,
-            default_interval_label: format_interval(default_secs),
+            default_interval_label: format_interval(default),
             accounts,
         },
     ))
@@ -178,12 +176,12 @@ pub(super) async fn post_resync_interval(
 ) -> Result<Response, WebError> {
     let interval_raw = fields.take_unique("resync_interval_secs")?;
     fields.finish()?;
-    let interval_secs = parse_resync_interval(interval_raw.as_deref())
+    let policy = parse_resync_policy(interval_raw.as_deref())
         .ok_or_else(|| WebError::bad_request("invalid resync interval"))?;
 
     let updated = state
         .db
-        .set_account_resync_interval(account_id, interval_secs)
+        .set_account_resync_policy(account_id, policy)
         .await
         .internal("failed updating resync interval via settings page")?;
     if !updated {
@@ -194,7 +192,7 @@ pub(super) async fn post_resync_interval(
     }
     tracing::info!(
         account_id,
-        interval_secs,
+        ?policy,
         "updated account resync interval via settings page"
     );
     Ok(redirect_see_other("/settings?msg=resync_interval_updated"))
@@ -205,22 +203,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_interval_accepts_only_presets_manual_and_default() {
-        assert_eq!(parse_resync_interval(None), Some(None));
-        assert_eq!(parse_resync_interval(Some("")), Some(None));
-        assert_eq!(parse_resync_interval(Some("manual")), Some(Some(0)));
-        assert_eq!(parse_resync_interval(Some("3600")), Some(Some(3600)));
-        assert_eq!(parse_resync_interval(Some("61")), None);
-        assert_eq!(parse_resync_interval(Some("-5")), None);
-        assert_eq!(parse_resync_interval(Some("soon")), None);
+    fn parse_policy_accepts_only_presets_manual_and_default() {
+        assert_eq!(parse_resync_policy(None), Some(ResyncPolicy::Inherit));
+        assert_eq!(parse_resync_policy(Some("")), Some(ResyncPolicy::Inherit));
+        assert_eq!(
+            parse_resync_policy(Some("manual")),
+            Some(ResyncPolicy::ManualOnly)
+        );
+        assert_eq!(
+            parse_resync_policy(Some("3600")),
+            Some(ResyncPolicy::Every(Duration::from_secs(3600)))
+        );
+        for invalid in ["0", "61", "-5", "soon"] {
+            assert_eq!(parse_resync_policy(Some(invalid)), None, "{invalid}");
+        }
     }
 
     #[test]
     fn format_interval_labels_each_unit() {
-        assert_eq!(format_interval(0), "Manual only");
-        assert_eq!(format_interval(300), "Every 5 minutes");
-        assert_eq!(format_interval(3600), "Every 1 hour");
-        assert_eq!(format_interval(86_400), "Every 1 day");
-        assert_eq!(format_interval(604_800), "Every 1 week");
+        let label = |secs| format_interval(Duration::from_secs(secs));
+        assert_eq!(label(300), "Every 5 minutes");
+        assert_eq!(label(3600), "Every 1 hour");
+        assert_eq!(label(86_400), "Every 1 day");
+        assert_eq!(label(604_800), "Every 1 week");
     }
 }

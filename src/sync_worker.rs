@@ -47,7 +47,7 @@ use crate::cache::{Clock, PassThroughCache, SystemClock};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 
-use inner::Inner;
+use inner::{Dispatch, Inner};
 use types::{PermitAcquisition, WorkerTaskKind};
 
 /// Maximum simultaneous account sync tasks.
@@ -168,7 +168,7 @@ impl SyncWorker {
                     tracing::debug!("periodic sync scheduler exiting: worker dropped");
                     break;
                 };
-                match inner.dispatch_due_accounts(&accounts, clock.now_ms()) {
+                match inner.dispatch_accounts(&accounts, Dispatch::DueAt(clock.now_ms())) {
                     Ok(summary) => {
                         tracing::debug!(
                             started = summary.started,
@@ -333,7 +333,7 @@ impl SyncWorker {
             });
         }
         let accounts = self.inner.db.list_accounts().await?;
-        self.inner.dispatch_eligible_accounts(&accounts)
+        self.inner.dispatch_accounts(&accounts, Dispatch::All)
     }
 
     /// Transition every eligible idle account to `needs_resync` (while holding

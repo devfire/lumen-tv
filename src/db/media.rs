@@ -21,7 +21,7 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqliteExecutor};
 use crate::error::{AppError, AppResult};
 use crate::providers::{MediaKind, ProviderKind};
 
-use super::{Db, DeviceId, ReadTx};
+use super::{Db, ReadTx};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaRecord {
@@ -126,7 +126,7 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<MediaRecord> {
 
 async fn media_for_device_exec<'e, E>(
     executor: E,
-    device_id: DeviceId,
+    device_id: i64,
     ids: &[i64],
 ) -> AppResult<Vec<MediaRecord>>
 where
@@ -143,7 +143,7 @@ where
          INNER JOIN device_accounts da \
              ON da.account_id = m.account_id AND da.device_id = ",
     );
-    qb.push_bind(device_id.get());
+    qb.push_bind(device_id);
     qb.push(" WHERE ");
     qb.push(slideshow_eligible_sql!());
     qb.push(" AND m.id IN (");
@@ -213,7 +213,7 @@ impl ReadTx<'_> {
     /// The subset of `ids` that `device_id` may be served, in no particular order.
     pub async fn media_by_ids_for_device(
         &mut self,
-        device_id: DeviceId,
+        device_id: i64,
         ids: &[i64],
     ) -> AppResult<Vec<MediaRecord>> {
         media_for_device_exec(&mut *self.tx, device_id, ids).await
@@ -244,7 +244,7 @@ impl Db {
     /// not applied, so every copy in a group is servable.
     pub async fn media_for_device(
         &self,
-        device_id: DeviceId,
+        device_id: i64,
         media_id: i64,
     ) -> AppResult<Option<MediaRecord>> {
         Ok(
@@ -543,7 +543,7 @@ mod tests {
             .await
             .expect("device");
         let photo = db
-            .media_for_device(device.device_id(), photo_id)
+            .media_for_device(device.id, photo_id)
             .await
             .expect("get photo")
             .expect("some");
@@ -551,7 +551,7 @@ mod tests {
         assert_eq!(photo.kind, MediaKind::Photo);
 
         let video = db
-            .media_for_device(device.device_id(), video_id)
+            .media_for_device(device.id, video_id)
             .await
             .expect("get video")
             .expect("some");
@@ -570,7 +570,7 @@ mod tests {
             .await
             .expect("corrupt provider");
         let err = db
-            .media_for_device(device.device_id(), photo_id)
+            .media_for_device(device.id, photo_id)
             .await
             .expect_err("unknown provider must fail");
         assert!(
@@ -612,10 +612,7 @@ mod tests {
                             is_locked,
                         )
                         .await;
-                        let rec = db
-                            .media_for_device(device.device_id(), id)
-                            .await
-                            .expect("get media");
+                        let rec = db.media_for_device(device.id, id).await.expect("get media");
                         let should_be_eligible =
                             matches!(kind, MediaKind::Photo | MediaKind::Video)
                                 && !is_trashed
@@ -651,7 +648,7 @@ mod tests {
         )
         .await;
         let served = db
-            .media_for_device(device.device_id(), foreign)
+            .media_for_device(device.id, foreign)
             .await
             .expect("foreign lookup");
         assert_eq!(served, None);

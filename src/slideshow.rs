@@ -445,9 +445,7 @@ pub async fn next_slide(
         }
     }
     let picked_ids: Vec<i64> = picked.iter().map(|&(_, id)| id).collect();
-    let records = tx
-        .media_by_ids_for_device(device.device_id(), &picked_ids)
-        .await?;
+    let records = tx.media_by_ids_for_device(device.id, &picked_ids).await?;
     tx.finish().await?;
     let mut by_id: HashMap<i64, MediaRecord> = records.into_iter().map(|r| (r.id, r)).collect();
 
@@ -498,7 +496,7 @@ pub async fn prev_slide(
         return Ok(None);
     };
     let item = tx
-        .media_by_ids_for_device(device.device_id(), &[cur_id])
+        .media_by_ids_for_device(device.id, &[cur_id])
         .await?
         .pop();
     tx.finish().await?;
@@ -540,9 +538,7 @@ pub async fn peek_slides(
         .filter_map(|p| ordered.get(p).map(|&id| (p, id)))
         .collect();
     let picked_ids: Vec<i64> = picked.iter().map(|&(_, id)| id).collect();
-    let records = tx
-        .media_by_ids_for_device(device.device_id(), &picked_ids)
-        .await?;
+    let records = tx.media_by_ids_for_device(device.id, &picked_ids).await?;
     tx.finish().await?;
     let by_id: HashMap<i64, MediaRecord> = records.into_iter().map(|r| (r.id, r)).collect();
 
@@ -816,7 +812,7 @@ mod tests {
 
         // Album-scoped navigation caches separately.
         let album = db
-            .get_album_for_device(crate::db::DeviceId(device.id), crate::db::AlbumId(album_id))
+            .get_album_for_device(device.id, album_id)
             .await
             .expect("get album")
             .expect("album");

@@ -5,7 +5,6 @@ use axum::http::request::Parts;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::db::AlbumId;
 use crate::db::albums::AlbumRecord;
 use crate::db::devices::Device;
 use crate::error::{AppError, AppResult};
@@ -81,7 +80,7 @@ impl<Q: SlideParams> FromRequestParts<AppState> for SlideRequest<Q> {
             Some(id) => Some(
                 state
                     .db
-                    .get_album_for_device(device.device_id(), AlbumId(id))
+                    .get_album_for_device(device.id, id)
                     .await?
                     .ok_or(AppError::NotFound)?,
             ),

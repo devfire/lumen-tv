@@ -1,6 +1,7 @@
 //! Single-account locking, periodic scheduling, shutdown, and panic handling.
 
 use super::*;
+use crate::db::resync::ResyncPolicy;
 
 #[tokio::test]
 async fn per_account_lock_prevents_overlapping_syncs_and_allows_rerun_after_completion() {
@@ -128,10 +129,10 @@ async fn periodic_scheduler_respects_per_account_interval_and_manual_only() {
     // ids[0]: inherits the 60s worker default, backdated so it is due.
     // ids[1]: explicit 1h interval, backdated 2m so it is not due yet.
     // ids[2]: manual-only, never due periodically.
-    db.set_account_resync_interval(ids[1], Some(3600))
+    db.set_account_resync_policy(ids[1], ResyncPolicy::Every(Duration::from_secs(3600)))
         .await
         .expect("set hourly");
-    db.set_account_resync_interval(ids[2], Some(0))
+    db.set_account_resync_policy(ids[2], ResyncPolicy::ManualOnly)
         .await
         .expect("set manual only");
     let created_at = crate::db::now_ms() - 120_000;

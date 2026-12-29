@@ -12,9 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cache::Clock;
 use crate::db::Db;
-use crate::db::accounts::{
-    Account, AccountStatus, RESYNC_MANUAL_ONLY_SECS, effective_resync_interval_secs,
-};
+use crate::db::accounts::{Account, AccountStatus};
 use crate::error::{AppError, AppResult};
 
 use super::MAX_JITTER;
@@ -171,23 +169,16 @@ impl Inner {
         true
     }
 
-    fn effective_interval_secs(&self, account: &Account) -> i64 {
-        let default_secs = i64::try_from(self.interval.as_secs()).unwrap_or(i64::MAX);
-        effective_resync_interval_secs(account.resync_interval_secs, default_secs)
-    }
-
-    /// Next due time (ms) for `account`, or `None` when it is never
+    /// Next due time (ms) and period for `account`, or `None` when it is never
     /// periodically due (needs-relink or manual-only).
-    fn account_due_ms(&self, account: &Account) -> Option<i64> {
+    fn account_schedule(&self, account: &Account) -> Option<(i64, Duration)> {
         if account.status == AccountStatus::NeedsRelink {
             return None;
         }
-        let effective = self.effective_interval_secs(account);
-        if effective == RESYNC_MANUAL_ONLY_SECS {
-            return None;
-        }
+        let period = account.resync_policy.period(self.interval)?;
+        let period_ms = i64::try_from(period.as_millis()).unwrap_or(i64::MAX);
         let base_ms = account.last_sync_at.unwrap_or(account.created_at);
-        Some(base_ms.saturating_add(effective.saturating_mul(1000)))
+        Some((base_ms.saturating_add(period_ms), period))
     }
 
     pub(super) fn account_sync_in_flight(&self, account_id: i64) -> bool {
@@ -208,25 +199,23 @@ impl Inner {
     /// account, poll after the server-default interval (a settings change
     /// wakes the scheduler earlier via `schedule_changed`).
     pub(super) fn next_sleep_duration(&self, accounts: &[Account], now_ms: i64) -> Duration {
-        let mut earliest: Option<(i64, i64)> = None;
+        let mut earliest: Option<(i64, Duration)> = None;
         for account in accounts {
             if account.status == AccountStatus::Syncing || self.account_sync_in_flight(account.id) {
                 continue;
             }
-            if let Some(due_ms) = self.account_due_ms(account) {
-                let effective = self.effective_interval_secs(account);
-                if earliest.is_none_or(|(d, _)| due_ms < d) {
-                    earliest = Some((due_ms, effective));
-                }
+            if let Some((due_ms, period)) = self.account_schedule(account)
+                && earliest.is_none_or(|(d, _)| due_ms < d)
+            {
+                earliest = Some((due_ms, period));
             }
         }
-        let Some((due_ms, effective)) = earliest else {
+        let Some((due_ms, period)) = earliest else {
             return self.interval;
         };
         let wait =
             Duration::from_millis(u64::try_from(due_ms.saturating_sub(now_ms).max(0)).unwrap_or(0));
-        let max_jitter =
-            (Duration::from_secs(u64::try_from(effective.max(1)).unwrap_or(1)) / 4).min(MAX_JITTER);
+        let max_jitter = (period / 4).min(MAX_JITTER);
         wait.saturating_add(self.jitter.jitter(max_jitter))
     }
 
@@ -330,36 +319,18 @@ impl Inner {
     }
 
     /// Whether `account` is due for a periodic sync at `now_ms`: its
-    /// effective interval (per-account setting or the server default) has
-    /// elapsed since its last completed sync, or since it was linked when
-    /// it has never synced. Manual-only accounts are never due.
+    /// resync period (per-account policy or the server default) has elapsed
+    /// since its last completed sync, or since it was linked when it has
+    /// never synced. Manual-only accounts are never due.
     fn account_is_due(&self, account: &Account, now_ms: i64) -> bool {
-        self.account_due_ms(account)
-            .is_some_and(|due_ms| now_ms >= due_ms)
+        self.account_schedule(account)
+            .is_some_and(|(due_ms, _)| now_ms >= due_ms)
     }
 
-    pub(super) fn dispatch_eligible_accounts(
+    pub(super) fn dispatch_accounts(
         &self,
         accounts: &[Account],
-    ) -> AppResult<TriggerAllSummary> {
-        self.dispatch_accounts(accounts, false, 0)
-    }
-
-    /// Periodic-tick dispatch: only accounts whose per-account resync
-    /// interval has elapsed (see `account_is_due`).
-    pub(super) fn dispatch_due_accounts(
-        &self,
-        accounts: &[Account],
-        now_ms: i64,
-    ) -> AppResult<TriggerAllSummary> {
-        self.dispatch_accounts(accounts, true, now_ms)
-    }
-
-    fn dispatch_accounts(
-        &self,
-        accounts: &[Account],
-        due_only: bool,
-        now_ms: i64,
+        dispatch: Dispatch,
     ) -> AppResult<TriggerAllSummary> {
         let mut summary = TriggerAllSummary::default();
         if self.shutdown.is_cancelled() {
@@ -374,7 +345,9 @@ impl Inner {
                 summary.skipped_needs_relink += 1;
                 continue;
             }
-            if due_only && !self.account_is_due(account, now_ms) {
+            if let Dispatch::DueAt(now_ms) = dispatch
+                && !self.account_is_due(account, now_ms)
+            {
                 summary.skipped_not_due += 1;
                 continue;
             }
@@ -392,6 +365,15 @@ impl Inner {
         }
         Ok(summary)
     }
+}
+
+/// Which eligible accounts a dispatch pass starts.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Dispatch {
+    /// Every account, whatever its schedule.
+    All,
+    /// Only accounts whose resync period has elapsed at this time (ms).
+    DueAt(i64),
 }
 
 #[allow(clippy::too_many_arguments)]

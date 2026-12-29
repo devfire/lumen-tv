@@ -171,27 +171,6 @@ async fn pairing_expires_and_brute_force_locks_out_after_five_attempts() {
 }
 
 #[tokio::test]
-async fn pending_device_placeholder_hash_cannot_authenticate() {
-    let (db, acct) = setup_db().await;
-    let now = 1_700_000_000_000;
-    let started = db.start_pairing(now, PAIRING_TTL_MS).await.expect("start");
-    db.approve_pairing(&started.user_code, "TV", &[acct], now + 100)
-        .await
-        .expect("approve");
-    let placeholder: String = sqlx::query_scalar("SELECT token_hash FROM devices")
-        .fetch_one(db.pool())
-        .await
-        .expect("hash");
-    assert!(placeholder.starts_with("pending:"));
-    assert!(
-        db.authenticate_device(&placeholder, now + 200)
-            .await
-            .expect("auth")
-            .is_none()
-    );
-}
-
-#[tokio::test]
 async fn expired_approved_pairing_purges_pending_device_on_start_and_poll() {
     let (db, acct) = setup_db().await;
     let t0 = 1_700_000_000_000;
@@ -282,13 +261,13 @@ async fn expired_approved_pairing_purges_pending_device_on_start_and_poll() {
     assert_eq!(err.code(), "pairing_expired");
 
     let pending_remaining: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE token_hash LIKE 'pending:%'")
+        sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE token_hash IS NULL")
             .fetch_one(db.pool())
             .await
             .expect("pending count");
     assert_eq!(
         pending_remaining, 0,
-        "no pending:... device row should remain after expiry"
+        "no unclaimed device row should remain after expiry"
     );
     let p4_links: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM device_accounts WHERE device_id = ?")

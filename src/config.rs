@@ -5,7 +5,7 @@
 //! redacted wrappers; they are never serialised back to disk.
 
 use std::env;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,11 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::SecretText;
 use crate::error::AppError;
 
-pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
+pub const DEFAULT_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+/// Default `sync.interval_secs`: the periodic resync interval.
+pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 1800;
+/// Floor for `sync.interval_secs` and per-account resync intervals.
+pub const MIN_SYNC_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_SHUTDOWN_DRAIN_SECS: u64 = 15;
 pub const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -29,8 +33,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            // Literal is a compile-time-known valid socket address.
-            bind: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            bind: DEFAULT_BIND,
             shutdown_drain_secs: DEFAULT_SHUTDOWN_DRAIN_SECS,
         }
     }
@@ -78,7 +81,7 @@ pub struct SyncConfig {
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
-            interval_secs: 1800,
+            interval_secs: DEFAULT_SYNC_INTERVAL_SECS,
         }
     }
 }
@@ -223,8 +226,10 @@ impl Config {
                 "cache.max_object_bytes must be > 0 and <= cache.max_bytes",
             ));
         }
-        if self.sync.interval_secs < 60 {
-            return Err(AppError::config("sync.interval_secs must be >= 60"));
+        if self.sync.interval_secs < MIN_SYNC_INTERVAL_SECS {
+            return Err(AppError::config(format!(
+                "sync.interval_secs must be >= {MIN_SYNC_INTERVAL_SECS}"
+            )));
         }
         Ok(())
     }

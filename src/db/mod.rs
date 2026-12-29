@@ -31,30 +31,8 @@ pub(crate) mod albums;
 pub(crate) mod cache;
 pub mod devices;
 pub(crate) mod media;
+pub mod resync;
 pub mod sync;
-
-/// Typed row IDs: prevents swapping adjacent `device_id` /
-/// `account_id` / `album_id` arguments at call sites.
-macro_rules! id_newtype {
-    ($name:ident) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct $name(pub i64);
-        impl $name {
-            #[must_use]
-            pub fn get(self) -> i64 {
-                self.0
-            }
-        }
-        impl From<i64> for $name {
-            fn from(v: i64) -> Self {
-                Self(v)
-            }
-        }
-    };
-}
-id_newtype!(AccountId);
-id_newtype!(DeviceId);
-id_newtype!(AlbumId);
 
 /// Current UTC wall-clock time in milliseconds since Unix epoch.
 pub fn now_ms() -> i64 {
@@ -302,7 +280,7 @@ impl Db {
                (SELECT COUNT(*) FROM accounts) AS accounts, \
                (SELECT COUNT(*) FROM media_items) AS media_items, \
                (SELECT COUNT(*) FROM albums) AS albums, \
-               (SELECT COUNT(*) FROM devices WHERE token_hash NOT LIKE 'pending:%') AS devices, \
+               (SELECT COUNT(*) FROM claimed_devices) AS devices, \
                (SELECT COUNT(*) FROM cache_entries) AS cache_entries",
         )
         .fetch_one(&self.read_pool)
@@ -534,7 +512,7 @@ mod tests {
             .await
             .expect("claimed device");
 
-        // One approved-but-unclaimed pending pairing placeholder (token_hash LIKE 'pending:%').
+        // One approved-but-unclaimed pairing placeholder (NULL token_hash).
         let started = db
             .start_pairing(1_000, PAIRING_TTL_MS)
             .await
@@ -548,7 +526,7 @@ mod tests {
         assert_eq!(counts.albums, 1);
         assert_eq!(
             counts.devices, 1,
-            "unclaimed pending:% device placeholder must not be counted"
+            "unclaimed device placeholder must not be counted"
         );
         db.close().await;
     }
@@ -651,6 +629,37 @@ mod tests {
             "open_read_only must not switch journal mode"
         );
         ro.close().await;
+    }
+
+    #[tokio::test]
+    async fn unclaimed_device_migration_keeps_links_and_hides_placeholder() {
+        let db = Db::open_in_memory().await.expect("db");
+        for sql in [
+            include_str!("../../migrations/20261207000001_init.sql"),
+            "INSERT INTO accounts (id, provider, created_at) VALUES (1, 'google', 1); \
+             INSERT INTO devices (id, token_hash, created_at) \
+                 VALUES (1, 'claimed', 1), (2, 'pending:x', 1); \
+             INSERT INTO device_accounts (device_id, account_id) VALUES (1, 1), (2, 1); \
+             INSERT INTO pairings \
+                 (device_code_hash, user_code_hash, expires_at, approved_device_id, created_at) \
+                 VALUES ('d', 'u', 9, 2, 1);",
+            include_str!("../../migrations/20261229000013_unclaimed_device_null_token.sql"),
+        ] {
+            sqlx::raw_sql(sql)
+                .execute(db.pool())
+                .await
+                .expect("migrate step");
+        }
+
+        let kept: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM claimed_devices), \
+                    (SELECT COUNT(*) FROM device_accounts), \
+                    (SELECT approved_device_id FROM pairings)",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("counts");
+        assert_eq!(kept, (1, 2, 2));
     }
 
     #[tokio::test]
@@ -988,7 +997,7 @@ mod tests {
         .last_insert_rowid();
 
         let album = reader_db
-            .get_album_for_device(crate::db::DeviceId(device.id), crate::db::AlbumId(album_id))
+            .get_album_for_device(device.id, album_id)
             .await
             .expect("get album")
             .expect("album exists");
@@ -1020,7 +1029,7 @@ mod tests {
 
         // Inside `tx`, both items remain visible and eligible from the pinned snapshot.
         let records = tx
-            .media_by_ids_for_device(device.device_id(), &ids)
+            .media_by_ids_for_device(device.id, &ids)
             .await
             .expect("batch fetch in snapshot");
         assert_eq!(records.len(), 2);
@@ -1039,7 +1048,7 @@ mod tests {
         post_tx.finish().await.expect("post-tx finish");
         assert!(
             reader_db
-                .media_for_device(device.device_id(), p1)
+                .media_for_device(device.id, p1)
                 .await
                 .expect("post-tx get")
                 .is_none()
@@ -1093,7 +1102,7 @@ mod tests {
 
         db.ping().await.expect("ping while write tx is open");
         let item = db
-            .media_for_device(device.device_id(), photo_id)
+            .media_for_device(device.id, photo_id)
             .await
             .expect("media_for_device while write tx is open")
             .expect("committed photo visible");

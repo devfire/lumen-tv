@@ -11,13 +11,12 @@ use lumen_tv::error::AppError;
 /// or async runtime needed. Uses `LUMEN_BIND` if set, else the default bind;
 /// a wildcard bind is probed via loopback.
 pub(super) fn run() -> Result<(), AppError> {
-    let bind = std::env::var("LUMEN_BIND")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_BIND.to_string());
-    let addr: SocketAddr = bind
-        .parse()
-        .map_err(|e| AppError::config(format!("LUMEN_BIND: {e}")))?;
+    let addr: SocketAddr = match std::env::var("LUMEN_BIND") {
+        Ok(bind) if !bind.trim().is_empty() => bind
+            .parse()
+            .map_err(|e| AppError::config(format!("LUMEN_BIND: {e}")))?,
+        _ => DEFAULT_BIND,
+    };
     let probe_addr = if addr.ip().is_unspecified() {
         SocketAddr::new(
             if addr.is_ipv4() {

@@ -80,7 +80,7 @@ impl Db {
         }
         let row = sqlx::query(
             "SELECT id, name, token_hash, slideshow_seed, created_at, last_seen \
-             FROM devices WHERE token_hash = ?",
+             FROM claimed_devices WHERE token_hash = ?",
         )
         .bind(token_hash)
         .fetch_optional(&self.read_pool)
@@ -147,13 +147,13 @@ impl Db {
         Ok(())
     }
 
-    /// Fetch a single claimed paired device by id. Unclaimed `"pending:..."`
-    /// rows awaiting TV poll completion are excluded.
+    /// Fetch a single claimed paired device by id. Rows awaiting TV poll
+    /// completion are excluded.
     pub async fn get_device(&self, device_id: i64) -> AppResult<Option<Device>> {
         let row = sqlx::query(
             "SELECT id, name, slideshow_seed, created_at, last_seen \
-             FROM devices \
-             WHERE id = ? AND token_hash NOT LIKE 'pending:%'",
+             FROM claimed_devices \
+             WHERE id = ?",
         )
         .bind(device_id)
         .fetch_optional(&self.read_pool)
@@ -166,12 +166,10 @@ impl Db {
     /// (or is still unclaimed).
     pub async fn set_device_accounts(&self, device_id: i64, account_ids: &[i64]) -> AppResult<()> {
         let mut tx = self.begin_immediate().await?;
-        let exists: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM devices WHERE id = ? AND token_hash NOT LIKE 'pending:%'",
-        )
-        .bind(device_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM claimed_devices WHERE id = ?")
+            .bind(device_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         if exists.is_none() {
             rollback_tx(tx).await;
             return Err(AppError::NotFound);
@@ -193,8 +191,8 @@ impl Db {
         let res = sqlx::query(
             "INSERT INTO device_accounts (device_id, account_id) \
              SELECT d.id, ? \
-             FROM devices d \
-             WHERE d.token_hash NOT LIKE 'pending:%' \
+             FROM claimed_devices d \
+             WHERE true \
              ON CONFLICT (device_id, account_id) DO NOTHING",
         )
         .bind(account_id)
@@ -208,22 +206,22 @@ impl Db {
     /// `device_accounts` links). Returns `true` if a device row was deleted.
     pub async fn revoke_device(&self, device_id: i64) -> AppResult<bool> {
         let mut tx = self.begin_immediate().await?;
-        let res =
-            sqlx::query("DELETE FROM devices WHERE id = ? AND token_hash NOT LIKE 'pending:%'")
-                .bind(device_id)
-                .execute(&mut *tx)
-                .await?;
+        let res = sqlx::query(
+            "DELETE FROM devices WHERE id IN (SELECT id FROM claimed_devices WHERE id = ?)",
+        )
+        .bind(device_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
     /// List all claimed paired devices ordered by creation id.
-    /// Unclaimed `"pending:..."` rows awaiting TV poll completion are excluded.
+    /// Rows awaiting TV poll completion are excluded.
     pub async fn list_devices(&self) -> AppResult<Vec<Device>> {
         let rows = sqlx::query(
             "SELECT id, name, slideshow_seed, created_at, last_seen \
-             FROM devices \
-             WHERE token_hash NOT LIKE 'pending:%' \
+             FROM claimed_devices \
              ORDER BY id ASC",
         )
         .fetch_all(&self.read_pool)
@@ -237,8 +235,7 @@ impl Db {
             "SELECT \
                  d.id, d.name, d.created_at, d.last_seen, \
                  (SELECT COUNT(*) FROM device_accounts da WHERE da.device_id = d.id) AS account_count \
-             FROM devices d \
-             WHERE d.token_hash NOT LIKE 'pending:%' \
+             FROM claimed_devices d \
              ORDER BY d.id ASC",
         )
         .fetch_all(&self.read_pool)

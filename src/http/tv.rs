@@ -123,7 +123,7 @@ pub async fn get_albums(
     State(state): State<AppState>,
     DeviceAuth(device): DeviceAuth,
 ) -> AppResult<Json<AlbumsResponse>> {
-    let summaries = state.db.list_albums_for_device(device.device_id()).await?;
+    let summaries = state.db.list_albums_for_device(device.id).await?;
     let albums = summaries
         .into_iter()
         .map(|s| AlbumDto {
@@ -288,7 +288,7 @@ pub async fn get_media_image(
 
     let record = state
         .db
-        .media_for_device(device.device_id(), media_id)
+        .media_for_device(device.id, media_id)
         .await?
         .ok_or(AppError::NotFound)?;
     let media_ref = MediaRef::from(&record);
@@ -412,7 +412,7 @@ pub async fn get_media_video(
 
     let record = state
         .db
-        .media_for_device(device.device_id(), media_id)
+        .media_for_device(device.id, media_id)
         .await?
         .filter(|record| record.kind == MediaKind::Video)
         .ok_or(AppError::NotFound)?;

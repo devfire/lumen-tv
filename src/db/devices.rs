@@ -6,8 +6,8 @@
 //! - The plaintext device token is minted **only** when the TV polls with its
 //!   secret `device_code` after approval, and the pairing row is deleted in
 //!   the same transaction (single-use claim). Between approval and claim the
-//!   device row holds an unclaimable `"pending:<random>"` placeholder hash so
-//!   no bearer token can match it.
+//!   device row has a NULL `token_hash`, so no bearer token can match it;
+//!   reads of paired devices go through the `claimed_devices` view.
 //! - Failed `user_code` guesses increment `attempts` on all active unapproved
 //!   pairings; once a pairing reaches [`PAIRING_MAX_ATTEMPTS`] (5), it is
 //!   locked out permanently.
@@ -15,7 +15,6 @@
 use sqlx::Row;
 
 use crate::crypto::SecretText;
-use crate::db::DeviceId;
 use crate::db::accounts::AccountStatus;
 use crate::error::{AppError, AppResult};
 use crate::providers::ProviderKind;
@@ -41,8 +40,6 @@ const LAST_SEEN_THROTTLE_MS: i64 = 60_000;
 pub const DEFAULT_DEVICE_NAME: &str = "Lumen TV";
 /// Maximum UTF-8 scalar length for a device name.
 const MAX_DEVICE_NAME_CHARS: usize = 80;
-/// Sentinel prefix for `devices.token_hash` on approved-but-unclaimed pairings.
-const PENDING_TOKEN_PREFIX: &str = "pending:";
 
 /// 31-symbol unambiguous alphabet (no `0`/`O`, no `1`/`I`/`L`).
 /// Sampled with rejection (`byte < 248`, since `31 * 8 = 248`) for zero bias.
@@ -57,13 +54,6 @@ pub struct Device {
     pub slideshow_seed: u64,
     pub created_at: i64,
     pub last_seen: Option<i64>,
-}
-
-impl Device {
-    #[must_use]
-    pub fn device_id(&self) -> DeviceId {
-        DeviceId(self.id)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

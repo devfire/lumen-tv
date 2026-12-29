@@ -56,7 +56,7 @@ fn album_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<AlbumRecord> {
 
 async fn list_albums_for_device_exec<'e, E>(
     executor: E,
-    device_id: super::DeviceId,
+    device_id: i64,
 ) -> AppResult<Vec<AlbumSummary>>
 where
     E: SqliteExecutor<'e>,
@@ -95,8 +95,8 @@ where
          HAVING COUNT(r.id) > 0 \
          ORDER BY (a.title IS NULL OR a.title = ''), a.title, a.id"
     ))
-    .bind(device_id.get())
-    .bind(device_id.get())
+    .bind(device_id)
+    .bind(device_id)
     .fetch_all(executor)
     .await?;
     rows.iter()
@@ -116,8 +116,8 @@ impl Db {
     /// `None` if it does not exist or is not linked to the device.
     pub async fn get_album_for_device(
         &self,
-        device_id: super::DeviceId,
-        album_id: super::AlbumId,
+        device_id: i64,
+        album_id: i64,
     ) -> AppResult<Option<AlbumRecord>> {
         let row = sqlx::query(
             "SELECT a.id, a.account_id, a.provider_key, a.title, a.item_count, \
@@ -127,8 +127,8 @@ impl Db {
                  ON da.account_id = a.account_id AND da.device_id = ? \
              WHERE a.id = ?",
         )
-        .bind(device_id.get())
-        .bind(album_id.get())
+        .bind(device_id)
+        .bind(album_id)
         .fetch_optional(&self.read_pool)
         .await?;
         row.as_ref().map(album_from_row).transpose()
@@ -141,19 +141,16 @@ impl Db {
     /// Results are cached per `(device_id, library_generation)` in
     /// `self.slideshow_cache`; cache misses pin a single WAL read snapshot so
     /// the generation and window-sort query reflect the exact same state.
-    pub async fn list_albums_for_device(
-        &self,
-        device_id: super::DeviceId,
-    ) -> AppResult<Vec<AlbumSummary>> {
+    pub async fn list_albums_for_device(&self, device_id: i64) -> AppResult<Vec<AlbumSummary>> {
         let fast_gen = self.library_generation().await?;
-        if let Some(cached) = self.slideshow_cache.get_albums(device_id.get(), fast_gen) {
+        if let Some(cached) = self.slideshow_cache.get_albums(device_id, fast_gen) {
             return Ok(cached.to_vec());
         }
 
         let mut tx = self.begin_read().await?;
         let generation = tx.library_generation().await?;
         if generation != fast_gen
-            && let Some(cached) = self.slideshow_cache.get_albums(device_id.get(), generation)
+            && let Some(cached) = self.slideshow_cache.get_albums(device_id, generation)
         {
             tx.finish().await?;
             return Ok(cached.to_vec());
@@ -163,7 +160,7 @@ impl Db {
 
         let cached: Arc<[AlbumSummary]> = summaries.clone().into();
         self.slideshow_cache
-            .insert_albums(device_id.get(), generation, cached);
+            .insert_albums(device_id, generation, cached);
         Ok(summaries)
     }
 }
@@ -250,10 +247,7 @@ mod tests {
         let _other_kind = insert_copy(&db, account, "k4b", "D3B", Some("ALB1"), "other").await;
         let _library = insert_copy(&db, account, "k5", "D4", Some("HOME"), "photo").await;
 
-        let summaries = db
-            .list_albums_for_device(crate::db::DeviceId(device_id))
-            .await
-            .expect("list");
+        let summaries = db.list_albums_for_device(device_id).await.expect("list");
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].album.id, tokyo);
         assert_eq!(summaries[0].album.title.as_deref(), Some("Tokyo"));
@@ -262,7 +256,7 @@ mod tests {
         assert_eq!(summaries[0].cover_media_id, Some(winner));
 
         let album = db
-            .get_album_for_device(crate::db::DeviceId(device_id), crate::db::AlbumId(tokyo))
+            .get_album_for_device(device_id, tokyo)
             .await
             .expect("get")
             .expect("visible album");
@@ -283,13 +277,10 @@ mod tests {
                 .await
                 .expect("hidden id");
         assert!(
-            db.get_album_for_device(
-                crate::db::DeviceId(device_id),
-                crate::db::AlbumId(hidden_id)
-            )
-            .await
-            .expect("get hidden")
-            .is_none()
+            db.get_album_for_device(device_id, hidden_id)
+                .await
+                .expect("get hidden")
+                .is_none()
         );
     }
 
@@ -319,10 +310,7 @@ mod tests {
             .await
             .expect("trash");
 
-        let summaries = db
-            .list_albums_for_device(crate::db::DeviceId(device_id))
-            .await
-            .expect("list");
+        let summaries = db.list_albums_for_device(device_id).await.expect("list");
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].album.id, visible);
         assert_eq!(summaries[0].eligible_count, 1);
@@ -334,7 +322,7 @@ mod tests {
         let (db, account, _other, device_id) = seed().await;
         let album_id = insert_album(&db, account, "ALB1", "Tokyo").await;
         let photo_id = insert_copy(&db, account, "k1", "D1", Some("ALB1"), "photo").await;
-        let dev = crate::db::DeviceId(device_id);
+        let dev = device_id;
 
         // First call populates the cache (1 miss, 0 hits).
         let first = db.list_albums_for_device(dev).await.expect("first");

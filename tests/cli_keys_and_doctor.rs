@@ -539,7 +539,7 @@ async fn doctor_reports_albums_excludes_pending_devices_and_warns_unhealthy_acco
     );
     assert!(
         stdout.contains("devices=1"),
-        "expected devices=1 (excluding pending:%) in: {stdout}"
+        "expected devices=1 (excluding unclaimed) in: {stdout}"
     );
     assert!(
         stdout.contains("account warning:"),

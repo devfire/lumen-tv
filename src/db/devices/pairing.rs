@@ -7,9 +7,9 @@ use crate::db::{Db, rollback_tx};
 use crate::error::{AppError, AppResult};
 
 use super::{
-    Device, PAIRING_MAX_ACTIVE, PAIRING_MAX_ATTEMPTS, PAIRING_POLL_INTERVAL_SECS,
-    PENDING_TOKEN_PREFIX, PollOutcome, StartedPairing, generate_slideshow_seed, generate_user_code,
-    insert_device_accounts, normalize_user_code, sanitize_device_name,
+    Device, PAIRING_MAX_ACTIVE, PAIRING_MAX_ATTEMPTS, PAIRING_POLL_INTERVAL_SECS, PollOutcome,
+    StartedPairing, generate_slideshow_seed, generate_user_code, insert_device_accounts,
+    normalize_user_code, sanitize_device_name,
 };
 
 impl Db {
@@ -29,11 +29,11 @@ impl Db {
             .bind(now_ms)
             .execute(&mut *tx)
             .await?;
-        // Remove unclaimed `"pending:..."` device rows whose pairing has
+        // Remove unclaimed device rows whose pairing has
         // expired or is no longer present; `device_accounts` cascades via FK.
         sqlx::query(
             "DELETE FROM devices \
-             WHERE token_hash LIKE 'pending:%' \
+             WHERE token_hash IS NULL \
                AND NOT EXISTS ( \
                    SELECT 1 FROM pairings p \
                    WHERE p.approved_device_id = devices.id \
@@ -135,21 +135,16 @@ impl Db {
 
         let seed = generate_slideshow_seed()?;
         let name = sanitize_device_name(device_name);
-        // Unclaimable sentinel hash until the TV claims its real token via
-        // `poll_pairing` (never matches any 64-hex SHA-256 digest).
-        let placeholder_hash = format!("{PENDING_TOKEN_PREFIX}{}", random_token(32)?.expose());
-
-        let device_id = sqlx::query(
-            "INSERT INTO devices (name, token_hash, slideshow_seed, created_at) \
-             VALUES (?, ?, ?, ?)",
-        )
-        .bind(&name)
-        .bind(&placeholder_hash)
-        .bind(seed.cast_signed())
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await?
-        .last_insert_rowid();
+        // `token_hash` stays NULL (unclaimed) until the TV claims its token
+        // via `poll_pairing`.
+        let device_id =
+            sqlx::query("INSERT INTO devices (name, slideshow_seed, created_at) VALUES (?, ?, ?)")
+                .bind(&name)
+                .bind(seed.cast_signed())
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?
+                .last_insert_rowid();
 
         insert_device_accounts(&mut tx, device_id, account_ids).await?;
 
@@ -213,7 +208,7 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
             if let Some(device_id) = approved_device_id {
-                sqlx::query("DELETE FROM devices WHERE id = ? AND token_hash LIKE 'pending:%'")
+                sqlx::query("DELETE FROM devices WHERE id = ? AND token_hash IS NULL")
                     .bind(device_id)
                     .execute(&mut *tx)
                     .await?;
