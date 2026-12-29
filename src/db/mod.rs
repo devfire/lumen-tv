@@ -1020,17 +1020,11 @@ mod tests {
 
         // Inside `tx`, both items remain visible and eligible from the pinned snapshot.
         let records = tx
-            .get_media_items_by_ids(&ids)
+            .media_by_ids_for_device(device.device_id(), &ids)
             .await
             .expect("batch fetch in snapshot");
         assert_eq!(records.len(), 2);
         assert!(records.iter().all(|r| r.is_slideshow_eligible()));
-        let single = tx
-            .get_media_item(p1)
-            .await
-            .expect("single fetch in snapshot")
-            .expect("p1 visible in snapshot");
-        assert!(single.is_slideshow_eligible());
         tx.finish().await.expect("finish read tx");
 
         // After closing the read transaction, new queries observe the committed changes.
@@ -1045,7 +1039,7 @@ mod tests {
         post_tx.finish().await.expect("post-tx finish");
         assert!(
             reader_db
-                .get_media_item(p1)
+                .media_for_device(device.device_id(), p1)
                 .await
                 .expect("post-tx get")
                 .is_none()
@@ -1079,6 +1073,11 @@ mod tests {
         .expect("photo")
         .last_insert_rowid();
 
+        let (device, _tok) = db
+            .create_device_direct("TV", &[acct_id], 1_000)
+            .await
+            .expect("device");
+
         // Hold the sole write connection open in an uncommitted transaction.
         // With a separate read pool, reads on the same `Db` must proceed without
         // blocking or timing out.
@@ -1094,9 +1093,9 @@ mod tests {
 
         db.ping().await.expect("ping while write tx is open");
         let item = db
-            .get_media_item(photo_id)
+            .media_for_device(device.device_id(), photo_id)
             .await
-            .expect("get_media_item while write tx is open")
+            .expect("media_for_device while write tx is open")
             .expect("committed photo visible");
         assert_eq!(item.provider_key, "k1");
         let counts_during = db.counts().await.expect("counts while write tx is open");

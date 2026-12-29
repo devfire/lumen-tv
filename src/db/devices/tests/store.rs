@@ -1,6 +1,5 @@
 use crate::crypto::sha256_hex;
 use crate::db::devices::{PAIRING_TTL_MS, PollOutcome};
-use crate::db::{AccountId, DeviceId};
 use crate::error::AppError;
 
 use super::{assert_foreign_key_error, setup_db};
@@ -276,21 +275,10 @@ async fn link_account_to_all_devices_links_only_claimed_devices_idempotently() {
         .await
         .expect("link all");
     assert_eq!(added, 1);
-    assert!(
-        db.device_can_access_account(DeviceId(dev1.id), AccountId(acct1))
-            .await
-            .expect("dev1")
-    );
-    assert!(
-        db.device_can_access_account(DeviceId(dev2.id), AccountId(acct1))
-            .await
-            .expect("dev2")
-    );
-    assert!(
-        !db.device_can_access_account(DeviceId(pending.id), AccountId(acct1))
-            .await
-            .expect("pending")
-    );
+    for (id, expected) in [(dev1.id, 1), (dev2.id, 1), (pending.id, 0)] {
+        let linked = db.device_accounts(id).await.expect("linked accounts");
+        assert_eq!(linked.len(), expected, "device {id}");
+    }
 
     // Idempotent second call adds 0 rows.
     assert_eq!(

@@ -4,7 +4,7 @@ use sqlx::Row;
 
 use crate::crypto::{SecretText, constant_time_eq, is_sha256_hex, random_token, sha256_hex};
 use crate::db::accounts::AccountStatus;
-use crate::db::{AccountId, Db, DeviceId, rollback_tx};
+use crate::db::{Db, rollback_tx};
 use crate::error::{AppError, AppResult};
 use crate::providers::ProviderKind;
 
@@ -137,22 +137,6 @@ impl Db {
             });
         }
         Ok(out)
-    }
-
-    /// True if `account_id` is linked to `device_id`.
-    pub async fn device_can_access_account(
-        &self,
-        device_id: DeviceId,
-        account_id: AccountId,
-    ) -> AppResult<bool> {
-        let exists: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM device_accounts WHERE device_id = ? AND account_id = ?",
-        )
-        .bind(device_id.get())
-        .bind(account_id.get())
-        .fetch_optional(&self.read_pool)
-        .await?;
-        Ok(exists.is_some())
     }
 
     /// Link additional accounts to an existing device.

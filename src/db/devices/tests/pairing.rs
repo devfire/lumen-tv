@@ -3,7 +3,6 @@ use crate::db::devices::{
     PAIRING_MAX_ATTEMPTS, PAIRING_TTL_MS, PAIRING_TTL_SECS, PollOutcome, generate_user_code,
     normalize_user_code,
 };
-use crate::db::{AccountId, DeviceId};
 
 use super::setup_db;
 
@@ -121,11 +120,8 @@ async fn pairing_happy_path_is_single_use_and_stores_only_hashes() {
         .expect("some device");
     assert_eq!(authed.id, device.id);
     assert_eq!(authed.slideshow_seed, device.slideshow_seed);
-    assert!(
-        db.device_can_access_account(DeviceId(authed.id), AccountId(acct))
-            .await
-            .expect("access")
-    );
+    let linked = db.device_accounts(authed.id).await.expect("access");
+    assert!(linked.iter().any(|a| a.id == acct));
 }
 
 #[tokio::test]

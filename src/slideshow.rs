@@ -445,13 +445,11 @@ pub async fn next_slide(
         }
     }
     let picked_ids: Vec<i64> = picked.iter().map(|&(_, id)| id).collect();
-    let records = tx.get_media_items_by_ids(&picked_ids).await?;
+    let records = tx
+        .media_by_ids_for_device(device.device_id(), &picked_ids)
+        .await?;
     tx.finish().await?;
-    let mut by_id: HashMap<i64, MediaRecord> = records
-        .into_iter()
-        .filter(MediaRecord::is_slideshow_eligible)
-        .map(|r| (r.id, r))
-        .collect();
+    let mut by_id: HashMap<i64, MediaRecord> = records.into_iter().map(|r| (r.id, r)).collect();
 
     let mut picked_iter = picked.into_iter();
     let Some((cur_pos, cur_id)) = picked_iter.next() else {
@@ -499,14 +497,14 @@ pub async fn prev_slide(
         tx.finish().await?;
         return Ok(None);
     };
-    let item = tx.get_media_item(cur_id).await?;
+    let item = tx
+        .media_by_ids_for_device(device.device_id(), &[cur_id])
+        .await?
+        .pop();
     tx.finish().await?;
     let Some(item) = item else {
         return Ok(None);
     };
-    if !item.is_slideshow_eligible() {
-        return Ok(None);
-    }
 
     let total = u64::try_from(count).unwrap_or(u64::MAX);
     let cur_pos_u64 = u64::try_from(pos).unwrap_or(0);
@@ -542,13 +540,11 @@ pub async fn peek_slides(
         .filter_map(|p| ordered.get(p).map(|&id| (p, id)))
         .collect();
     let picked_ids: Vec<i64> = picked.iter().map(|&(_, id)| id).collect();
-    let records = tx.get_media_items_by_ids(&picked_ids).await?;
+    let records = tx
+        .media_by_ids_for_device(device.device_id(), &picked_ids)
+        .await?;
     tx.finish().await?;
-    let by_id: HashMap<i64, MediaRecord> = records
-        .into_iter()
-        .filter(MediaRecord::is_slideshow_eligible)
-        .map(|r| (r.id, r))
-        .collect();
+    let by_id: HashMap<i64, MediaRecord> = records.into_iter().map(|r| (r.id, r)).collect();
 
     let mut entries = Vec::with_capacity(picked.len());
     for (p, id) in picked {

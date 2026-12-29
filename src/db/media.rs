@@ -1,5 +1,8 @@
-//! Read-side lookup of synced media items: single-item lookup for image
-//! serving, plus deduplicated eligible-media queries for the slideshow.
+//! Read-side lookup of synced media items for serving, plus deduplicated
+//! eligible-media queries for the slideshow.
+//!
+//! Every query returning a [`MediaRecord`] is scoped to a device and filtered
+//! by eligibility, so holding a record means that device may be served it.
 //!
 //! Slideshow eligibility (PLAN.md §Spike findings):
 //! - belongs to an account linked to the requesting device (`device_accounts`),
@@ -14,7 +17,7 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqliteExecutor};
 use crate::error::{AppError, AppResult};
 use crate::providers::{MediaKind, ProviderKind};
 
-use super::{Db, ReadTx};
+use super::{Db, DeviceId, ReadTx};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaRecord {
@@ -36,11 +39,11 @@ pub struct MediaRecord {
     pub is_locked: bool,
 }
 
-/// SQL `WHERE` predicate (on table alias `m`) matching [`MediaRecord::is_slideshow_eligible`].
+/// SQL `WHERE` predicate (on table alias `m`) matching [`is_slideshow_eligible`].
 ///
 /// Defined as a macro so queries stay `&'static str` (satisfying `sqlx::SqlSafeStr`
 /// with zero runtime allocation). Keep in lockstep with
-/// [`MediaRecord::is_slideshow_eligible`]; unit tests verify both agree across
+/// [`is_slideshow_eligible`]; unit tests verify both agree across
 /// every combination of `(kind, is_trashed, is_archived, is_locked)`.
 macro_rules! slideshow_eligible_sql {
     () => {
@@ -51,7 +54,8 @@ pub(crate) use slideshow_eligible_sql;
 
 /// Shared slideshow-eligibility predicate; keep in lockstep with
 /// [`slideshow_eligible_sql!`]. Every eligibility decision (slideshow,
-/// cache GC, sync-time cache purge) goes through this fn or that macro.
+/// media serving, cache GC, sync-time cache purge) goes through this fn or
+/// that macro.
 #[must_use]
 pub(crate) fn is_slideshow_eligible(
     kind: MediaKind,
@@ -69,8 +73,8 @@ pub(crate) fn is_slideshow_eligible(
 }
 
 impl MediaRecord {
-    /// Whether this media item is eligible for slideshow playback and media
-    /// serving (before device→account access checks and deduplication).
+    /// [`is_slideshow_eligible`] applied to this record.
+    #[cfg(test)]
     #[must_use]
     pub fn is_slideshow_eligible(&self) -> bool {
         is_slideshow_eligible(
@@ -116,23 +120,11 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<MediaRecord> {
     })
 }
 
-async fn get_media_item_exec<'e, E>(executor: E, media_id: i64) -> AppResult<Option<MediaRecord>>
-where
-    E: SqliteExecutor<'e>,
-{
-    let row = sqlx::query(
-        "SELECT id, account_id, provider, provider_key, dedup_key, kind, width, height, \
-                content_version, taken_at, tz_offset, location_name, \
-                is_trashed, is_archived, is_locked \
-         FROM media_items WHERE id = ?",
-    )
-    .bind(media_id)
-    .fetch_optional(executor)
-    .await?;
-    row.as_ref().map(record_from_row).transpose()
-}
-
-async fn get_media_items_by_ids_exec<'e, E>(executor: E, ids: &[i64]) -> AppResult<Vec<MediaRecord>>
+async fn media_for_device_exec<'e, E>(
+    executor: E,
+    device_id: DeviceId,
+    ids: &[i64],
+) -> AppResult<Vec<MediaRecord>>
 where
     E: SqliteExecutor<'e>,
 {
@@ -140,11 +132,17 @@ where
         return Ok(Vec::new());
     }
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-        "SELECT id, account_id, provider, provider_key, dedup_key, kind, width, height, \
-                content_version, taken_at, tz_offset, location_name, \
-                is_trashed, is_archived, is_locked \
-         FROM media_items WHERE id IN (",
+        "SELECT m.id, m.account_id, m.provider, m.provider_key, m.dedup_key, m.kind, \
+                m.width, m.height, m.content_version, m.taken_at, m.tz_offset, \
+                m.location_name, m.is_trashed, m.is_archived, m.is_locked \
+         FROM media_items m \
+         INNER JOIN device_accounts da \
+             ON da.account_id = m.account_id AND da.device_id = ",
     );
+    qb.push_bind(device_id.get());
+    qb.push(" WHERE ");
+    qb.push(slideshow_eligible_sql!());
+    qb.push(" AND m.id IN (");
     let mut separated = qb.separated(", ");
     for &id in ids {
         separated.push_bind(id);
@@ -208,12 +206,13 @@ impl ReadTx<'_> {
         library_generation_exec(&mut *self.tx).await
     }
 
-    pub async fn get_media_item(&mut self, media_id: i64) -> AppResult<Option<MediaRecord>> {
-        get_media_item_exec(&mut *self.tx, media_id).await
-    }
-
-    pub async fn get_media_items_by_ids(&mut self, ids: &[i64]) -> AppResult<Vec<MediaRecord>> {
-        get_media_items_by_ids_exec(&mut *self.tx, ids).await
+    /// The subset of `ids` that `device_id` may be served, in no particular order.
+    pub async fn media_by_ids_for_device(
+        &mut self,
+        device_id: DeviceId,
+        ids: &[i64],
+    ) -> AppResult<Vec<MediaRecord>> {
+        media_for_device_exec(&mut *self.tx, device_id, ids).await
     }
 
     pub async fn list_eligible_media_ids(&mut self, device_id: i64) -> AppResult<Vec<i64>> {
@@ -236,8 +235,19 @@ impl Db {
         library_generation_exec(&self.read_pool).await
     }
 
-    pub async fn get_media_item(&self, media_id: i64) -> AppResult<Option<MediaRecord>> {
-        get_media_item_exec(&self.read_pool, media_id).await
+    /// The item if `device_id` may be served it: it exists, is
+    /// slideshow-eligible and belongs to a linked account. Deduplication is
+    /// not applied, so every copy in a group is servable.
+    pub async fn media_for_device(
+        &self,
+        device_id: DeviceId,
+        media_id: i64,
+    ) -> AppResult<Option<MediaRecord>> {
+        Ok(
+            media_for_device_exec(&self.read_pool, device_id, &[media_id])
+                .await?
+                .pop(),
+        )
     }
 
     /// Exact count of eligible deduplicated media visible to `device_id`.
@@ -524,8 +534,12 @@ mod tests {
         )
         .await;
 
+        let (device, _tok) = db
+            .create_device_direct("TV", &[a1], 1_000)
+            .await
+            .expect("device");
         let photo = db
-            .get_media_item(photo_id)
+            .media_for_device(device.device_id(), photo_id)
             .await
             .expect("get photo")
             .expect("some");
@@ -533,7 +547,7 @@ mod tests {
         assert_eq!(photo.kind, MediaKind::Photo);
 
         let video = db
-            .get_media_item(video_id)
+            .media_for_device(device.device_id(), video_id)
             .await
             .expect("get video")
             .expect("some");
@@ -552,36 +566,11 @@ mod tests {
             .await
             .expect("corrupt provider");
         let err = db
-            .get_media_item(photo_id)
+            .media_for_device(device.device_id(), photo_id)
             .await
             .expect_err("unknown provider must fail");
         assert!(
             matches!(err, AppError::Internal(ref msg) if msg.contains("unknown provider")),
-            "unexpected error: {err:?}"
-        );
-
-        // Corrupt kind -> error, no panic.
-        sqlx::query("PRAGMA ignore_check_constraints = ON")
-            .execute(db.pool())
-            .await
-            .expect("disable check");
-        sqlx::query("UPDATE media_items SET kind = 'audio' WHERE id = ?")
-            .bind(video_id)
-            .execute(db.pool())
-            .await
-            .expect("corrupt kind");
-        sqlx::query("PRAGMA ignore_check_constraints = OFF")
-            .execute(db.pool())
-            .await
-            .expect("enable check");
-        let mut tx = db.begin_read().await.expect("begin_read");
-        let err = tx
-            .get_media_items_by_ids(&[video_id])
-            .await
-            .expect_err("unknown kind must fail");
-        tx.finish().await.expect("finish");
-        assert!(
-            matches!(err, AppError::Internal(ref msg) if msg.contains("unknown media kind")),
             "unexpected error: {err:?}"
         );
     }
@@ -620,17 +609,16 @@ mod tests {
                         )
                         .await;
                         let rec = db
-                            .get_media_item(id)
+                            .media_for_device(device.device_id(), id)
                             .await
-                            .expect("get media")
-                            .expect("media exists");
+                            .expect("get media");
                         let should_be_eligible =
                             matches!(kind, MediaKind::Photo | MediaKind::Video)
                                 && !is_trashed
                                 && !is_archived
                                 && !is_locked;
                         assert_eq!(
-                            rec.is_slideshow_eligible(),
+                            rec.is_some_and(|r| r.is_slideshow_eligible()),
                             should_be_eligible,
                             "mismatch for kind={kind:?} trashed={is_trashed} archived={is_archived} locked={is_locked}",
                         );
@@ -641,6 +629,28 @@ mod tests {
                 }
             }
         }
+
+        // An eligible item of an account the device is not linked to stays hidden.
+        let a2 = insert_account(&db, "unlinked@example.com").await;
+        let foreign = insert_media(
+            &db,
+            a2,
+            "mk-foreign",
+            "d-foreign",
+            "photo",
+            None,
+            None,
+            1,
+            false,
+            false,
+            false,
+        )
+        .await;
+        let served = db
+            .media_for_device(device.device_id(), foreign)
+            .await
+            .expect("foreign lookup");
+        assert_eq!(served, None);
 
         assert_eq!(expected_eligible_ids.len(), 2);
         let mut tx = db.begin_read().await.expect("begin_read");

@@ -15,6 +15,7 @@
 use sqlx::Row;
 
 use crate::crypto::SecretText;
+use crate::db::DeviceId;
 use crate::db::accounts::AccountStatus;
 use crate::error::{AppError, AppResult};
 use crate::providers::ProviderKind;
@@ -56,6 +57,13 @@ pub struct Device {
     pub slideshow_seed: u64,
     pub created_at: i64,
     pub last_seen: Option<i64>,
+}
+
+impl Device {
+    #[must_use]
+    pub fn device_id(&self) -> DeviceId {
+        DeviceId(self.id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

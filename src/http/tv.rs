@@ -8,6 +8,8 @@
 //!   accept `album_id` to restrict playback to one album
 //! - `GET /v1/media/{id}/image?size=720p|1080p|4k` — account-scoped cached image bytes
 
+mod slide_request;
+
 use std::io;
 
 use axum::Json;
@@ -25,7 +27,6 @@ use tokio::fs::File;
 use tokio_util::io::ReaderStream;
 
 use crate::cache::CacheHit;
-use crate::db::albums::AlbumRecord;
 use crate::db::media::MediaRecord;
 use crate::error::{AppError, AppResult};
 use crate::providers::{
@@ -33,6 +34,7 @@ use crate::providers::{
 };
 use crate::slideshow::{self, SlideEntry};
 
+use self::slide_request::{PeekQuery, SlideRequest, parse_bucket};
 use super::transfer_log::{MeteredReader, NewImageTransfer};
 use super::{AppState, DeviceAuth};
 
@@ -43,28 +45,6 @@ static X_CACHE_HEADER: HeaderName = HeaderName::from_static("x-cache");
 pub struct ImageQuery {
     /// Fixed size bucket (`720p`, `1080p`, or `4k`). Defaults to `1080p`.
     pub size: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SlideQuery {
-    /// Current slideshow position (optional: omitted starts from beginning/end).
-    pub position: Option<u64>,
-    /// Fixed size bucket (`720p`, `1080p`, or `4k`). Defaults to `1080p`.
-    pub size: Option<String>,
-    /// Restrict the slideshow to one album (from `GET /v1/albums`).
-    pub album_id: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PeekQuery {
-    pub position: Option<u64>,
-    /// Number of upcoming slides to return (default 3, server-capped at 8).
-    pub n: Option<usize>,
-    pub size: Option<String>,
-    /// Restrict the peek to one album (from `GET /v1/albums`).
-    pub album_id: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -138,33 +118,12 @@ pub struct AlbumsResponse {
     pub albums: Vec<AlbumDto>,
 }
 
-/// Resolve an optional `album_id` query parameter to a visible album;
-/// an unknown or unlinked album is `404`, matching slide semantics.
-async fn resolve_album(
-    state: &AppState,
-    device_id: i64,
-    album_id: Option<i64>,
-) -> AppResult<Option<AlbumRecord>> {
-    match album_id {
-        None => Ok(None),
-        Some(id) => state
-            .db
-            .get_album_for_device(crate::db::DeviceId(device_id), crate::db::AlbumId(id))
-            .await?
-            .map(Some)
-            .ok_or(AppError::NotFound),
-    }
-}
-
 /// `GET /v1/albums` — albums visible to the device, with slideshow counts.
 pub async fn get_albums(
     State(state): State<AppState>,
     DeviceAuth(device): DeviceAuth,
 ) -> AppResult<Json<AlbumsResponse>> {
-    let summaries = state
-        .db
-        .list_albums_for_device(crate::db::DeviceId(device.id))
-        .await?;
+    let summaries = state.db.list_albums_for_device(device.device_id()).await?;
     let albums = summaries
         .into_iter()
         .map(|s| AlbumDto {
@@ -180,17 +139,6 @@ pub async fn get_albums(
         })
         .collect();
     Ok(Json(AlbumsResponse { albums }))
-}
-
-fn parse_bucket(raw: Option<&str>) -> AppResult<SizeBucket> {
-    match raw {
-        None => Ok(SizeBucket::P1080),
-        Some(s) => SizeBucket::parse(s).ok_or_else(|| {
-            AppError::BadRequest(format!(
-                "invalid size bucket {s:?}; expected 720p, 1080p, or 4k"
-            ))
-        }),
-    }
 }
 
 fn slide_item_dto(rec: &MediaRecord, bucket: SizeBucket) -> SlideItemDto {
@@ -245,13 +193,13 @@ pub async fn get_me(
 /// `GET /v1/slideshow/next?position=N&size=1080p`
 pub async fn get_slideshow_next(
     State(state): State<AppState>,
-    DeviceAuth(device): DeviceAuth,
-    query: Result<Query<SlideQuery>, QueryRejection>,
+    SlideRequest {
+        device,
+        bucket,
+        album,
+        query,
+    }: SlideRequest,
 ) -> AppResult<Json<SlideResponse>> {
-    let Query(query) = query.map_err(|e| AppError::BadRequest(e.body_text()))?;
-    let bucket = parse_bucket(query.size.as_deref())?;
-
-    let album = resolve_album(&state, device.id, query.album_id).await?;
     let next = slideshow::next_slide(
         &state.db,
         &device,
@@ -283,13 +231,13 @@ pub async fn get_slideshow_next(
 /// `GET /v1/slideshow/prev?position=N&size=1080p`
 pub async fn get_slideshow_prev(
     State(state): State<AppState>,
-    DeviceAuth(device): DeviceAuth,
-    query: Result<Query<SlideQuery>, QueryRejection>,
+    SlideRequest {
+        device,
+        bucket,
+        album,
+        query,
+    }: SlideRequest,
 ) -> AppResult<Json<SlideResponse>> {
-    let Query(query) = query.map_err(|e| AppError::BadRequest(e.body_text()))?;
-    let bucket = parse_bucket(query.size.as_deref())?;
-
-    let album = resolve_album(&state, device.id, query.album_id).await?;
     let (entry, total) = slideshow::prev_slide(&state.db, &device, query.position, album.as_ref())
         .await?
         .ok_or(AppError::NotFound)?;
@@ -304,17 +252,18 @@ pub async fn get_slideshow_prev(
 /// `GET /v1/slideshow/peek?position=N&n=3&size=1080p` (`n` capped `<= 8` server-side)
 pub async fn get_slideshow_peek(
     State(state): State<AppState>,
-    DeviceAuth(device): DeviceAuth,
-    query: Result<Query<PeekQuery>, QueryRejection>,
+    SlideRequest {
+        device,
+        bucket,
+        album,
+        query,
+    }: SlideRequest<PeekQuery>,
 ) -> AppResult<Json<PeekResponse>> {
-    let Query(query) = query.map_err(|e| AppError::BadRequest(e.body_text()))?;
-    let bucket = parse_bucket(query.size.as_deref())?;
     let n = query
         .n
         .unwrap_or(slideshow::DEFAULT_PEEK)
         .min(slideshow::MAX_PEEK);
 
-    let album = resolve_album(&state, device.id, query.album_id).await?;
     let (entries, total) =
         slideshow::peek_slides(&state.db, &device, query.position, n, album.as_ref()).await?;
     let items = entries
@@ -339,22 +288,9 @@ pub async fn get_media_image(
 
     let record = state
         .db
-        .get_media_item(media_id)
+        .media_for_device(device.device_id(), media_id)
         .await?
         .ok_or(AppError::NotFound)?;
-    if !record.is_slideshow_eligible() {
-        return Err(AppError::NotFound);
-    }
-    if !state
-        .db
-        .device_can_access_account(
-            crate::db::DeviceId(device.id),
-            crate::db::AccountId(record.account_id),
-        )
-        .await?
-    {
-        return Err(AppError::NotFound);
-    }
     let media_ref = MediaRef::from(&record);
 
     let mut hit = state
@@ -476,22 +412,10 @@ pub async fn get_media_video(
 
     let record = state
         .db
-        .get_media_item(media_id)
+        .media_for_device(device.device_id(), media_id)
         .await?
+        .filter(|record| record.kind == MediaKind::Video)
         .ok_or(AppError::NotFound)?;
-    if !record.is_slideshow_eligible() || record.kind != MediaKind::Video {
-        return Err(AppError::NotFound);
-    }
-    if !state
-        .db
-        .device_can_access_account(
-            crate::db::DeviceId(device.id),
-            crate::db::AccountId(record.account_id),
-        )
-        .await?
-    {
-        return Err(AppError::NotFound);
-    }
 
     let Some(video_origin) = state.video_origin.as_ref() else {
         return Err(AppError::NotFound);
