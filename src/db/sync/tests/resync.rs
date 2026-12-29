@@ -1,5 +1,5 @@
 use crate::db::sync::{SyncGenerationOp, SyncState};
-use crate::providers::google::parse::CollectionItem;
+use crate::providers::model::CollectionItem;
 
 use super::{item, test_db};
 

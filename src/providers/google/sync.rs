@@ -23,7 +23,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
 use crate::error::AppResult;
-use crate::providers::sync::{CachePurgeTarget, SyncReport, SyncRun};
+use crate::providers::model::{CachePurgeTarget, SyncReport};
+use crate::providers::sync::SyncRun;
 
 use engine::Ctx;
 

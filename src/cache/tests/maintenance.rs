@@ -741,9 +741,8 @@ async fn sync_purges_cached_files_for_deleted_swept_trashed_archived_and_locked_
 
     use crate::db::sync::{SyncGenerationOp, SyncState};
     use crate::providers::MediaKind;
-    use crate::providers::google::parse::{LibraryPage, MediaItem};
     use crate::providers::google::sync::{LibrarySource, sync_account_with_cache_purge};
-    use crate::providers::sync::CachePurgeTarget;
+    use crate::providers::model::{CachePurgeTarget, LibraryPage, MediaItem};
     use tokio_util::sync::CancellationToken;
 
     struct FakeLibrary {

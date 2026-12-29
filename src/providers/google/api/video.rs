@@ -28,11 +28,11 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::crypto::SecretText;
+use crate::providers::http::{Call, Interrupted, Sent, run_cancellable};
 use crate::providers::{ByteRangeHeader, OriginError, VideoResponse, validate_video_content_type};
 
 use super::super::auth::AccountAuth;
 use super::body::error_body_detail;
-use super::retry::{CancellableTimeout, run_cancellable_timeout};
 use super::thumbnail::validate_media_key;
 use super::{GoogleApi, PHOTOS_USER_AGENT, THUMBNAIL_BASE};
 
@@ -319,10 +319,13 @@ impl GoogleApi {
             quality,
             content_version,
         )?;
-        let got = self
-            .send_authenticated_get(auth, &url, deadline, cancel, "video resolve")
+        let mut call = Call::new("video resolve", self.retry_policy, deadline, cancel);
+        let Sent {
+            resp,
+            deadline_exceeded,
+        } = self
+            .send_authenticated_get(&mut call, auth, &url, cancel)
             .await?;
-        let resp = got.resp;
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(OriginError::NeedsRelink);
@@ -338,18 +341,12 @@ impl GoogleApi {
             };
             return validate_video_redirect_url(loc, &self.endpoints.thumbnail_base);
         }
-        if got.retry_after_exceeded_deadline {
+        if deadline_exceeded {
             return Err(OriginError::Upstream(format!(
                 "video resolve HTTP {status} before deadline"
             )));
         }
-        let detail = error_body_detail(
-            resp,
-            deadline,
-            self.retry_policy.per_attempt_timeout,
-            cancel,
-        )
-        .await?;
+        let detail = error_body_detail(&call, resp).await?;
         Err(OriginError::Upstream(format!(
             "video resolve unexpected HTTP {status}: {detail}"
         )))
@@ -378,15 +375,15 @@ impl GoogleApi {
             req = req.header("range", range_val.as_str());
         }
 
-        let resp = match run_cancellable_timeout(VIDEO_HEADER_TIMEOUT, cancel, req.send()).await {
-            CancellableTimeout::Cancelled => return Err(OriginError::Cancelled),
-            CancellableTimeout::TimedOut => {
+        let resp = match run_cancellable(VIDEO_HEADER_TIMEOUT, cancel, req.send()).await {
+            Err(Interrupted::Cancelled) => return Err(OriginError::Cancelled),
+            Err(Interrupted::TimedOut) => {
                 return Err(OriginError::Upstream(
                     "video CDN timed out waiting for headers".to_string(),
                 ));
             }
-            CancellableTimeout::Ready(Ok(resp)) => resp,
-            CancellableTimeout::Ready(Err(err)) => {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
                 // Do not include `err` directly because reqwest::Error formats
                 // the full signed URL (including `sig`/`lsig` tokens).
                 return Err(OriginError::Upstream(format!(

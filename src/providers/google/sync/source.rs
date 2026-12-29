@@ -7,7 +7,7 @@ use crate::error::AppResult;
 
 use super::super::api::GoogleApi;
 use super::super::auth::AccountAuth;
-use super::super::parse::LibraryPage;
+use crate::providers::model::LibraryPage;
 
 /// The three library calls the engine needs. Implemented by
 /// [`GoogleLibrary`] in production and by scripted fakes in tests.

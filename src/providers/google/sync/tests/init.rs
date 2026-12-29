@@ -3,7 +3,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::sync::SyncState;
 use crate::error::{AppError, AppResult};
-use crate::providers::google::parse::LibraryPage;
+use crate::providers::model::LibraryPage;
 
 use super::super::LibrarySource;
 use super::{FakeSource, item, item_count, item_keys, page, test_db};

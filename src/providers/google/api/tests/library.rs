@@ -6,9 +6,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::error::AppError;
 
-use super::super::RetryPolicy;
 use super::super::body::MAX_ERROR_BODY;
 use super::{FUTURE_EXPIRY, fast_policy, minimal_library_page_bytes, mount_bearer, setup_api};
+use crate::providers::http::{Jitter, RetryPolicy};
 
 #[tokio::test]
 async fn post_library_retries_transient_503_and_401_without_reminting() {
@@ -119,7 +119,7 @@ async fn post_library_retries_per_attempt_timeout_and_does_not_retry_400() {
         max_delay: Duration::from_millis(5),
         per_attempt_timeout: Duration::from_millis(100),
         overall_deadline: Duration::from_secs(5),
-        use_jitter: false,
+        jitter: Jitter::Disabled,
     };
     let (api, auth) = setup_api(&server, policy).await;
     let cancel = CancellationToken::new();

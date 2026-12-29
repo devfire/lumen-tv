@@ -3,7 +3,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::sync::{DeltaCycle, SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
-use crate::providers::google::parse::{CollectionItem, LibraryPage};
+use crate::providers::model::{CollectionItem, LibraryPage};
 
 use super::super::LibrarySource;
 use super::super::engine::MAX_PAGES_PER_RUN;

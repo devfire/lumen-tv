@@ -14,7 +14,7 @@ use crate::db::Db;
 use crate::db::accounts::AccountStatus;
 use crate::db::sync::SyncState;
 use crate::error::{AppError, AppResult};
-use crate::providers::google::api::RetryPolicy;
+use crate::providers::http::{Jitter, RetryPolicy};
 use crate::providers::{ImageOrigin, MediaKind, MediaRef, OriginError, ProviderKind, SizeBucket};
 
 use super::api::AmazonApi;
@@ -32,7 +32,7 @@ fn fast_retry_policy() -> RetryPolicy {
         overall_deadline: Duration::from_secs(15),
         base_delay: Duration::from_millis(1),
         max_delay: Duration::from_millis(5),
-        use_jitter: false,
+        jitter: Jitter::Disabled,
     }
 }
 
@@ -397,8 +397,8 @@ impl AmazonLibrarySource for ScriptedAmazonSource {
     }
 }
 
-fn dummy_item(key: &str) -> crate::providers::google::parse::MediaItem {
-    crate::providers::google::parse::MediaItem {
+fn dummy_item(key: &str) -> crate::providers::model::MediaItem {
+    crate::providers::model::MediaItem {
         media_key: key.to_string(),
         dedup_key: format!("md5-{key}"),
         kind: MediaKind::Photo,

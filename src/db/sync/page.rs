@@ -7,7 +7,7 @@ use crate::db::media::is_slideshow_eligible;
 use crate::db::{Db, now_ms, rollback_tx};
 use crate::error::{AppError, AppResult};
 use crate::providers::ProviderKind;
-use crate::providers::google::parse::{CollectionItem, MediaItem};
+use crate::providers::model::{CollectionItem, MediaItem};
 
 use super::{PurgedCacheFile, SyncCursor, SyncGenerationOp, SyncPageCommit, SyncState};
 

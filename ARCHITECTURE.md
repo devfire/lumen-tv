@@ -11,7 +11,7 @@ notes; this file maps the modules and records the rules that span them.
 | `src/config.rs` | Defaults, TOML file and environment overlay |
 | `src/crypto.rs` | Credential encryption, secret wrappers, token generation and hashing |
 | `src/db/`, `migrations/` | SQLite persistence (runtime-checked sqlx queries) |
-| `src/providers/` | Provider-neutral ports and sync lifecycle |
+| `src/providers/` | Provider-neutral ports, models, sync lifecycle and the HTTP retry layer |
 | `src/providers/google/`, `src/providers/amazon/` | Everything specific to one upstream |
 | `src/sync_worker.rs` | Periodic and on-demand sync, cache janitor |
 | `src/cache.rs` | Disk image cache |
@@ -34,8 +34,8 @@ notes; this file maps the modules and records the rules that span them.
   item ID, and the TV sends its position, so retries are harmless.
 - **Download, then serve.** The image cache commits a complete, validated file
   before serving it. Its fetch task outlives the request that started it.
-- **One retry layer.** Retries live in the provider clients, bounded by an
-  overall deadline; reqwest does not retry underneath them.
+- **One retry layer.** `providers/http.rs` retries for every provider client,
+  bounded by an overall deadline; reqwest does not retry underneath it.
 - **Migrations are append-only.** sqlx checksums applied files, so editing one,
   comments included, stops existing databases from opening.
 

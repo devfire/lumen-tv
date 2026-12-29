@@ -2,7 +2,7 @@ use crate::crypto::{MasterKey, SecretText};
 use crate::db::accounts::AccountStatus;
 use crate::error::AppError;
 
-use crate::providers::sync::SyncReport;
+use crate::providers::model::SyncReport;
 use crate::providers::sync::lifecycle::{SyncPhase, status_after_sync_error};
 
 use super::super::sync_account_lifecycle;

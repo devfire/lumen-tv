@@ -9,8 +9,8 @@ use crate::db::Db;
 use crate::db::accounts::AccountStatus;
 use crate::db::sync::{SyncCursor, SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
-use crate::providers::google::parse::{LibraryPage, MediaItem, MediaKind};
-use crate::providers::sync::SyncReport;
+use crate::providers::MediaKind;
+use crate::providers::model::{LibraryPage, MediaItem, SyncReport};
 
 use super::{LibrarySource, sync_account_with_cache_purge};
 

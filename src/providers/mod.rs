@@ -8,6 +8,8 @@
 
 pub mod amazon;
 pub mod google;
+pub mod http;
+pub mod model;
 pub mod sync;
 
 use std::io;

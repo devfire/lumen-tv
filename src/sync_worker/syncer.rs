@@ -19,7 +19,7 @@ use crate::providers::google::auth::GoogleAuth;
 use crate::providers::google::sync::{
     GoogleLibrary, sync_account_lifecycle, sync_account_with_cache_purge,
 };
-use crate::providers::sync::{CachePurgeTarget, SyncReport};
+use crate::providers::model::{CachePurgeTarget, SyncReport};
 
 /// Consumer-owned port for executing one account's sync, so tests can inject
 /// a fake.

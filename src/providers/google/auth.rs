@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::SecretText;
 use crate::error::AppError;
+use crate::providers::http::{build_client, client_builder};
 
 /// POST target for the EmbeddedSetup `oauth_token` exchange.
 const EMBEDDED_SETUP_AUTH_ENDPOINT: &str = "https://android.clients.google.com/auth";
@@ -172,13 +173,8 @@ pub fn generate_android_id() -> Result<String, AppError> {
 
 /// Build the HTTP client for auth calls: no redirects, 5s connect, 30s
 /// total.
-pub fn http_client() -> Result<reqwest::Client, AppError> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| AppError::Internal(format!("failed to build HTTP client: {e}")))
+pub fn auth_http_client() -> Result<reqwest::Client, AppError> {
+    build_client(client_builder().timeout(Duration::from_secs(30)))
 }
 
 /// Stateless Google auth calls. Hold one per process; per-account bearer
@@ -192,7 +188,7 @@ pub struct GoogleAuth {
 impl GoogleAuth {
     pub fn new() -> Result<Self, AppError> {
         Ok(Self {
-            client: http_client()?,
+            client: auth_http_client()?,
             endpoints: AuthEndpoints::default(),
         })
     }
@@ -513,7 +509,7 @@ mod tests {
 
     async fn auth_for(server: &MockServer) -> GoogleAuth {
         GoogleAuth::with_parts(
-            http_client().expect("client"),
+            auth_http_client().expect("client"),
             AuthEndpoints::under_base(&server.uri()),
         )
     }
@@ -740,7 +736,7 @@ mod tests {
         )
         .await;
         let auth = GoogleAuth::with_parts(
-            http_client().expect("client"),
+            auth_http_client().expect("client"),
             AuthEndpoints::under_base(&server.uri),
         );
         let account = Arc::new(AccountAuth::new(
@@ -817,7 +813,7 @@ mod tests {
         )
         .await;
         let auth = GoogleAuth::with_parts(
-            http_client().expect("client"),
+            auth_http_client().expect("client"),
             AuthEndpoints::under_base(&server.uri),
         );
         let account = Arc::new(AccountAuth::new(

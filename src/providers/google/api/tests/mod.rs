@@ -7,11 +7,13 @@ use crate::crypto::SecretText;
 use crate::providers::google::auth::{AccountAuth, AuthEndpoints, GoogleAuth};
 use crate::providers::google::wire::{Wire, encode_fields};
 
-use super::{ApiEndpoints, GoogleApi, RetryPolicy, http_client};
+use crate::providers::http::{Jitter, RetryPolicy, api_client};
 
+use super::{ApiEndpoints, GoogleApi};
+
+mod body;
 mod cancel;
 mod library;
-mod retry;
 mod thumbnail;
 
 pub(super) const FUTURE_EXPIRY: i64 = 4_102_444_800;
@@ -20,7 +22,7 @@ pub(super) async fn setup_api(
     server: &MockServer,
     policy: RetryPolicy,
 ) -> (GoogleApi, AccountAuth) {
-    let client = http_client().expect("client");
+    let client = api_client().expect("client");
     let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
     let account_auth = AccountAuth::new(
         auth,
@@ -47,7 +49,7 @@ pub(super) fn fast_policy() -> RetryPolicy {
         max_delay: Duration::from_millis(5),
         per_attempt_timeout: Duration::from_secs(2),
         overall_deadline: Duration::from_secs(5),
-        use_jitter: false,
+        jitter: Jitter::Disabled,
     }
 }
 

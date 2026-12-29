@@ -1,5 +1,6 @@
 use crate::db::Db;
-use crate::providers::google::parse::{MediaItem, MediaKind};
+use crate::providers::MediaKind;
+use crate::providers::model::MediaItem;
 
 mod page;
 mod resync;

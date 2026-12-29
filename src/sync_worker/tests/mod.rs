@@ -16,7 +16,7 @@ use crate::crypto::{MasterKey, SecretText};
 use crate::db::Db;
 use crate::db::accounts::AccountStatus;
 use crate::error::{AppError, AppResult};
-use crate::providers::sync::SyncReport;
+use crate::providers::model::SyncReport;
 
 mod dispatch;
 mod lifecycle;

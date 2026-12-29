@@ -5,9 +5,9 @@
 //! - Connect timeout 5s, overall deadline 60s for search pages and 30s for
 //!   image fetches, redirects disabled (`Policy::none()`), hard body caps
 //!   (64 KiB info, 16 MiB search page, up to 64 MiB image).
-//! - Single retry layer (ours): transient transport failures, per-attempt
-//!   timeouts, and `429`/`502`/`503`/`504` retry with jittered exponential
-//!   backoff honoring `Retry-After` inside the overall deadline. Image GETs
+//! - Retries come from the shared layer ([`crate::providers::http`]): transient
+//!   transport failures, per-attempt timeouts, and `429`/`502`/`503`/`504`
+//!   inside the overall deadline, with equal jitter after a `429`. Image GETs
 //!   only retry before any bytes are written to `out`.
 //! - On account-level endpoints, `401` and unexpected `3xx` redirects (Amazon
 //!   sign-in redirect on expired cookies) map immediately to `NeedsRelink`
@@ -16,25 +16,30 @@
 
 use std::time::Duration;
 
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWrite;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
-use crate::providers::google::api::{RetryPolicy, http_client};
-use crate::providers::{FetchMeta, OriginError, validate_image_content_type};
+use crate::providers::http::{Call, Jitter, RetryPolicy, api_client};
+use crate::providers::{FetchMeta, OriginError};
 
 use super::auth::AmazonCookies;
-use super::http::{
-    AuthScope, Cancellable, SendError, format_http_error, read_capped_bytes, remaining_until,
-    run_cancellable_timeout, send_with_retry,
-};
+use super::http::{AuthScope, CookieExchange, format_http_error};
 use super::parse::{AmazonSearchPage, parse_search_response, validate_node_id};
 
 const AMAZON_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_INFO_BODY: usize = 64 * 1024;
 const MAX_SEARCH_BODY: usize = 16 * 1024 * 1024;
 const MAX_IMAGE_BODY: u64 = 64 * 1024 * 1024;
+
+/// Account verification and image fetches.
+fn amazon_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        jitter: Jitter::EqualOnRateLimit,
+        ..RetryPolicy::default()
+    }
+}
 
 /// Search retry policy tuned for Amazon Photos `/drive/v1/search` rate limits:
 /// up to 6 attempts with 2s..30s equal-jitter backoff inside a 120s per-page
@@ -46,7 +51,7 @@ fn amazon_search_retry_policy() -> RetryPolicy {
         max_delay: Duration::from_secs(30),
         per_attempt_timeout: Duration::from_secs(20),
         overall_deadline: Duration::from_secs(120),
-        use_jitter: true,
+        jitter: Jitter::EqualOnRateLimit,
     }
 }
 
@@ -61,9 +66,9 @@ pub struct AmazonApi {
 impl AmazonApi {
     pub fn new() -> AppResult<Self> {
         Ok(Self {
-            client: http_client()?,
+            client: api_client()?,
             base_url_override: None,
-            retry_policy: RetryPolicy::default(),
+            retry_policy: amazon_retry_policy(),
             search_retry_policy: amazon_search_retry_policy(),
         })
     }
@@ -73,7 +78,7 @@ impl AmazonApi {
         Self {
             client,
             base_url_override: Some(base_url.into().trim_end_matches('/').to_string()),
-            retry_policy: RetryPolicy::default(),
+            retry_policy: amazon_retry_policy(),
             search_retry_policy: amazon_search_retry_policy(),
         }
     }
@@ -121,21 +126,17 @@ impl AmazonApi {
     ) -> AppResult<()> {
         let url = format!("{}/drive/v1/account/usage", self.drive_base_url(cookies));
         let policy = self.retry_policy;
-        let deadline = Instant::now() + policy.overall_deadline;
-        let resp = send_with_retry(
+        let mut call = Call::new(
             "Amazon account verification",
-            AuthScope::Account,
             policy,
-            deadline,
+            Instant::now() + policy.overall_deadline,
             cancel,
-            |remaining| {
-                self.get_authed(&url, cookies, "application/json")
-                    .timeout(remaining)
-                    .query(&[("resourceVersion", "V2"), ("ContentType", "JSON")])
-            },
-        )
-        .await
-        .map_err(SendError::into_app_error)?;
+        );
+        let mut exchange = CookieExchange::new(AuthScope::Account, || {
+            self.get_authed(&url, cookies, "application/json")
+                .query(&[("resourceVersion", "V2"), ("ContentType", "JSON")])
+        });
+        let resp = call.send(&mut exchange).await?.resp;
 
         let status = resp.status();
         if !status.is_success() {
@@ -145,11 +146,8 @@ impl AmazonApi {
             )));
         }
 
-        let body_remaining = remaining_until(deadline).ok_or_else(|| {
-            AppError::Upstream("Amazon account verification exceeded overall deadline".to_string())
-        })?;
         // Drain bounded body to ensure the response is well-formed and capped.
-        let _body = read_capped_bytes(resp, MAX_INFO_BODY, body_remaining, cancel).await?;
+        call.read_body(resp, MAX_INFO_BODY).await?;
         Ok(())
     }
 
@@ -163,31 +161,27 @@ impl AmazonApi {
     ) -> AppResult<AmazonSearchPage> {
         let url = format!("{}/drive/v1/search", self.drive_base_url(cookies));
         let policy = self.search_retry_policy;
-        let deadline = Instant::now() + policy.overall_deadline;
-        let resp = send_with_retry(
+        let mut call = Call::new(
             "Amazon search",
-            AuthScope::Account,
             policy,
-            deadline,
+            Instant::now() + policy.overall_deadline,
             cancel,
-            |remaining| {
-                self.get_authed(&url, cookies, "application/json")
-                    .timeout(remaining)
-                    .query(&[
-                        ("asset", "ALL"),
-                        ("filters", "type:(PHOTOS)"),
-                        ("tempLink", "false"),
-                        ("lowResThumbnail", "false"),
-                        ("resourceVersion", "V2"),
-                        ("ContentType", "JSON"),
-                        ("searchContext", "customer"),
-                        ("sort", r#"["contentProperties.contentDate DESC"]"#),
-                    ])
-                    .query(&[("limit", limit), ("offset", offset)])
-            },
-        )
-        .await
-        .map_err(SendError::into_app_error)?;
+        );
+        let mut exchange = CookieExchange::new(AuthScope::Account, || {
+            self.get_authed(&url, cookies, "application/json")
+                .query(&[
+                    ("asset", "ALL"),
+                    ("filters", "type:(PHOTOS)"),
+                    ("tempLink", "false"),
+                    ("lowResThumbnail", "false"),
+                    ("resourceVersion", "V2"),
+                    ("ContentType", "JSON"),
+                    ("searchContext", "customer"),
+                    ("sort", r#"["contentProperties.contentDate DESC"]"#),
+                ])
+                .query(&[("limit", limit), ("offset", offset)])
+        });
+        let resp = call.send(&mut exchange).await?.resp;
 
         let status = resp.status();
         if !status.is_success() {
@@ -197,10 +191,7 @@ impl AmazonApi {
             )));
         }
 
-        let body_remaining = remaining_until(deadline).ok_or_else(|| {
-            AppError::Upstream("Amazon search exceeded overall deadline".to_string())
-        })?;
-        let bytes = read_capped_bytes(resp, MAX_SEARCH_BODY, body_remaining, cancel).await?;
+        let bytes = call.read_body(resp, MAX_SEARCH_BODY).await?;
         parse_search_response(&bytes)
     }
 
@@ -228,18 +219,16 @@ impl AmazonApi {
         );
         let cap = max_bytes.min(MAX_IMAGE_BODY);
         let policy = self.retry_policy;
-        let deadline = Instant::now() + policy.overall_deadline;
-
-        let mut resp = send_with_retry(
+        let mut call = Call::new(
             "Amazon image fetch",
-            AuthScope::PerItem,
             policy,
-            deadline,
+            Instant::now() + policy.overall_deadline,
             cancel,
-            |remaining| self.get_authed(&url, cookies, "image/*").timeout(remaining),
-        )
-        .await
-        .map_err(SendError::into_origin_error)?;
+        );
+        let mut exchange = CookieExchange::new(AuthScope::PerItem, || {
+            self.get_authed(&url, cookies, "image/*")
+        });
+        let resp = call.send(&mut exchange).await?.resp;
 
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
@@ -251,58 +240,6 @@ impl AmazonApi {
                 status,
             )));
         }
-
-        let raw_ct = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok());
-        let content_type = validate_image_content_type(raw_ct)?;
-
-        if let Some(declared) = resp.content_length()
-            && declared > cap
-        {
-            return Err(OriginError::TooLarge { max_bytes: cap });
-        }
-
-        let mut total: u64 = 0;
-        loop {
-            let chunk_remaining = remaining_until(deadline).ok_or_else(|| {
-                OriginError::Upstream("Amazon image stream exceeded overall deadline".to_string())
-            })?;
-            match run_cancellable_timeout(chunk_remaining, cancel, resp.chunk()).await {
-                Cancellable::Cancelled => return Err(OriginError::Cancelled),
-                Cancellable::TimedOut => {
-                    return Err(OriginError::Upstream(
-                        "Amazon image stream timed out".to_string(),
-                    ));
-                }
-                Cancellable::Ready(Ok(Some(chunk))) => {
-                    let next = total
-                        .checked_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX))
-                        .ok_or(OriginError::TooLarge { max_bytes: cap })?;
-                    if next > cap {
-                        return Err(OriginError::TooLarge { max_bytes: cap });
-                    }
-                    out.write_all(&chunk).await.map_err(|e| {
-                        OriginError::Upstream(format!("failed writing image bytes: {e}"))
-                    })?;
-                    total = next;
-                }
-                Cancellable::Ready(Ok(None)) => break,
-                Cancellable::Ready(Err(e)) => {
-                    return Err(OriginError::Upstream(format!(
-                        "Amazon image stream failed: {e}"
-                    )));
-                }
-            }
-        }
-        out.flush()
-            .await
-            .map_err(|e| OriginError::Upstream(format!("failed flushing image bytes: {e}")))?;
-
-        Ok(FetchMeta {
-            content_type,
-            bytes: total,
-        })
+        call.stream_image(resp, cap, out).await
     }
 }

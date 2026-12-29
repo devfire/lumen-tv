@@ -6,10 +6,10 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::providers::OriginError;
 
-use super::super::RetryPolicy;
 use super::super::body::{ERROR_EXCERPT_CHARS, MAX_ERROR_BODY};
 use super::super::thumbnail::{MAX_MEDIA_KEY_LEN, thumbnail_url};
 use super::{FUTURE_EXPIRY, fast_policy, mount_bearer, setup_api};
+use crate::providers::http::{Jitter, RetryPolicy};
 
 #[test]
 fn thumbnail_url_shape() {
@@ -447,7 +447,7 @@ async fn fetch_thumbnail_to_retries_after_per_attempt_timeout_and_succeeds() {
         max_delay: Duration::from_millis(5),
         per_attempt_timeout: Duration::from_millis(100),
         overall_deadline: Duration::from_secs(5),
-        use_jitter: false,
+        jitter: Jitter::Disabled,
     };
     let (api, auth) = setup_api(&server, policy).await;
     let mut out = Vec::new();

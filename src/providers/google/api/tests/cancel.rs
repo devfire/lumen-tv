@@ -9,8 +9,9 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 use crate::error::AppError;
 use crate::providers::OriginError;
 
-use super::super::RetryPolicy;
+use super::super::library_retry_policy;
 use super::{minimal_library_page_bytes, mount_bearer, setup_api};
+use crate::providers::http::{Jitter, RetryPolicy};
 
 #[tokio::test]
 async fn post_library_cancels_during_retry_after_sleep() {
@@ -42,7 +43,7 @@ async fn post_library_cancels_during_retry_after_sleep() {
         max_delay: Duration::from_secs(30),
         per_attempt_timeout: Duration::from_secs(18),
         overall_deadline: Duration::from_secs(60),
-        use_jitter: false,
+        jitter: Jitter::Disabled,
     };
     let (api, auth) = setup_api(&server, policy).await;
     let cancel = CancellationToken::new();
@@ -95,7 +96,7 @@ async fn post_library_cancels_in_flight_slow_request() {
         .mount(&server)
         .await;
 
-    let (api, auth) = setup_api(&server, RetryPolicy::library_default()).await;
+    let (api, auth) = setup_api(&server, library_retry_policy()).await;
     let cancel = CancellationToken::new();
     let cancel_bg = cancel.clone();
     let seen_wait = Arc::clone(&seen);
@@ -147,7 +148,7 @@ async fn fetch_thumbnail_to_cancels_during_retry_after_sleep() {
         max_delay: Duration::from_secs(30),
         per_attempt_timeout: Duration::from_secs(18),
         overall_deadline: Duration::from_secs(60),
-        use_jitter: false,
+        jitter: Jitter::Disabled,
     };
     let (api, auth) = setup_api(&server, policy).await;
     let cancel = CancellationToken::new();

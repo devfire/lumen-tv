@@ -5,15 +5,14 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
+use crate::providers::http::{Call, Sent};
+use crate::providers::model::LibraryPage;
 
 use super::super::auth::AccountAuth;
-use super::super::parse::{LibraryPage, parse_library_page};
+use super::super::parse::parse_library_page;
 use super::super::wire::patch_token;
-use super::body::{ReadCappedError, error_body_detail, read_capped};
-use super::retry::{
-    BackoffOutcome, BearerError, BearerRefreshState, CancellableTimeout, is_retryable_status,
-    remaining_until, retry_after_header, run_cancellable_timeout, sleep_within_deadline,
-};
+use super::bearer::BearerExchange;
+use super::body::error_body_detail;
 use super::{GoogleApi, PHOTOS_USER_AGENT};
 
 const MAX_LIBRARY_BODY: usize = 32 * 1024 * 1024;
@@ -93,121 +92,41 @@ impl GoogleApi {
         cancel: &CancellationToken,
     ) -> AppResult<LibraryPage> {
         let policy = self.library_retry_policy;
-        let max_attempts = policy.max_attempts.max(1);
-        let deadline = Instant::now() + policy.overall_deadline;
-        let mut bearer_state = BearerRefreshState::new();
-        let mut attempt = 0usize;
+        let mut call = Call::new(
+            "library request",
+            policy,
+            Instant::now() + policy.overall_deadline,
+            cancel,
+        );
+        let mut exchange = BearerExchange::new(auth, cancel, || {
+            self.client
+                .post(&self.endpoints.library)
+                .header("Accept-Language", "en_US")
+                .header("content-type", "application/x-protobuf")
+                .header("User-Agent", PHOTOS_USER_AGENT)
+                .header("x-goog-ext-173412678-bin", "CgcIAhClARgC")
+                .header("x-goog-ext-174067345-bin", "CgIIAg==")
+                .body(body.clone())
+        });
 
         loop {
-            if cancel.is_cancelled() {
-                return Err(AppError::Cancelled);
-            }
-            let remaining = remaining_until(deadline).ok_or_else(|| {
-                AppError::Upstream("library RPC exceeded overall deadline".to_string())
-            })?;
-            let auth_timeout = remaining.min(policy.per_attempt_timeout);
-
-            let bearer = match bearer_state.acquire(auth, auth_timeout, cancel).await {
-                Ok(bearer) => bearer,
-                Err(BearerError::Auth(err)) => return Err(AppError::from(err)),
-                Err(BearerError::TimedOut(op)) => {
-                    return Err(AppError::Upstream(op.timeout_message().to_string()));
-                }
-                Err(BearerError::Cancelled) => return Err(AppError::Cancelled),
-            };
-
-            let remaining = remaining_until(deadline).ok_or_else(|| {
-                AppError::Upstream("library RPC exceeded overall deadline".to_string())
-            })?;
-            let attempt_timeout = remaining.min(policy.per_attempt_timeout);
-
-            let send_res = run_cancellable_timeout(
-                attempt_timeout,
-                cancel,
-                self.client
-                    .post(&self.endpoints.library)
-                    .timeout(remaining)
-                    .header("Accept-Language", "en_US")
-                    .header("content-type", "application/x-protobuf")
-                    .header("User-Agent", PHOTOS_USER_AGENT)
-                    .header("Authorization", format!("Bearer {}", bearer.expose()))
-                    .header("x-goog-ext-173412678-bin", "CgcIAhClARgC")
-                    .header("x-goog-ext-174067345-bin", "CgIIAg==")
-                    .body(body.clone())
-                    .send(),
-            )
-            .await;
-
-            let resp = match send_res {
-                CancellableTimeout::Cancelled => return Err(AppError::Cancelled),
-                CancellableTimeout::Ready(Ok(resp)) => resp,
-                CancellableTimeout::Ready(Err(e)) => {
-                    if attempt + 1 < max_attempts {
-                        let delay = policy.backoff_delay(attempt);
-                        match sleep_within_deadline(delay, deadline, cancel).await {
-                            BackoffOutcome::Slept => {
-                                attempt += 1;
-                                continue;
-                            }
-                            BackoffOutcome::Cancelled => return Err(AppError::Cancelled),
-                            BackoffOutcome::DeadlineExceeded => {
-                                return Err(AppError::Upstream(format!(
-                                    "library request failed before deadline: {e}"
-                                )));
-                            }
-                        }
-                    }
-                    return Err(AppError::Upstream(format!("library request failed: {e}")));
-                }
-                CancellableTimeout::TimedOut => {
-                    if attempt + 1 < max_attempts {
-                        let delay = policy.backoff_delay(attempt);
-                        match sleep_within_deadline(delay, deadline, cancel).await {
-                            BackoffOutcome::Slept => {
-                                attempt += 1;
-                                continue;
-                            }
-                            BackoffOutcome::Cancelled => return Err(AppError::Cancelled),
-                            BackoffOutcome::DeadlineExceeded => {
-                                return Err(AppError::Upstream(
-                                    "library request exceeded overall deadline".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                    return Err(AppError::Upstream("library request timed out".to_string()));
-                }
-            };
-
+            let Sent {
+                resp,
+                deadline_exceeded,
+            } = call.send(&mut exchange).await?;
             let status = resp.status();
-            if status.as_u16() == 401 && bearer_state.on_unauthorized(bearer) {
-                continue;
+            if deadline_exceeded {
+                return Err(AppError::Upstream(format!(
+                    "library RPC returned HTTP {status} (Retry-After exceeds deadline)"
+                )));
             }
-            if is_retryable_status(status) && attempt + 1 < max_attempts {
-                let delay =
-                    retry_after_header(&resp).unwrap_or_else(|| policy.backoff_delay(attempt));
-                match sleep_within_deadline(delay, deadline, cancel).await {
-                    BackoffOutcome::Slept => {
-                        attempt += 1;
-                        continue;
-                    }
-                    BackoffOutcome::Cancelled => return Err(AppError::Cancelled),
-                    BackoffOutcome::DeadlineExceeded => {
-                        return Err(AppError::Upstream(format!(
-                            "library RPC returned HTTP {status} (Retry-After exceeds deadline)"
-                        )));
-                    }
-                }
-            }
-
             if !status.is_success() {
-                if status.as_u16() == 401 && bearer_state.has_refreshed() {
+                if status.as_u16() == 401 && exchange.has_refreshed() {
                     return Err(AppError::Upstream(
                         "library RPC still unauthorized after bearer refresh".to_string(),
                     ));
                 }
-                let detail =
-                    error_body_detail(resp, deadline, policy.per_attempt_timeout, cancel).await?;
+                let detail = error_body_detail(&call, resp).await?;
                 let msg = format!(
                     "library RPC returned HTTP {status} ({detail}); token may be stale/revoked or RPC shape changed"
                 );
@@ -219,64 +138,15 @@ impl GoogleApi {
                 return Err(AppError::Upstream(msg));
             }
 
-            let bytes = match read_capped(
-                resp,
-                MAX_LIBRARY_BODY,
-                deadline,
-                policy.per_attempt_timeout,
-                cancel,
-            )
-            .await
-            {
-                Ok(bytes) => bytes,
-                Err(ReadCappedError::TooLarge) => {
-                    return Err(AppError::Upstream(format!(
-                        "response exceeded the {MAX_LIBRARY_BODY}-byte cap"
-                    )));
-                }
-                Err(ReadCappedError::Cancelled) => return Err(AppError::Cancelled),
-                Err(ReadCappedError::Timeout) => {
-                    if attempt + 1 < max_attempts {
-                        let delay = policy.backoff_delay(attempt);
-                        match sleep_within_deadline(delay, deadline, cancel).await {
-                            BackoffOutcome::Slept => {
-                                attempt += 1;
-                                continue;
-                            }
-                            BackoffOutcome::Cancelled => return Err(AppError::Cancelled),
-                            BackoffOutcome::DeadlineExceeded => {
-                                return Err(AppError::Upstream(
-                                    "library response body exceeded overall deadline".to_string(),
-                                ));
-                            }
-                        }
+            match call.read_capped(resp, MAX_LIBRARY_BODY).await {
+                Ok(bytes) => return parse_library_page(&bytes).map_err(AppError::from),
+                Err(err) => {
+                    if err.is_transient() && call.retry().await? {
+                        continue;
                     }
-                    return Err(AppError::Upstream(
-                        "library response body timed out".to_string(),
-                    ));
+                    return Err(call.read_error(err, MAX_LIBRARY_BODY).into());
                 }
-                Err(ReadCappedError::Transport(e)) => {
-                    if attempt + 1 < max_attempts {
-                        let delay = policy.backoff_delay(attempt);
-                        match sleep_within_deadline(delay, deadline, cancel).await {
-                            BackoffOutcome::Slept => {
-                                attempt += 1;
-                                continue;
-                            }
-                            BackoffOutcome::Cancelled => return Err(AppError::Cancelled),
-                            BackoffOutcome::DeadlineExceeded => {
-                                return Err(AppError::Upstream(format!(
-                                    "library response read failed before deadline: {e}"
-                                )));
-                            }
-                        }
-                    }
-                    return Err(AppError::Upstream(format!(
-                        "library response read failed: {e}"
-                    )));
-                }
-            };
-            return parse_library_page(&bytes).map_err(AppError::from);
+            }
         }
     }
 }

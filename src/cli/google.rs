@@ -12,7 +12,7 @@ use lumen_tv::providers::google::link_google_account;
 use lumen_tv::providers::google::sync::{
     GoogleLibrary, sync_account_lifecycle, sync_account_with_cache_purge,
 };
-use lumen_tv::providers::sync::CachePurgeTarget;
+use lumen_tv::providers::model::CachePurgeTarget;
 
 use super::args::GoogleCommand;
 use super::shared::{sync_accounts, unlink, with_db};

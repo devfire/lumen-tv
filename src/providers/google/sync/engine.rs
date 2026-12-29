@@ -6,9 +6,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::sync::{DeltaCycle, SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
+use crate::providers::model::LibraryPage;
 use crate::providers::sync::{SyncRun, next_generation};
 
-use super::super::parse::LibraryPage;
 use super::LibrarySource;
 
 const MAX_DELTA_CYCLES: usize = 10;

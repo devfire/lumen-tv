@@ -17,22 +17,22 @@
 //!   401s) and the call retried once without re-minting on subsequent retries;
 //!   `BadAuthentication`/`NeedsBrowser` maps to `OriginError::NeedsRelink`.
 
+mod bearer;
 mod body;
 mod library;
-mod retry;
 mod thumbnail;
 mod video;
 
 #[cfg(test)]
 mod tests;
 
-pub use retry::{RetryPolicy, parse_retry_after};
 pub use thumbnail::thumbnail_url;
 pub use video::{SignedVideoUrl, VideoQuality, VideoStreamAttempt, video_url};
 
 use std::time::Duration;
 
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
+use crate::providers::http::{RetryPolicy, api_client, build_client, client_builder};
 
 const LIBRARY_ENDPOINT: &str =
     "https://photosdata-pa.googleapis.com/6439526531001121323/18047484249733410717";
@@ -54,15 +54,13 @@ impl Default for ApiEndpoints {
     }
 }
 
-/// Build the HTTP client for library/image calls.
-pub fn http_client() -> AppResult<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(60))
-        .gzip(true)
-        .build()
-        .map_err(|e| AppError::Internal(format!("failed to build HTTP client: {e}")))
+/// Retry policy for library page RPCs (larger payloads, 60s overall).
+fn library_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        per_attempt_timeout: Duration::from_secs(18),
+        overall_deadline: Duration::from_secs(60),
+        ..RetryPolicy::default()
+    }
 }
 
 /// Build the HTTP client for streaming video CDN responses (no total request
@@ -70,11 +68,7 @@ pub fn http_client() -> AppResult<reqwest::Client> {
 /// are enforced explicitly, redirects disabled, gzip disabled for clean
 /// `Range` / `Content-Length` proxying).
 pub fn video_stream_http_client() -> AppResult<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| AppError::Internal(format!("failed to build video HTTP client: {e}")))
+    build_client(client_builder())
 }
 
 #[derive(Clone)]
@@ -89,11 +83,11 @@ pub struct GoogleApi {
 impl GoogleApi {
     pub fn new() -> AppResult<Self> {
         Ok(Self {
-            client: http_client()?,
+            client: api_client()?,
             stream_client: video_stream_http_client()?,
             endpoints: ApiEndpoints::default(),
             retry_policy: RetryPolicy::default(),
-            library_retry_policy: RetryPolicy::library_default(),
+            library_retry_policy: library_retry_policy(),
         })
     }
 
@@ -107,7 +101,7 @@ impl GoogleApi {
             client,
             endpoints,
             retry_policy: RetryPolicy::default(),
-            library_retry_policy: RetryPolicy::library_default(),
+            library_retry_policy: library_retry_policy(),
         }
     }
 

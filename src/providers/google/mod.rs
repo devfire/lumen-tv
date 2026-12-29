@@ -541,9 +541,10 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-    use super::api::{ApiEndpoints, GoogleApi, RetryPolicy};
-    use super::auth::{AuthEndpoints, GoogleAuth, http_client};
+    use super::api::{ApiEndpoints, GoogleApi};
+    use super::auth::{AuthEndpoints, GoogleAuth, auth_http_client};
     use super::*;
+    use crate::providers::http::{Jitter, RetryPolicy};
 
     const FUTURE_EXPIRY: i64 = 4_102_444_800;
 
@@ -607,7 +608,7 @@ mod tests {
             .await;
 
         let auth = GoogleAuth::with_parts(
-            http_client().expect("client"),
+            auth_http_client().expect("client"),
             AuthEndpoints::under_base(&server.uri()),
         );
         let relinked = link_google_account(
@@ -706,7 +707,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = http_client().expect("client");
+        let client = auth_http_client().expect("client");
         let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
         let api = GoogleApi::with_parts(
             client.clone(),
@@ -718,7 +719,7 @@ mod tests {
         )
         .with_retry_policy(RetryPolicy {
             max_attempts: 1,
-            use_jitter: false,
+            jitter: Jitter::Disabled,
             ..RetryPolicy::default()
         });
         let origin = Arc::new(GoogleImageOrigin::new(
@@ -791,7 +792,7 @@ mod tests {
         let key = MasterKey::generate().expect("key");
         let server = MockServer::start().await;
         let auth = GoogleAuth::with_parts(
-            http_client().expect("client"),
+            auth_http_client().expect("client"),
             AuthEndpoints::under_base(&server.uri()),
         );
 
@@ -814,7 +815,7 @@ mod tests {
                 .mount(&s)
                 .await;
             let a = GoogleAuth::with_parts(
-                http_client().expect("client"),
+                auth_http_client().expect("client"),
                 AuthEndpoints::under_base(&s.uri()),
             );
             let err =
@@ -837,7 +838,7 @@ mod tests {
                 .mount(&s)
                 .await;
             let a = GoogleAuth::with_parts(
-                http_client().expect("client"),
+                auth_http_client().expect("client"),
                 AuthEndpoints::under_base(&s.uri()),
             );
             let err =
@@ -906,7 +907,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = http_client().expect("client");
+        let client = auth_http_client().expect("client");
         let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
         let api = GoogleApi::with_parts(
             client.clone(),
@@ -1006,7 +1007,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = http_client().expect("client");
+        let client = auth_http_client().expect("client");
         let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
         let api = GoogleApi::with_parts(
             client.clone(),
@@ -1105,7 +1106,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = http_client().expect("client");
+        let client = auth_http_client().expect("client");
         let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
         let api = GoogleApi::with_parts(
             client.clone(),
@@ -1121,7 +1122,7 @@ mod tests {
             max_delay: Duration::from_secs(30),
             per_attempt_timeout: Duration::from_secs(18),
             overall_deadline: Duration::from_secs(60),
-            use_jitter: false,
+            jitter: Jitter::Disabled,
         });
         let origin = Arc::new(GoogleImageOrigin::new(
             db.clone(),
@@ -1227,7 +1228,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = http_client().expect("client");
+        let client = auth_http_client().expect("client");
         let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
         let api = GoogleApi::with_parts(
             client.clone(),
@@ -1319,7 +1320,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = http_client().expect("client");
+        let client = auth_http_client().expect("client");
         let auth = GoogleAuth::with_parts(client.clone(), AuthEndpoints::under_base(&server.uri()));
         let api = GoogleApi::with_parts(
             client.clone(),

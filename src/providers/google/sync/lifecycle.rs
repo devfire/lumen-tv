@@ -5,7 +5,7 @@ use crate::db::Db;
 use crate::db::accounts::Account;
 use crate::error::{AppError, AppResult};
 use crate::providers::ProviderKind;
-use crate::providers::sync::SyncReport;
+use crate::providers::model::SyncReport;
 use crate::providers::sync::lifecycle::sync_lifecycle;
 
 /// Decrypted, validated credentials needed to authenticate a Google account's

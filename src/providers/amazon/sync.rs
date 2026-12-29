@@ -19,9 +19,9 @@ use crate::db::Db;
 use crate::db::sync::{SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
 use crate::providers::ProviderKind;
-use crate::providers::google::parse::LibraryPage;
+use crate::providers::model::{CachePurgeTarget, LibraryPage, SyncReport};
 use crate::providers::sync::lifecycle::sync_lifecycle;
-use crate::providers::sync::{CachePurgeTarget, SyncReport, SyncRun, next_generation};
+use crate::providers::sync::{SyncRun, next_generation};
 
 use super::api::AmazonApi;
 use super::auth::AmazonCookies;

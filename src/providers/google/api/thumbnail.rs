@@ -1,15 +1,15 @@
 //! Thumbnail/image streaming fetch and media-key URL validation.
 
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWrite;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::providers::{FetchMeta, OriginError, validate_image_content_type};
+use crate::providers::http::{Call, Sent};
+use crate::providers::{FetchMeta, OriginError};
 
 use super::super::auth::AccountAuth;
 use super::GoogleApi;
 use super::body::error_body_detail;
-use super::retry::{CancellableTimeout, remaining_until, run_cancellable_timeout};
 
 pub(super) const MAX_MEDIA_KEY_LEN: usize = 512;
 
@@ -75,83 +75,34 @@ impl GoogleApi {
             content_version,
         )?;
         let policy = self.retry_policy;
-        let deadline = Instant::now() + policy.overall_deadline;
-        let got = self
-            .send_authenticated_get(auth, &url, deadline, cancel, "thumbnail request")
+        let mut call = Call::new(
+            "thumbnail request",
+            policy,
+            Instant::now() + policy.overall_deadline,
+            cancel,
+        );
+        let Sent {
+            resp,
+            deadline_exceeded,
+        } = self
+            .send_authenticated_get(&mut call, auth, &url, cancel)
             .await?;
-        let mut resp = got.resp;
         let status = resp.status();
         if matches!(status.as_u16(), 404 | 410) {
             return Err(OriginError::NotFound);
         }
-        if got.retry_after_exceeded_deadline {
-            let detail =
-                error_body_detail(resp, deadline, policy.per_attempt_timeout, cancel).await?;
+        if deadline_exceeded {
+            let detail = error_body_detail(&call, resp).await?;
             return Err(OriginError::Upstream(format!(
                 "thumbnail fetch returned HTTP {status} for media key {media_key} (Retry-After exceeds deadline): {detail}"
             )));
         }
         if !status.is_success() {
-            let detail =
-                error_body_detail(resp, deadline, policy.per_attempt_timeout, cancel).await?;
+            let detail = error_body_detail(&call, resp).await?;
             return Err(OriginError::Upstream(format!(
                 "thumbnail fetch returned HTTP {status} for media key {media_key}: {detail}"
             )));
         }
-
-        let content_type_raw = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok());
-        let content_type = validate_image_content_type(content_type_raw)?;
-
-        // Reject early on Content-Length when declared over cap, then still
-        // count streamed bytes so chunked/lying headers cannot bypass it.
-        if let Some(declared) = resp.content_length()
-            && declared > max_bytes
-        {
-            return Err(OriginError::TooLarge { max_bytes });
-        }
-
-        let mut total: u64 = 0;
-        loop {
-            let remaining = remaining_until(deadline).ok_or_else(|| {
-                OriginError::Upstream("thumbnail stream exceeded overall deadline".to_string())
-            })?;
-            let chunk_timeout = remaining.min(policy.per_attempt_timeout);
-            let chunk = match run_cancellable_timeout(chunk_timeout, cancel, resp.chunk()).await {
-                CancellableTimeout::Ready(res) => {
-                    res.map_err(|e| OriginError::Upstream(format!("thumbnail stream failed: {e}")))?
-                }
-                CancellableTimeout::TimedOut => {
-                    return Err(OriginError::Upstream(
-                        "thumbnail stream timed out before completing".to_string(),
-                    ));
-                }
-                CancellableTimeout::Cancelled => return Err(OriginError::Cancelled),
-            };
-            let Some(chunk) = chunk else { break };
-            let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-            if total.saturating_add(chunk_len) > max_bytes {
-                return Err(OriginError::TooLarge { max_bytes });
-            }
-            out.write_all(&chunk).await.map_err(|e| {
-                OriginError::Upstream(format!("failed writing thumbnail chunk: {e}"))
-            })?;
-            total = total.saturating_add(chunk_len);
-        }
-        if total == 0 {
-            return Err(OriginError::Upstream(
-                "thumbnail response body was empty".to_string(),
-            ));
-        }
-        out.flush()
-            .await
-            .map_err(|e| OriginError::Upstream(format!("failed flushing thumbnail: {e}")))?;
-
-        Ok(FetchMeta {
-            content_type,
-            bytes: total,
-        })
+        call.stream_image(resp, max_bytes, out).await
     }
 }

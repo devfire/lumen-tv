@@ -4,8 +4,9 @@ use tokio_util::sync::CancellationToken;
 use crate::db::Db;
 use crate::db::sync::{SyncGenerationOp, SyncState};
 use crate::error::{AppError, AppResult};
-use crate::providers::google::parse::{CollectionItem, LibraryPage, parse_library_page};
+use crate::providers::google::parse::parse_library_page;
 use crate::providers::google::wire::{Wire, encode_fields};
+use crate::providers::model::{CollectionItem, LibraryPage};
 
 use super::super::{LibrarySource, sync_account_lifecycle};
 use super::sync_account;
