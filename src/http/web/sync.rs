@@ -45,9 +45,10 @@ pub(super) async fn post_account_unlink(
                 );
             }
             tracing::info!(
+                provider = deleted.provider.as_str(),
                 account_id,
                 purged_cache_files = purged,
-                "unlinked Google account via admin web UI"
+                "unlinked account via admin web UI"
             );
             Ok(redirect_see_other("/?msg=account_unlinked"))
         }

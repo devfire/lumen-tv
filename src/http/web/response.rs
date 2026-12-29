@@ -28,31 +28,31 @@ pub(super) fn flash_message(code: Option<&str>) -> Option<(FlashKind, &'static s
         "logged_out" => Some((FlashKind::Ok, "Signed out.")),
         "account_linked" => Some((
             FlashKind::Ok,
-            "Google account linked and background sync triggered.",
+            "Account linked and background sync triggered.",
         )),
         "account_linked_sync_queued" => Some((
             FlashKind::Ok,
-            "Google account linked; a fresh sync is queued behind the current run.",
+            "Account linked; a fresh sync is queued behind the current run.",
         )),
         "account_linked_sync_running" => Some((
             FlashKind::Warn,
-            "Google account linked, but a sync is already running; trigger a sync after it finishes.",
+            "Account linked, but a sync is already running; trigger a sync after it finishes.",
         )),
         "account_linked_sync_busy" => Some((
             FlashKind::Warn,
-            "Google account linked, but the sync worker is busy; trigger a sync shortly.",
+            "Account linked, but the sync worker is busy; trigger a sync shortly.",
         )),
         "account_linked_shutting_down" => Some((
             FlashKind::Warn,
-            "Google account linked, but the server is shutting down; sync will run on next startup.",
+            "Account linked, but the server is shutting down; sync will run on next startup.",
         )),
         "account_linked_sync_failed" => Some((
             FlashKind::Warn,
-            "Google account linked, but triggering background sync failed; try Sync now.",
+            "Account linked, but triggering background sync failed; try Sync now.",
         )),
         "account_linked_no_sync" => Some((
             FlashKind::Warn,
-            "Google account linked, but the background sync worker is not active on this server.",
+            "Account linked, but the background sync worker is not active on this server.",
         )),
         "device_approved" => Some((
             FlashKind::Ok,
@@ -66,7 +66,7 @@ pub(super) fn flash_message(code: Option<&str>) -> Option<(FlashKind, &'static s
         "device_revoked" => Some((FlashKind::Ok, "TV device revoked.")),
         "account_unlinked" => Some((
             FlashKind::Ok,
-            "Google account unlinked and cached files cleaned up.",
+            "Account unlinked and cached files cleaned up.",
         )),
         "sync_started" => Some((FlashKind::Ok, "Background library sync started.")),
         "resync_started" => Some((FlashKind::Ok, "Background full resync started.")),

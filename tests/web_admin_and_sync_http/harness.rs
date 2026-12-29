@@ -87,6 +87,21 @@ impl AccountLinker for FakeLinker {
             )
             .await
     }
+
+    async fn link_amazon(
+        &self,
+        email: &str,
+        cookies: &SecretText,
+        _tld: Option<&str>,
+    ) -> AppResult<Account> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(msg) = self.fail_with.lock().unwrap().clone() {
+            return Err(AppError::Upstream(msg));
+        }
+        self.db
+            .upsert_amazon_account(&self.key, email, cookies)
+            .await
+    }
 }
 
 pub(crate) struct RecordingSyncer {

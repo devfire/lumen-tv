@@ -92,6 +92,7 @@ pub struct Account {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedAccount {
     pub id: i64,
+    pub provider: ProviderKind,
     pub email: Option<String>,
     pub purged_cache_files: Vec<PurgedCacheFile>,
 }
@@ -440,7 +441,7 @@ impl Db {
     /// that callers should unlink from disk.
     pub async fn delete_account(&self, account_id: i64) -> AppResult<Option<DeletedAccount>> {
         let mut tx = self.begin_immediate().await?;
-        let row = sqlx::query("SELECT email FROM accounts WHERE id = ?")
+        let row = sqlx::query("SELECT provider, email FROM accounts WHERE id = ?")
             .bind(account_id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -448,6 +449,7 @@ impl Db {
             rollback_tx(tx).await;
             return Ok(None);
         };
+        let provider: ProviderKind = row.try_get::<String, _>("provider")?.parse()?;
         let email: Option<String> = row.try_get("email")?;
 
         let cache_rows = sqlx::query(
@@ -475,6 +477,7 @@ impl Db {
 
         Ok(Some(DeletedAccount {
             id: account_id,
+            provider,
             email,
             purged_cache_files,
         }))

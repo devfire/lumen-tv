@@ -113,7 +113,7 @@ struct CachedAccountAuth {
 /// Shared, `secret_generation`-aware per-account [`AccountAuth`] registry.
 ///
 /// Shared by [`GoogleImageOrigin`], [`crate::sync_worker::GoogleAccountSyncer`],
-/// and [`crate::http::web::GoogleAccountLinker`] so library syncs and thumbnail
+/// and [`crate::http::web::ProviderAccountLinker`] so library syncs and thumbnail
 /// fetches reuse cached bearer tokens with single-flight refresh, and
 /// relink / `NeedsRelink` invalidations take effect immediately across all
 /// callers.

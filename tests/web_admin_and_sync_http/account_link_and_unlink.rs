@@ -373,3 +373,52 @@ async fn web_account_unlink_deletes_rows_clears_auth_and_reaps_cache_files() {
         .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5))
         .await;
 }
+
+#[tokio::test]
+async fn web_amazon_link_reports_failure_and_success_as_amazon() {
+    let (state, _clock, key, _dir) = make_state("link-amazon", Some("pw-amz")).await;
+    let failing_state = state
+        .clone()
+        .with_account_linker(Arc::new(FakeLinker::failing(
+            state.db.clone(),
+            Arc::clone(&key),
+            "boom",
+        )));
+    let (cookie, csrf) = login_and_get_cookie_and_csrf(&failing_state, "pw-amz").await;
+    let form = format!(
+        "csrf_token={csrf}&email=a%40example.com&session_id=s1&ubid=u1&at=SECRET_AT&tld=de"
+    );
+
+    let failed = router(failing_state)
+        .oneshot(form_post("/link/amazon", Some(&cookie), &form))
+        .await
+        .expect("link fail");
+    assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+    let html = body_string(failed).await;
+    assert!(html.contains("Amazon Photos verification failed"));
+    assert!(!html.contains("SECRET_AT"));
+
+    let ok_state = state
+        .clone()
+        .with_account_linker(Arc::new(FakeLinker::ok(state.db.clone(), key)));
+    let linked = router(ok_state.clone())
+        .oneshot(form_post("/link/amazon", Some(&cookie), &form))
+        .await
+        .expect("link ok");
+    assert_eq!(linked.status(), StatusCode::SEE_OTHER);
+    assert_eq!(linked.headers()[LOCATION], "/?msg=account_linked_no_sync");
+    let status_html = body_string(
+        router(ok_state)
+            .oneshot(
+                Request::get("/?msg=account_linked_no_sync")
+                    .header(COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("status"),
+    )
+    .await;
+    assert!(status_html.contains("Account linked, but"));
+    assert!(!status_html.contains("Google account"));
+}

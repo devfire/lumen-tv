@@ -240,6 +240,20 @@ fn post_link_flash_codes_map_to_expected_kinds() {
             "warning flash must not falsely claim sync was triggered: {msg}"
         );
     }
+    // These notices are shared by both providers, so they must not name one.
+    for code in [
+        "account_linked",
+        "account_linked_sync_queued",
+        "account_linked_sync_running",
+        "account_linked_sync_busy",
+        "account_linked_shutting_down",
+        "account_linked_sync_failed",
+        "account_linked_no_sync",
+        "account_unlinked",
+    ] {
+        let (_, msg) = flash_message(Some(code)).expect(code);
+        assert!(!msg.contains("Google"), "code={code}: {msg}");
+    }
 }
 
 #[test]

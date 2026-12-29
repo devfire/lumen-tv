@@ -9,7 +9,7 @@ use lumen_tv::config::Config;
 use lumen_tv::crypto::MasterKey;
 use lumen_tv::db::Db;
 use lumen_tv::error::AppError;
-use lumen_tv::http::web::{AdminAuth, GoogleAccountLinker};
+use lumen_tv::http::web::{AdminAuth, ProviderAccountLinker};
 use lumen_tv::http::{AppState, serve};
 use lumen_tv::providers::MultiProviderImageOrigin;
 use lumen_tv::providers::amazon::AmazonImageOrigin;
@@ -86,15 +86,13 @@ pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
         sync_worker.start_periodic();
         sync_worker.start_cache_janitor(cache.clone(), DEFAULT_CACHE_GC_INTERVAL);
 
-        let linker = Arc::new(
-            GoogleAccountLinker::new(
-                db.clone(),
-                Arc::clone(&key),
-                auth,
-                Some(Arc::clone(&auth_cache)),
-            )
-            .with_amazon_api(amazon_api),
-        );
+        let linker = Arc::new(ProviderAccountLinker::new(
+            db.clone(),
+            Arc::clone(&key),
+            auth,
+            Some(Arc::clone(&auth_cache)),
+            amazon_api,
+        ));
         let mut state = AppState::new(db.clone(), cache)
             .with_sync_worker(sync_worker)
             .with_account_linker(linker)

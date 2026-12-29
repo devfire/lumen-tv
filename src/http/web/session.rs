@@ -1,5 +1,5 @@
 //! Admin authentication: signed expiring session cookies, constant-time
-//! password verification, session revocation, and Google account linking.
+//! password verification, session revocation, and photo account linking.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -49,50 +49,41 @@ pub trait AccountLinker: Send + Sync {
 
     async fn link_amazon(
         &self,
-        _email: &str,
-        _cookies: &SecretText,
-        _tld: Option<&str>,
-    ) -> AppResult<Account> {
-        Err(AppError::BadRequest(
-            "Amazon account linking is not configured on this server".to_string(),
-        ))
-    }
+        email: &str,
+        cookies: &SecretText,
+        tld: Option<&str>,
+    ) -> AppResult<Account>;
 }
 
 /// Production [`AccountLinker`] backed by [`GoogleAuth`], [`AmazonApi`], and [`Db`].
-pub struct GoogleAccountLinker {
+pub struct ProviderAccountLinker {
     db: Db,
     master_key: Arc<MasterKey>,
     auth: GoogleAuth,
     auth_cache: Option<Arc<GoogleAuthCache>>,
-    amazon_api: Option<AmazonApi>,
+    amazon_api: AmazonApi,
 }
 
-impl GoogleAccountLinker {
+impl ProviderAccountLinker {
     pub fn new(
         db: Db,
         master_key: Arc<MasterKey>,
         auth: GoogleAuth,
         auth_cache: Option<Arc<GoogleAuthCache>>,
+        amazon_api: AmazonApi,
     ) -> Self {
         Self {
             db,
             master_key,
             auth,
             auth_cache,
-            amazon_api: None,
+            amazon_api,
         }
-    }
-
-    #[must_use = "builder returns a new linker with Amazon support enabled"]
-    pub fn with_amazon_api(mut self, amazon_api: AmazonApi) -> Self {
-        self.amazon_api = Some(amazon_api);
-        self
     }
 }
 
 #[async_trait]
-impl AccountLinker for GoogleAccountLinker {
+impl AccountLinker for ProviderAccountLinker {
     async fn link_google(&self, oauth_token: &SecretText) -> AppResult<Account> {
         let account =
             link_google_account(&self.db, &self.master_key, &self.auth, oauth_token).await?;
@@ -108,12 +99,15 @@ impl AccountLinker for GoogleAccountLinker {
         cookies: &SecretText,
         tld: Option<&str>,
     ) -> AppResult<Account> {
-        let Some(api) = &self.amazon_api else {
-            return Err(AppError::BadRequest(
-                "Amazon account linking is not configured on this server".to_string(),
-            ));
-        };
-        link_amazon_account(&self.db, &self.master_key, api, email, cookies, tld).await
+        link_amazon_account(
+            &self.db,
+            &self.master_key,
+            &self.amazon_api,
+            email,
+            cookies,
+            tld,
+        )
+        .await
     }
 }
 

@@ -51,8 +51,8 @@ pub use rate_limit::{
     DEFAULT_MAX_LOGIN_FAILURES, LoginAttemptGuard, MAX_TRACKED_LOGIN_IPS,
 };
 pub use session::{
-    AccountLinker, AdminAuth, AdminSession, DEFAULT_SESSION_TTL_SECS, GoogleAccountLinker,
-    IssuedSession, MAX_REVOKED_SESSIONS, SESSION_COOKIE_NAME, SessionStatus,
+    AccountLinker, AdminAuth, AdminSession, DEFAULT_SESSION_TTL_SECS, IssuedSession,
+    MAX_REVOKED_SESSIONS, ProviderAccountLinker, SESSION_COOKIE_NAME, SessionStatus,
 };
 
 use axum::Router;
