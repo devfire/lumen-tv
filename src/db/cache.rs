@@ -11,6 +11,7 @@ use sqlx::Row;
 use crate::error::{AppError, AppResult};
 
 use super::Db;
+use super::media::slideshow_eligible_sql;
 
 /// Reason an item is negatively cached (`path IS NULL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,22 +199,22 @@ impl Db {
     }
 
     /// Cache keys whose backing `media_items` row is missing (deleted/swept) or
-    /// no longer slideshow-eligible (trashed, archived, locked, or non-photo).
+    /// no longer slideshow-eligible (per `slideshow_eligible_sql!`: trashed,
+    /// archived, locked, or a kind/provider that cannot be served).
     /// Used as defense-in-depth by GC to evict any cached files that raced an
     /// in-flight download or pre-dated sync-time purging.
     pub async fn list_ineligible_cache_keys(&self) -> AppResult<HashSet<String>> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "SELECT c.key \
              FROM cache_entries c \
              LEFT JOIN media_items m \
                ON m.account_id = c.account_id \
               AND m.provider_key = c.provider_key \
              WHERE c.provider_key IS NOT NULL \
-               AND ( \
-                 m.id IS NULL \
-                 OR NOT (m.kind = 'photo' AND m.is_trashed = 0 AND m.is_archived = 0 AND m.is_locked = 0) \
-               )",
-        )
+               AND (m.id IS NULL OR NOT (",
+            slideshow_eligible_sql!(),
+            "))",
+        ))
         .fetch_all(&self.read_pool)
         .await?;
         let mut keys = HashSet::with_capacity(rows.len());
@@ -368,15 +369,23 @@ mod tests {
         .expect("acct")
         .last_insert_rowid();
 
-        for (pk, trashed) in [("MK_OK", 0i64), ("MK_TRASHED", 1i64)] {
+        for (pk, provider, kind, trashed) in [
+            ("MK_OK", "google", "photo", 0i64),
+            ("MK_TRASHED", "google", "photo", 1i64),
+            // Google videos are slideshow-eligible; Amazon videos are not (#42).
+            ("MK_GVIDEO", "google", "video", 0i64),
+            ("MK_AVIDEO", "amazon", "video", 0i64),
+        ] {
             sqlx::query(
                 "INSERT INTO media_items \
                  (account_id, provider, provider_key, dedup_key, kind, file_name, taken_at, updated_at, is_trashed) \
-                 VALUES (?, 'google', ?, ?, 'photo', 'p.jpg', 1000, 1000, ?)",
+                 VALUES (?, ?, ?, ?, ?, 'p.jpg', 1000, 1000, ?)",
             )
             .bind(acct)
+            .bind(provider)
             .bind(pk)
             .bind(format!("dedup-{pk}"))
+            .bind(kind)
             .bind(trashed)
             .execute(db.pool())
             .await
@@ -386,6 +395,8 @@ mod tests {
         let cases = [
             ("k_ok", Some("MK_OK")),
             ("k_trashed", Some("MK_TRASHED")),
+            ("k_gvideo", Some("MK_GVIDEO")),
+            ("k_avideo", Some("MK_AVIDEO")),
             ("k_deleted", Some("MK_DELETED")),
             ("k_legacy", None),
         ];
@@ -415,6 +426,14 @@ mod tests {
         assert!(
             ineligible.contains("k_trashed"),
             "trashed item must be flagged"
+        );
+        assert!(
+            !ineligible.contains("k_gvideo"),
+            "eligible Google video must be spared"
+        );
+        assert!(
+            ineligible.contains("k_avideo"),
+            "ineligible Amazon video must be flagged"
         );
         assert!(
             ineligible.contains("k_deleted"),

@@ -437,10 +437,10 @@ async fn ordered_eligible_ids(
 
     let mut ids = match album {
         Some(album) => {
-            tx.list_eligible_photo_ids_in_album(device.id, album)
+            tx.list_eligible_media_ids_in_album(device.id, album)
                 .await?
         }
-        None => tx.list_eligible_photo_ids(device.id).await?,
+        None => tx.list_eligible_media_ids(device.id).await?,
     };
     ids.sort_unstable_by_key(|&id| order_key(device.slideshow_seed, id));
     let ordered: Arc<[i64]> = ids.into();
@@ -876,7 +876,7 @@ mod tests {
         assert_eq!(peek_total, 5);
         assert_eq!(peeked.len(), 3);
         assert_eq!(db.slideshow_cache.stats(), (3, 1, 1));
-        assert_eq!(db.count_eligible_photos(device.id).await.expect("count"), 5);
+        assert_eq!(db.count_eligible_media(device.id).await.expect("count"), 5);
 
         // Album-scoped navigation caches separately.
         let album = db
@@ -930,7 +930,7 @@ mod tests {
             .expect("after trash")
             .expect("some");
         assert_eq!(after_trash.total, 4);
-        assert_eq!(db.count_eligible_photos(device.id).await.expect("count"), 4);
+        assert_eq!(db.count_eligible_media(device.id).await.expect("count"), 4);
 
         // Linking a second account to the device bumps generation and exposes acct2's photo.
         db.link_device_accounts(device.id, &[acct2])
@@ -941,7 +941,7 @@ mod tests {
             .expect("after link")
             .expect("some");
         assert_eq!(after_link.total, 5);
-        assert_eq!(db.count_eligible_photos(device.id).await.expect("count"), 5);
+        assert_eq!(db.count_eligible_media(device.id).await.expect("count"), 5);
     }
 
     #[test]

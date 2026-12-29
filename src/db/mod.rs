@@ -997,12 +997,12 @@ mod tests {
         // Pin WAL read snapshot on `reader_db`.
         let mut tx = reader_db.begin_read().await.expect("begin_read");
         let ids = tx
-            .list_eligible_photo_ids(device.id)
+            .list_eligible_media_ids(device.id)
             .await
             .expect("list ids");
         assert_eq!(ids.len(), 2);
         let album_ids = tx
-            .list_eligible_photo_ids_in_album(device.id, &album)
+            .list_eligible_media_ids_in_album(device.id, &album)
             .await
             .expect("list album ids");
         assert_eq!(album_ids.len(), 2);
@@ -1038,7 +1038,7 @@ mod tests {
         let mut post_tx = reader_db.begin_read().await.expect("post-tx begin_read");
         assert!(
             post_tx
-                .list_eligible_photo_ids(device.id)
+                .list_eligible_media_ids(device.id)
                 .await
                 .expect("post-tx list")
                 .is_empty()

@@ -268,7 +268,7 @@ mod tests {
             .expect("visible album");
         let mut tx = db.begin_read().await.expect("begin_read");
         let mut ids = tx
-            .list_eligible_photo_ids_in_album(device_id, &album)
+            .list_eligible_media_ids_in_album(device_id, &album)
             .await
             .expect("scoped ids");
         tx.finish().await.expect("finish");
@@ -294,7 +294,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_albums_for_device_excludes_zero_eligible_photo_albums() {
+    async fn list_albums_for_device_excludes_zero_eligible_media_albums() {
         let (db, account, _other, device_id) = seed().await;
         let visible = insert_album(&db, account, "ALB_OK", "Visible").await;
         let _empty = insert_album(&db, account, "ALB_EMPTY", "Empty").await;

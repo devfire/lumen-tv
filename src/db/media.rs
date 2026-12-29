@@ -1,9 +1,9 @@
 //! Read-side lookup of synced media items: single-item lookup for image
-//! serving, plus deduplicated eligible-photo queries for the slideshow.
+//! serving, plus deduplicated eligible-media queries for the slideshow.
 //!
 //! Slideshow eligibility (PLAN.md §Spike findings):
 //! - belongs to an account linked to the requesting device (`device_accounts`),
-//! - `kind = 'photo'`,
+//! - a photo, or a Google video,
 //! - not trashed, not archived, not locked,
 //! - one deterministic representative per `(account_id, dedup_key)` group:
 //!   highest `content_version`, then highest pixel area (`width * height`),
@@ -49,17 +49,37 @@ macro_rules! slideshow_eligible_sql {
 }
 pub(crate) use slideshow_eligible_sql;
 
+/// Shared slideshow-eligibility predicate; keep in lockstep with
+/// [`slideshow_eligible_sql!`]. Every eligibility decision (slideshow,
+/// cache GC, sync-time cache purge) goes through this fn or that macro.
+#[must_use]
+pub(crate) fn is_slideshow_eligible(
+    kind: MediaKind,
+    provider: ProviderKind,
+    is_trashed: bool,
+    is_archived: bool,
+    is_locked: bool,
+) -> bool {
+    let supported_kind = match (kind, provider) {
+        (MediaKind::Photo, _) => true,
+        (MediaKind::Video, ProviderKind::Google) => true,
+        (MediaKind::Video, ProviderKind::Amazon) | (MediaKind::Other, _) => false,
+    };
+    supported_kind && !is_trashed && !is_archived && !is_locked
+}
+
 impl MediaRecord {
     /// Whether this media item is eligible for slideshow playback and media
     /// serving (before device→account access checks and deduplication).
     #[must_use]
     pub fn is_slideshow_eligible(&self) -> bool {
-        let supported_kind = match (self.kind, self.provider) {
-            (MediaKind::Photo, _) => true,
-            (MediaKind::Video, ProviderKind::Google) => true,
-            (MediaKind::Video, ProviderKind::Amazon) | (MediaKind::Other, _) => false,
-        };
-        supported_kind && !self.is_trashed && !self.is_archived && !self.is_locked
+        is_slideshow_eligible(
+            self.kind,
+            self.provider,
+            self.is_trashed,
+            self.is_archived,
+            self.is_locked,
+        )
     }
 }
 
@@ -134,7 +154,7 @@ where
     rows.iter().map(record_from_row).collect()
 }
 
-async fn list_eligible_photo_ids_scoped_exec<'e, E>(
+async fn list_eligible_media_ids_scoped_exec<'e, E>(
     executor: E,
     device_id: i64,
     album: Option<&super::albums::AlbumRecord>,
@@ -196,16 +216,16 @@ impl ReadTx<'_> {
         get_media_items_by_ids_exec(&mut *self.tx, ids).await
     }
 
-    pub async fn list_eligible_photo_ids(&mut self, device_id: i64) -> AppResult<Vec<i64>> {
-        list_eligible_photo_ids_scoped_exec(&mut *self.tx, device_id, None).await
+    pub async fn list_eligible_media_ids(&mut self, device_id: i64) -> AppResult<Vec<i64>> {
+        list_eligible_media_ids_scoped_exec(&mut *self.tx, device_id, None).await
     }
 
-    pub async fn list_eligible_photo_ids_in_album(
+    pub async fn list_eligible_media_ids_in_album(
         &mut self,
         device_id: i64,
         album: &super::albums::AlbumRecord,
     ) -> AppResult<Vec<i64>> {
-        list_eligible_photo_ids_scoped_exec(&mut *self.tx, device_id, Some(album)).await
+        list_eligible_media_ids_scoped_exec(&mut *self.tx, device_id, Some(album)).await
     }
 }
 
@@ -220,8 +240,8 @@ impl Db {
         get_media_item_exec(&self.read_pool, media_id).await
     }
 
-    /// Exact count of eligible deduplicated photos visible to `device_id`.
-    pub async fn count_eligible_photos(&self, device_id: i64) -> AppResult<u64> {
+    /// Exact count of eligible deduplicated media visible to `device_id`.
+    pub async fn count_eligible_media(&self, device_id: i64) -> AppResult<u64> {
         let generation = self.library_generation().await?;
         if let Some(cached) = self.slideshow_cache.get_count(device_id, generation) {
             return Ok(u64::try_from(cached).unwrap_or(u64::MAX));
@@ -295,7 +315,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eligible_photos_dedup_representative_and_filtering() {
+    async fn eligible_media_dedup_representative_and_filtering() {
         let db = Db::open_in_memory().await.expect("db");
         db.migrate().await.expect("migrate");
         let a1 = insert_account(&db, "a1@example.com").await;
@@ -470,13 +490,13 @@ mod tests {
         .await;
 
         let mut tx = db.begin_read().await.expect("begin_read");
-        let mut ids = tx.list_eligible_photo_ids(device.id).await.expect("list");
+        let mut ids = tx.list_eligible_media_ids(device.id).await.expect("list");
         tx.finish().await.expect("finish");
         ids.sort();
         let mut expected = vec![d1_winner, d2_winner, d3_winner];
         expected.sort();
         assert_eq!(ids, expected);
-        assert_eq!(db.count_eligible_photos(device.id).await.expect("count"), 3);
+        assert_eq!(db.count_eligible_media(device.id).await.expect("count"), 3);
     }
 
     #[tokio::test]
@@ -625,13 +645,13 @@ mod tests {
         assert_eq!(expected_eligible_ids.len(), 2);
         let mut tx = db.begin_read().await.expect("begin_read");
         let sql_ids = tx
-            .list_eligible_photo_ids(device.id)
+            .list_eligible_media_ids(device.id)
             .await
             .expect("list eligible");
         tx.finish().await.expect("finish");
         assert_eq!(sql_ids, expected_eligible_ids);
         assert_eq!(
-            db.count_eligible_photos(device.id)
+            db.count_eligible_media(device.id)
                 .await
                 .expect("count eligible"),
             2

@@ -224,7 +224,7 @@ pub async fn get_me(
     DeviceAuth(device): DeviceAuth,
 ) -> AppResult<Json<MeResponse>> {
     let accounts = state.db.device_accounts(device.id).await?;
-    let item_count = state.db.count_eligible_photos(device.id).await?;
+    let item_count = state.db.count_eligible_media(device.id).await?;
     let accounts = accounts
         .into_iter()
         .map(|a| MeAccount {

@@ -3,9 +3,10 @@
 
 use sqlx::Row;
 
+use crate::db::media::is_slideshow_eligible;
 use crate::db::{Db, now_ms, rollback_tx};
 use crate::error::{AppError, AppResult};
-use crate::providers::MediaKind;
+use crate::providers::ProviderKind;
 use crate::providers::google::parse::{CollectionItem, MediaItem};
 
 use super::{PurgedCacheFile, SyncCursor, SyncGenerationOp, SyncPageCommit, SyncState};
@@ -139,6 +140,13 @@ async fn upsert_media_items(
     // `file_name`, `size_bytes`, and `is_favorite` are intentionally
     // mirrored from providers for future filtering/admin inspection even
     // though current slideshow read queries do not select them.
+    // `accounts.provider` is CHECK-constrained to google/amazon, so an
+    // unparseable value is a broken invariant, not user input.
+    let provider = ProviderKind::parse(account_provider).ok_or_else(|| {
+        AppError::Internal(format!(
+            "unknown provider {account_provider:?} on account {account_id}"
+        ))
+    })?;
     for item in items {
         sqlx::query(
             "INSERT INTO media_items ( \
@@ -184,7 +192,13 @@ async fn upsert_media_items(
         .execute(&mut **tx)
         .await?;
 
-        if item.kind != MediaKind::Photo || item.is_trashed || item.is_archived || item.is_locked {
+        if !is_slideshow_eligible(
+            item.kind,
+            provider,
+            item.is_trashed,
+            item.is_archived,
+            item.is_locked,
+        ) {
             purge_cache_entries_for_key(tx, account_id, &item.media_key, purged_cache_files)
                 .await?;
         }
