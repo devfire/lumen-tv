@@ -13,8 +13,8 @@ use crate::crypto::{MasterKey, SecretText};
 use crate::db::Db;
 use crate::db::accounts::AccountStatus;
 use crate::db::sync::SyncState;
-use crate::error::{AppError, AppResult};
 use crate::model::{MediaKind, ProviderKind};
+use crate::providers::error::{LinkError, SyncError, SyncResult};
 use crate::providers::http::{Jitter, RetryPolicy};
 use crate::providers::{ImageOrigin, MediaRef, OriginError, SizeBucket};
 
@@ -242,7 +242,7 @@ async fn link_amazon_account_verifies_persists_and_rejects_expired_or_redirect()
     )
     .await
     .expect_err("302 must fail");
-    assert!(matches!(err, AppError::NeedsRelink));
+    assert!(matches!(err, LinkError::Rejected));
 }
 
 #[tokio::test]
@@ -379,7 +379,7 @@ async fn search_retries_503_and_image_origin_streams_validates_and_marks_relink(
 }
 
 struct ScriptedAmazonSource {
-    pages: Mutex<HashMap<u64, AppResult<AmazonSearchPage>>>,
+    pages: Mutex<HashMap<u64, SyncResult<AmazonSearchPage>>>,
 }
 
 #[async_trait]
@@ -389,7 +389,7 @@ impl AmazonLibrarySource for ScriptedAmazonSource {
         offset: u64,
         _limit: u64,
         _cancel: &CancellationToken,
-    ) -> AppResult<AmazonSearchPage> {
+    ) -> SyncResult<AmazonSearchPage> {
         self.pages
             .lock()
             .expect("lock")
@@ -445,7 +445,7 @@ async fn sync_resumes_after_failure_writes_amazon_provider_and_sweeps_deleted() 
         }),
     );
     // The second page starts on the first one's last item.
-    map1.insert(199, Err(AppError::Upstream("blip".to_string())));
+    map1.insert(199, Err(SyncError::Upstream("blip".to_string())));
     let src1 = ScriptedAmazonSource {
         pages: Mutex::new(map1),
     };
@@ -453,7 +453,7 @@ async fn sync_resumes_after_failure_writes_amazon_provider_and_sweeps_deleted() 
     let err = sync_amazon_account(&db, &src1, acct.id, &cancel, None)
         .await
         .expect_err("mid-sync failure");
-    assert!(matches!(err, AppError::Upstream(_)));
+    assert!(matches!(err, SyncError::Upstream(_)));
 
     // Cursor persisted at offset 200.
     let cursor = db.load_sync_cursor(acct.id).await.expect("cursor");
@@ -516,7 +516,7 @@ async fn sync_resumes_after_failure_writes_amazon_provider_and_sweeps_deleted() 
     assert_eq!(db.counts().await.expect("counts").media_items, 1);
 }
 
-fn listing_page(total_count: u64, keys: &[&str]) -> AppResult<AmazonSearchPage> {
+fn listing_page(total_count: u64, keys: &[&str]) -> SyncResult<AmazonSearchPage> {
     Ok(AmazonSearchPage {
         total_count,
         raw_count: keys.len(),
@@ -534,7 +534,7 @@ async fn sync_sweeps_only_after_a_whole_unshifted_listing() {
         .expect("upsert")
         .id;
     let cancel = CancellationToken::new();
-    let run = |pages: Vec<(u64, AppResult<AmazonSearchPage>)>| {
+    let run = |pages: Vec<(u64, SyncResult<AmazonSearchPage>)>| {
         let source = ScriptedAmazonSource {
             pages: Mutex::new(pages.into_iter().collect()),
         };
@@ -568,7 +568,7 @@ async fn sync_sweeps_only_after_a_whole_unshifted_listing() {
     ])
     .await
     .expect_err("stalled listing");
-    assert!(matches!(err, AppError::Upstream(_)));
+    assert!(matches!(err, SyncError::Upstream(_)));
     assert_eq!(stored().await, 5);
     let state = db.load_sync_cursor(id).await.expect("state").state;
     assert_eq!(state, SyncState::NeedsResync);
@@ -576,7 +576,7 @@ async fn sync_sweeps_only_after_a_whole_unshifted_listing() {
     // A resumed run has not seen the whole listing itself.
     run(vec![
         (0, listing_page(3, &["A", "B"])),
-        (1, Err(AppError::Upstream("blip".to_string()))),
+        (1, Err(SyncError::Upstream("blip".to_string()))),
     ])
     .await
     .expect_err("interrupted");

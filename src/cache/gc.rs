@@ -5,12 +5,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
+use super::types::MaintenanceError;
 use crate::config::CacheConfig;
 use crate::crypto::is_sha256_hex;
 use crate::db::Db;
+use crate::db::DbResult;
 use crate::db::cache::CacheEntry;
 use crate::db::sync::PurgedCacheFile;
-use crate::error::{AppError, AppResult};
 
 use super::TMP_DIR_NAME;
 use super::inner::InFlightMap;
@@ -71,11 +72,11 @@ pub async fn gc_offline(
     cache_dir: &Path,
     config: &CacheConfig,
     clock: &dyn Clock,
-) -> AppResult<GcReport> {
+) -> Result<GcReport, MaintenanceError> {
     let lock_dir = cache_dir.to_path_buf();
     let lock = tokio::task::spawn_blocking(move || CacheLock::try_exclusive(&lock_dir))
         .await
-        .map_err(|e| AppError::Internal(format!("cache lock task failed: {e}")))??;
+        .map_err(|e| MaintenanceError::Internal(format!("cache lock task failed: {e}")))??;
 
     let empty = HashSet::new();
     let report = gc_impl(GcScope {
@@ -106,7 +107,7 @@ pub(super) struct GcScope<'a> {
     pub(super) orphan_min_age: Option<Duration>,
 }
 
-pub(super) async fn gc_impl(scope: GcScope<'_>) -> AppResult<GcReport> {
+pub(super) async fn gc_impl(scope: GcScope<'_>) -> Result<GcReport, MaintenanceError> {
     let entries = scope.db.list_cache_entries_lru().await?;
     let ineligible_keys = scope.db.list_ineligible_cache_keys().await?;
     gc_with_snapshot(scope, entries, &ineligible_keys).await
@@ -116,7 +117,7 @@ pub(super) async fn gc_with_snapshot(
     scope: GcScope<'_>,
     entries: Vec<CacheEntry>,
     ineligible_keys: &HashSet<String>,
-) -> AppResult<GcReport> {
+) -> Result<GcReport, MaintenanceError> {
     let mut run = GcRun {
         scope,
         report: GcReport::default(),
@@ -167,7 +168,7 @@ impl GcRun<'_> {
         entry: &CacheEntry,
         reason: EvictReason,
         file: Option<&Path>,
-    ) -> AppResult<()> {
+    ) -> DbResult<()> {
         let deleted = self
             .scope
             .db
@@ -200,7 +201,7 @@ impl GcRun<'_> {
     /// (e.g. a refresh replaced the row with a new content-addressed path),
     /// preserve the refreshed row's byte accounting and protect its file from
     /// the orphan pass.
-    async fn account_for_current_entry(&mut self, key: &str) -> AppResult<()> {
+    async fn account_for_current_entry(&mut self, key: &str) -> DbResult<()> {
         if let Some(current) = self.scope.db.get_cache_entry(key).await?
             && let Some(cur_rel) = current.path.as_deref()
             && let Ok(cur_path) = resolve_entry_path(self.scope.cache_dir, cur_rel)
@@ -219,7 +220,7 @@ impl GcRun<'_> {
         &mut self,
         entries: Vec<CacheEntry>,
         ineligible_keys: &HashSet<String>,
-    ) -> AppResult<Vec<Survivor>> {
+    ) -> DbResult<Vec<Survivor>> {
         let config = self.scope.config;
         let now = self.scope.clock.now_ms();
         let max_age_ms = secs_to_ms(config.ttl_secs).saturating_add(secs_to_ms(config.grace_secs));
@@ -270,7 +271,7 @@ impl GcRun<'_> {
     }
 
     /// Pass 2: LRU-evict surviving entries while over `max_bytes`.
-    async fn evict_lru(&mut self, surviving: Vec<Survivor>) -> AppResult<()> {
+    async fn evict_lru(&mut self, surviving: Vec<Survivor>) -> DbResult<()> {
         self.live_paths.reserve(surviving.len());
         for survivor in surviving {
             let Survivor {
@@ -294,12 +295,12 @@ impl GcRun<'_> {
     /// Pass 3: reap orphan committed files (crash between rename & DB insert,
     /// or superseded content-addressed files) and leftover temp files under
     /// `<cache_dir>/.tmp`.
-    async fn reap_orphans(&mut self) -> AppResult<()> {
+    async fn reap_orphans(&mut self) -> Result<(), MaintenanceError> {
         let now = self.scope.clock.now_ms();
         let scan_dir = self.scope.cache_dir.to_path_buf();
         let disk_files = tokio::task::spawn_blocking(move || scan_cache_files(&scan_dir))
             .await
-            .map_err(|e| AppError::Internal(format!("cache gc scan task failed: {e}")))?;
+            .map_err(|e| MaintenanceError::Internal(format!("cache gc scan task failed: {e}")))?;
 
         for candidate in disk_files {
             if self.live_paths.contains(&candidate.path) {

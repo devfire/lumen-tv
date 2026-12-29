@@ -3,8 +3,8 @@
 use crate::crypto::{MasterKey, SecretText, sha256_hex};
 use crate::db::Db;
 use crate::db::accounts::SealedAccount;
-use crate::error::{AppError, AppResult};
 use crate::model::ProviderKind;
+use crate::providers::error::{SyncError, SyncResult};
 use crate::providers::model::SyncReport;
 use crate::providers::sync::lifecycle::sync_lifecycle;
 
@@ -22,7 +22,7 @@ pub struct AccountCredentials {
 pub(in crate::providers::google) fn decode_credentials(
     sealed: &SealedAccount,
     key: &MasterKey,
-) -> AppResult<AccountCredentials> {
+) -> SyncResult<AccountCredentials> {
     let secret_fingerprint = sealed
         .secret_enc
         .as_deref()
@@ -34,12 +34,12 @@ pub(in crate::providers::google) fn decode_credentials(
         .email
         .clone()
         .filter(|e| !e.is_empty())
-        .ok_or_else(|| AppError::Internal("stored account has no email".to_string()))?;
+        .ok_or_else(|| SyncError::Internal("stored account has no email".to_string()))?;
     let android_id = account
         .android_id
         .clone()
         .filter(|id| !id.is_empty())
-        .ok_or_else(|| AppError::Internal("stored account has no android_id".to_string()))?;
+        .ok_or_else(|| SyncError::Internal("stored account has no android_id".to_string()))?;
     Ok(AccountCredentials {
         email,
         master_token,
@@ -56,10 +56,10 @@ pub async fn sync_account_lifecycle<F, Fut>(
     account_id: i64,
     key: &MasterKey,
     run_sync: F,
-) -> AppResult<SyncReport>
+) -> SyncResult<SyncReport>
 where
     F: FnOnce(AccountCredentials) -> Fut,
-    Fut: Future<Output = AppResult<SyncReport>>,
+    Fut: Future<Output = SyncResult<SyncReport>>,
 {
     sync_lifecycle(
         db,

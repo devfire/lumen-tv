@@ -6,7 +6,6 @@ use axum::response::Response;
 
 use crate::db::Db;
 use crate::db::devices::Device;
-use crate::error::AppError;
 use crate::http::AppState;
 
 use super::accounts::{load_account_options, parse_account_selection};
@@ -84,7 +83,7 @@ pub(super) async fn post_device_accounts(
         .set_device_accounts(device_id, &selected_account_ids)
         .await
     {
-        Ok(()) => {
+        Ok(true) => {
             tracing::info!(
                 device_id,
                 account_count = selected_account_ids.len(),
@@ -92,7 +91,7 @@ pub(super) async fn post_device_accounts(
             );
             Ok(redirect_see_other("/?msg=device_accounts_updated"))
         }
-        Err(AppError::NotFound) => Err(DEVICE_NOT_FOUND),
+        Ok(false) => Err(DEVICE_NOT_FOUND),
         Err(err) => Err(WebError::internal(
             "failed updating device accounts via web",
             err,

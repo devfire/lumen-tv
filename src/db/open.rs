@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
-use crate::error::{AppError, AppResult};
+use crate::db::error::{DbError, DbResult};
 
 use super::Db;
 
@@ -35,14 +35,14 @@ fn read_write_options(path: &Path) -> SqliteConnectOptions {
         .journal_mode(SqliteJournalMode::Wal)
 }
 
-async fn require_existing(path: &Path) -> AppResult<()> {
+async fn require_existing(path: &Path) -> DbResult<()> {
     match tokio::fs::metadata(path).await {
         Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(AppError::config(format!(
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(DbError::Config(format!(
             "database not found at {} (run `lumen init` first)",
             path.display()
         ))),
-        Err(err) => Err(AppError::Io(err)),
+        Err(err) => Err(DbError::Io(err)),
     }
 }
 
@@ -51,7 +51,7 @@ async fn require_existing(path: &Path) -> AppResult<()> {
 async fn connect(
     writer: SqliteConnectOptions,
     reader: Option<SqliteConnectOptions>,
-) -> AppResult<Db> {
+) -> DbResult<Db> {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(writer)
@@ -77,7 +77,7 @@ async fn connect(
 
 impl Db {
     /// Open the database read-write, creating it and its parent directories.
-    pub async fn open(path: &Path) -> AppResult<Self> {
+    pub async fn open(path: &Path) -> DbResult<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -89,7 +89,7 @@ impl Db {
 
     /// Open an existing SQLite database in read-write mode without creating
     /// parent directories or a missing database file.
-    pub async fn open_existing(path: &Path) -> AppResult<Self> {
+    pub async fn open_existing(path: &Path) -> DbResult<Self> {
         require_existing(path).await?;
         let writer = read_write_options(path).create_if_missing(false);
         connect(writer, Some(read_only_options(path))).await
@@ -98,13 +98,13 @@ impl Db {
     /// Open an existing SQLite database in read-only mode without creating
     /// parent directories, creating a missing database file, or changing the
     /// journal mode.
-    pub async fn open_read_only(path: &Path) -> AppResult<Self> {
+    pub async fn open_read_only(path: &Path) -> DbResult<Self> {
         require_existing(path).await?;
         connect(read_only_options(path), None).await
     }
 
     /// In-memory database for tests.
-    pub async fn open_in_memory() -> AppResult<Self> {
+    pub async fn open_in_memory() -> DbResult<Self> {
         connect(base_options().in_memory(true), None).await
     }
 }

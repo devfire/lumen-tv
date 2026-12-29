@@ -9,9 +9,19 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::crypto::SecretText;
-use crate::error::AppError;
+
+/// The configuration file or environment cannot be used.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("configuration error: {0}")]
+    Invalid(String),
+
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
 
 pub const DEFAULT_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
 /// Default `sync.interval_secs`: the periodic resync interval.
@@ -155,34 +165,34 @@ impl Config {
     /// Load configuration from the TOML file alone without applying environment
     /// overrides. Returns `Ok(None)` only when the file does not exist
     /// (`ErrorKind::NotFound`); permission and other I/O errors are returned.
-    pub fn load_file(config_path: &Path) -> Result<Option<Self>, AppError> {
+    pub fn load_file(config_path: &Path) -> Result<Option<Self>, ConfigError> {
         match std::fs::read_to_string(config_path) {
             Ok(raw) => {
                 let cfg: Self = toml::from_str(&raw)
-                    .map_err(|e| AppError::config(format!("{}: {e}", config_path.display())))?;
+                    .map_err(|e| ConfigError::Invalid(format!("{}: {e}", config_path.display())))?;
                 cfg.validate()?;
                 Ok(Some(cfg))
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(AppError::Io(err)),
+            Err(err) => Err(ConfigError::Io(err)),
         }
     }
 
     /// Apply environment variable overrides and validate the configuration.
-    pub fn apply_env_and_validate(mut self) -> Result<Self, AppError> {
+    pub fn apply_env_and_validate(mut self) -> Result<Self, ConfigError> {
         self.apply_env()?;
         self.validate()?;
         Ok(self)
     }
 
     /// Load configuration: defaults <- TOML file (if present) <- env overlay.
-    pub fn load(config_path: &Path) -> Result<Self, AppError> {
+    pub fn load(config_path: &Path) -> Result<Self, ConfigError> {
         Self::load_file(config_path)?
             .unwrap_or_default()
             .apply_env_and_validate()
     }
 
-    fn apply_env(&mut self) -> Result<(), AppError> {
+    fn apply_env(&mut self) -> Result<(), ConfigError> {
         if let Ok(v) = env::var("LUMEN_DATA_DIR")
             && !v.trim().is_empty()
         {
@@ -193,7 +203,7 @@ impl Config {
         {
             self.server.bind = v
                 .parse()
-                .map_err(|e| AppError::config(format!("LUMEN_BIND: {e}")))?;
+                .map_err(|e| ConfigError::Invalid(format!("LUMEN_BIND: {e}")))?;
         }
         if let Ok(v) = env::var("LUMEN_SECRET_KEY")
             && !v.trim().is_empty()
@@ -208,26 +218,34 @@ impl Config {
         Ok(())
     }
 
-    fn validate(&self) -> Result<(), AppError> {
+    fn validate(&self) -> Result<(), ConfigError> {
         if self.server.bind.port() == 0 {
-            return Err(AppError::config("server.bind port must not be 0"));
+            return Err(ConfigError::Invalid(
+                "server.bind port must not be 0".to_string(),
+            ));
         }
         if self.server.shutdown_drain_secs == 0 {
-            return Err(AppError::config("server.shutdown_drain_secs must be > 0"));
+            return Err(ConfigError::Invalid(
+                "server.shutdown_drain_secs must be > 0".to_string(),
+            ));
         }
         if self.cache.ttl_secs == 0 {
-            return Err(AppError::config("cache.ttl_secs must be > 0"));
+            return Err(ConfigError::Invalid(
+                "cache.ttl_secs must be > 0".to_string(),
+            ));
         }
         if self.cache.max_bytes == 0 {
-            return Err(AppError::config("cache.max_bytes must be > 0"));
+            return Err(ConfigError::Invalid(
+                "cache.max_bytes must be > 0".to_string(),
+            ));
         }
         if self.cache.max_object_bytes == 0 || self.cache.max_object_bytes > self.cache.max_bytes {
-            return Err(AppError::config(
-                "cache.max_object_bytes must be > 0 and <= cache.max_bytes",
+            return Err(ConfigError::Invalid(
+                "cache.max_object_bytes must be > 0 and <= cache.max_bytes".to_string(),
             ));
         }
         if self.sync.interval_secs < MIN_SYNC_INTERVAL_SECS {
-            return Err(AppError::config(format!(
+            return Err(ConfigError::Invalid(format!(
                 "sync.interval_secs must be >= {MIN_SYNC_INTERVAL_SECS}"
             )));
         }
@@ -235,8 +253,9 @@ impl Config {
     }
 
     /// Serialise the non-secret configuration for `lumen init`.
-    pub fn to_toml(&self) -> Result<String, AppError> {
-        toml::to_string_pretty(self).map_err(|e| AppError::config(format!("serialise config: {e}")))
+    pub fn to_toml(&self) -> Result<String, ConfigError> {
+        toml::to_string_pretty(self)
+            .map_err(|e| ConfigError::Invalid(format!("serialise config: {e}")))
     }
 }
 
@@ -292,8 +311,8 @@ mod tests {
         // falling back to defaults.
         let err = Config::load_file(dir.path()).expect_err("directory must fail");
         assert!(
-            matches!(err, AppError::Io(_)),
-            "expected AppError::Io, got {err:?}"
+            matches!(err, ConfigError::Io(_)),
+            "expected ConfigError::Io, got {err:?}"
         );
 
         #[cfg(unix)]
@@ -312,7 +331,7 @@ mod tests {
                 assert!(
                     matches!(
                         err,
-                        AppError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied
+                        ConfigError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied
                     ),
                     "expected PermissionDenied Io error, got {err:?}"
                 );

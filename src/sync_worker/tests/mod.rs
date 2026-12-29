@@ -15,7 +15,7 @@ use crate::cache::PassThroughCache;
 use crate::crypto::{MasterKey, SecretText};
 use crate::db::Db;
 use crate::db::accounts::AccountStatus;
-use crate::error::{AppError, AppResult};
+use crate::providers::error::SyncResult;
 use crate::providers::model::SyncReport;
 
 mod dispatch;
@@ -67,7 +67,7 @@ impl AccountSyncer for GatedSyncer {
         &self,
         _account_id: i64,
         cancel: CancellationToken,
-    ) -> AppResult<SyncReport> {
+    ) -> SyncResult<SyncReport> {
         let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -115,7 +115,7 @@ impl AccountSyncer for CountingSyncer {
         &self,
         account_id: i64,
         _cancel: CancellationToken,
-    ) -> AppResult<SyncReport> {
+    ) -> SyncResult<SyncReport> {
         self.calls.lock().expect("lock").push(account_id);
         // notify_one (not notify_waiters): stores a permit when no waiter is
         // polled yet, so a dispatch landing during tokio::time::advance()
@@ -144,7 +144,7 @@ impl AccountSyncer for HangingSyncer {
         &self,
         _account_id: i64,
         _cancel: CancellationToken,
-    ) -> AppResult<SyncReport> {
+    ) -> SyncResult<SyncReport> {
         self.started.notify_waiters();
         std::future::pending::<()>().await;
         Ok(SyncReport::default())
@@ -160,7 +160,7 @@ impl AccountSyncer for PanickingSyncer {
         &self,
         _account_id: i64,
         _cancel: CancellationToken,
-    ) -> AppResult<SyncReport> {
+    ) -> SyncResult<SyncReport> {
         panic!("intentional syncer panic for JoinError test");
     }
 }
@@ -204,7 +204,7 @@ impl AccountSyncer for BatchGatedSyncer {
         &self,
         account_id: i64,
         cancel: CancellationToken,
-    ) -> AppResult<SyncReport> {
+    ) -> SyncResult<SyncReport> {
         let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
         self.started.notify_waiters();
@@ -232,7 +232,7 @@ impl AccountSyncer for StatusHangingSyncer {
         &self,
         account_id: i64,
         _cancel: CancellationToken,
-    ) -> AppResult<SyncReport> {
+    ) -> SyncResult<SyncReport> {
         self.db
             .set_account_status(account_id, AccountStatus::Syncing)
             .await?;

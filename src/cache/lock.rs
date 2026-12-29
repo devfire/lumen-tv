@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::Path;
 
-use crate::error::{AppError, AppResult};
+use super::types::MaintenanceError;
 
 pub(super) const CACHE_LOCK_FILE_NAME: &str = ".lumen-cache.lock";
 
@@ -24,8 +24,8 @@ pub struct CacheLock {
 impl CacheLock {
     /// Acquire a non-blocking exclusive lock on `cache_dir` (used by `lumen serve`,
     /// live `PassThroughCache` instances, and offline `lumen cache gc`). Fails with
-    /// [`AppError::CacheLocked`] if another server or offline GC holds the lock.
-    pub fn try_exclusive(cache_dir: &Path) -> AppResult<Self> {
+    /// [`MaintenanceError::Locked`] if another server or offline GC holds the lock.
+    pub fn try_exclusive(cache_dir: &Path) -> Result<Self, MaintenanceError> {
         std::fs::create_dir_all(cache_dir)?;
         let lock_path = cache_dir.join(CACHE_LOCK_FILE_NAME);
         let file = OpenOptions::new()
@@ -37,7 +37,7 @@ impl CacheLock {
 
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: Some(file) }),
-            Err(TryLockError::WouldBlock) => Err(AppError::CacheLocked),
+            Err(TryLockError::WouldBlock) => Err(MaintenanceError::Locked),
             Err(TryLockError::Error(err)) if err.kind() == io::ErrorKind::Unsupported => {
                 tracing::warn!(
                     path = %lock_path.display(),
@@ -46,7 +46,7 @@ impl CacheLock {
                 );
                 Ok(Self { _file: None })
             }
-            Err(TryLockError::Error(err)) => Err(AppError::Io(err)),
+            Err(TryLockError::Error(err)) => Err(MaintenanceError::Io(err)),
         }
     }
 }

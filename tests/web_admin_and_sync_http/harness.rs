@@ -15,9 +15,9 @@ use lumen_tv::config::CacheConfig;
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::Db;
 use lumen_tv::db::accounts::Account;
-use lumen_tv::error::{AppError, AppResult};
 use lumen_tv::http::web::{AccountLinker, AdminAuth};
 use lumen_tv::http::{AppState, AppStateBuilder, router};
+use lumen_tv::providers::error::{LinkError, SyncResult};
 use lumen_tv::providers::model::SyncReport;
 use lumen_tv::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
 use lumen_tv::sync_worker::AccountSyncer;
@@ -73,10 +73,10 @@ impl FakeLinker {
 
 #[async_trait]
 impl AccountLinker for FakeLinker {
-    async fn link_google(&self, oauth_token: &SecretText) -> AppResult<Account> {
+    async fn link_google(&self, oauth_token: &SecretText) -> Result<Account, LinkError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if let Some(msg) = self.fail_with.lock().unwrap().clone() {
-            return Err(AppError::Upstream(msg));
+            return Err(LinkError::Upstream(msg));
         }
         self.db
             .upsert_google_account(
@@ -86,6 +86,7 @@ impl AccountLinker for FakeLinker {
                 "android-web-1",
             )
             .await
+            .map_err(Into::into)
     }
 
     async fn link_amazon(
@@ -93,14 +94,15 @@ impl AccountLinker for FakeLinker {
         email: &str,
         cookies: &SecretText,
         _tld: Option<&str>,
-    ) -> AppResult<Account> {
+    ) -> Result<Account, LinkError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if let Some(msg) = self.fail_with.lock().unwrap().clone() {
-            return Err(AppError::Upstream(msg));
+            return Err(LinkError::Upstream(msg));
         }
         self.db
             .upsert_amazon_account(&self.key, email, cookies)
             .await
+            .map_err(Into::into)
     }
 }
 
@@ -141,7 +143,7 @@ impl AccountSyncer for RecordingSyncer {
         &self,
         account_id: i64,
         cancel: CancellationToken,
-    ) -> AppResult<SyncReport> {
+    ) -> SyncResult<SyncReport> {
         self.calls.lock().unwrap().push(account_id);
         self.started.notify_waiters();
         if let Some(gate) = &self.gate {

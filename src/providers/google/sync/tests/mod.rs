@@ -8,9 +8,9 @@ use crate::crypto::{MasterKey, SecretText};
 use crate::db::Db;
 use crate::db::accounts::AccountStatus;
 use crate::db::sync::{SyncCursor, SyncGenerationOp, SyncState};
-use crate::error::{AppError, AppResult};
 use crate::model::MediaKind;
 use crate::model::{LibraryPage, MediaItem};
+use crate::providers::error::{SyncError, SyncResult};
 use crate::providers::model::SyncReport;
 
 use super::{LibrarySource, sync_account_with_cache_purge};
@@ -24,7 +24,7 @@ async fn sync_account(
     db: &Db,
     source: &dyn LibrarySource,
     account_id: i64,
-) -> AppResult<SyncReport> {
+) -> SyncResult<SyncReport> {
     sync_account_with_cancel(db, source, account_id, &CancellationToken::new()).await
 }
 
@@ -33,32 +33,32 @@ async fn sync_account_with_cancel(
     source: &dyn LibrarySource,
     account_id: i64,
     cancel: &CancellationToken,
-) -> AppResult<SyncReport> {
+) -> SyncResult<SyncReport> {
     sync_account_with_cache_purge(db, source, account_id, cancel, None).await
 }
 
 #[derive(Default)]
 pub(super) struct FakeSource {
-    pub(super) states: Mutex<VecDeque<AppResult<LibraryPage>>>,
-    pub(super) inits: Mutex<VecDeque<AppResult<LibraryPage>>>,
-    pub(super) pages: Mutex<VecDeque<AppResult<LibraryPage>>>,
+    pub(super) states: Mutex<VecDeque<SyncResult<LibraryPage>>>,
+    pub(super) inits: Mutex<VecDeque<SyncResult<LibraryPage>>>,
+    pub(super) pages: Mutex<VecDeque<SyncResult<LibraryPage>>>,
     pub(super) state_calls: Mutex<Vec<String>>,
     pub(super) page_calls: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeSource {
-    fn take(queue: &Mutex<VecDeque<AppResult<LibraryPage>>>) -> AppResult<LibraryPage> {
+    fn take(queue: &Mutex<VecDeque<SyncResult<LibraryPage>>>) -> SyncResult<LibraryPage> {
         queue
             .lock()
             .expect("lock")
             .pop_front()
-            .unwrap_or_else(|| Err(AppError::Upstream("fake: unexpected call".to_string())))
+            .unwrap_or_else(|| Err(SyncError::Upstream("fake: unexpected call".to_string())))
     }
 }
 
 #[async_trait]
 impl LibrarySource for FakeSource {
-    async fn state(&self, sync: &str, _cancel: &CancellationToken) -> AppResult<LibraryPage> {
+    async fn state(&self, sync: &str, _cancel: &CancellationToken) -> SyncResult<LibraryPage> {
         self.state_calls.lock().expect("l").push(sync.to_string());
         Self::take(&self.states)
     }
@@ -67,7 +67,7 @@ impl LibrarySource for FakeSource {
         &self,
         _resume: &str,
         _cancel: &CancellationToken,
-    ) -> AppResult<LibraryPage> {
+    ) -> SyncResult<LibraryPage> {
         Self::take(&self.inits)
     }
 
@@ -76,7 +76,7 @@ impl LibrarySource for FakeSource {
         resume: &str,
         sync: &str,
         _cancel: &CancellationToken,
-    ) -> AppResult<LibraryPage> {
+    ) -> SyncResult<LibraryPage> {
         self.page_calls
             .lock()
             .expect("l")

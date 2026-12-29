@@ -14,11 +14,11 @@ use std::sync::Arc;
 pub(crate) use cache::SlideshowCache;
 use cache::SlideshowScope;
 
+use crate::db::DbResult;
 use crate::db::albums::{AlbumRecord, AlbumSummary};
 use crate::db::devices::Device;
 use crate::db::media::MediaRecord;
 use crate::db::{Db, ReadTx};
-use crate::error::AppResult;
 
 /// Server-side upper bound on `GET /v1/slideshow/peek?n=...`.
 pub const MAX_PEEK: usize = 8;
@@ -119,7 +119,7 @@ async fn ordered_eligible_ids(
     tx: &mut ReadTx<'_>,
     device: &Device,
     album: Option<&AlbumRecord>,
-) -> AppResult<Arc<[i64]>> {
+) -> DbResult<Arc<[i64]>> {
     let generation = tx.library_generation().await?;
     let scope = match album {
         Some(album) => SlideshowScope::Album {
@@ -154,7 +154,7 @@ async fn ordered_eligible_ids(
 
 /// Count of eligible deduplicated media visible to `device_id`, answered from
 /// the cached slideshow order when that is current.
-pub async fn eligible_count(db: &Db, cache: &SlideshowCache, device_id: i64) -> AppResult<u64> {
+pub async fn eligible_count(db: &Db, cache: &SlideshowCache, device_id: i64) -> DbResult<u64> {
     let generation = db.library_generation().await?;
     match cache.library_len(device_id, generation) {
         Some(len) => Ok(u64::try_from(len).unwrap_or(u64::MAX)),
@@ -169,7 +169,7 @@ pub async fn list_albums(
     db: &Db,
     cache: &SlideshowCache,
     device_id: i64,
-) -> AppResult<Vec<AlbumSummary>> {
+) -> DbResult<Vec<AlbumSummary>> {
     let fast_gen = db.library_generation().await?;
     if let Some(cached) = cache.albums(device_id, fast_gen) {
         return Ok(cached.to_vec());
@@ -202,7 +202,7 @@ pub async fn next_slide(
     position: Option<u64>,
     prefetch_count: usize,
     album: Option<&AlbumRecord>,
-) -> AppResult<Option<NextSlide>> {
+) -> DbResult<Option<NextSlide>> {
     // Pin a single read transaction snapshot across the generation check /
     // id scan and the item lookup so a concurrent sync commit cannot delete or
     // trash `cur_id` between queries and cause a spurious 404.
@@ -261,7 +261,7 @@ pub async fn prev_slide(
     device: &Device,
     position: Option<u64>,
     album: Option<&AlbumRecord>,
-) -> AppResult<Option<(SlideEntry, u64)>> {
+) -> DbResult<Option<(SlideEntry, u64)>> {
     let mut tx = db.begin_read().await?;
     let ordered = ordered_eligible_ids(cache, &mut tx, device, album).await?;
     let count = ordered.len();
@@ -302,7 +302,7 @@ pub async fn peek_slides(
     position: Option<u64>,
     n: usize,
     album: Option<&AlbumRecord>,
-) -> AppResult<(Vec<SlideEntry>, u64)> {
+) -> DbResult<(Vec<SlideEntry>, u64)> {
     let mut tx = db.begin_read().await?;
     let ordered = ordered_eligible_ids(cache, &mut tx, device, album).await?;
     let count = ordered.len();

@@ -2,13 +2,13 @@
 
 use std::path::Path;
 
+use super::CliResult;
 use lumen_tv::config::Config;
 use lumen_tv::crypto::MasterKey;
 use lumen_tv::db::Db;
 use lumen_tv::db::accounts::AccountStatus;
-use lumen_tv::error::AppError;
 
-pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
+pub(super) async fn run(config_path: &Path) -> CliResult {
     let cfg = Config::load(config_path)?;
     // Doctor is strictly read-only and fails closed if the key or DB is absent.
     let key = MasterKey::load(cfg.secret_key(), &cfg.secret_key_path())?;
@@ -19,7 +19,7 @@ pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
         let counts = db.counts().await?;
         let verified_credentials = db.verify_account_credentials(&key).await?;
         let account_rows = db.list_account_dashboard().await?;
-        Ok::<_, AppError>((migrations, counts, verified_credentials, account_rows))
+        CliResult::Ok((migrations, counts, verified_credentials, account_rows))
     }
     .await;
     db.close().await;

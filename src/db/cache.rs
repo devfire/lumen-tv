@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use sqlx::Row;
 
-use crate::error::{AppError, AppResult};
+use crate::db::error::{DbError, DbResult};
 
 use super::Db;
 use super::media::slideshow_eligible_sql;
@@ -30,12 +30,12 @@ impl NegativeKind {
         }
     }
 
-    pub fn parse(raw: &str) -> AppResult<Self> {
+    pub fn parse(raw: &str) -> DbResult<Self> {
         match raw {
             "not_found" => Ok(Self::NotFound),
             "too_large" => Ok(Self::TooLarge),
             "invalid_content_type" => Ok(Self::InvalidContentType),
-            other => Err(AppError::Internal(format!(
+            other => Err(DbError::Internal(format!(
                 "invalid cache_entries.negative_kind: {other:?}"
             ))),
         }
@@ -64,7 +64,7 @@ pub struct CacheSummary {
     pub total_bytes: i64,
 }
 
-fn cache_entry_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<CacheEntry> {
+fn cache_entry_from_row(row: &sqlx::sqlite::SqliteRow) -> DbResult<CacheEntry> {
     let raw_neg: Option<String> = row.try_get("negative_kind")?;
     let negative_kind = raw_neg.as_deref().map(NegativeKind::parse).transpose()?;
     Ok(CacheEntry {
@@ -82,7 +82,7 @@ fn cache_entry_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<CacheEntry> 
 }
 
 impl Db {
-    pub async fn get_cache_entry(&self, key: &str) -> AppResult<Option<CacheEntry>> {
+    pub async fn get_cache_entry(&self, key: &str) -> DbResult<Option<CacheEntry>> {
         let row = sqlx::query(
             "SELECT key, account_id, provider_key, path, bytes, content_type, etag, \
                     negative_kind, fetched_at, last_access \
@@ -95,7 +95,7 @@ impl Db {
     }
 
     /// Insert or replace a positive entry after its file is committed.
-    pub async fn upsert_cache_entry(&self, entry: &CacheEntry) -> AppResult<()> {
+    pub async fn upsert_cache_entry(&self, entry: &CacheEntry) -> DbResult<()> {
         sqlx::query(
             "INSERT INTO cache_entries \
              (key, account_id, provider_key, path, bytes, content_type, etag, \
@@ -130,7 +130,7 @@ impl Db {
         provider_key: Option<&str>,
         kind: NegativeKind,
         now_ms: i64,
-    ) -> AppResult<()> {
+    ) -> DbResult<()> {
         sqlx::query(
             "INSERT INTO cache_entries \
              (key, account_id, provider_key, path, bytes, content_type, etag, \
@@ -153,7 +153,7 @@ impl Db {
         Ok(())
     }
 
-    pub async fn touch_cache_entry(&self, key: &str, now_ms: i64) -> AppResult<()> {
+    pub async fn touch_cache_entry(&self, key: &str, now_ms: i64) -> DbResult<()> {
         sqlx::query("UPDATE cache_entries SET last_access = ? WHERE key = ?")
             .bind(now_ms)
             .bind(key)
@@ -172,7 +172,7 @@ impl Db {
         fetched_at: i64,
         last_access: i64,
         path: Option<&str>,
-    ) -> AppResult<bool> {
+    ) -> DbResult<bool> {
         let res = sqlx::query(
             "DELETE FROM cache_entries \
              WHERE key = ? AND fetched_at = ? AND last_access = ? AND path IS ?",
@@ -187,7 +187,7 @@ impl Db {
     }
 
     /// All entries, least-recently-accessed first (eviction order).
-    pub async fn list_cache_entries_lru(&self) -> AppResult<Vec<CacheEntry>> {
+    pub async fn list_cache_entries_lru(&self) -> DbResult<Vec<CacheEntry>> {
         let rows = sqlx::query(
             "SELECT key, account_id, provider_key, path, bytes, content_type, etag, \
                     negative_kind, fetched_at, last_access \
@@ -203,7 +203,7 @@ impl Db {
     /// archived, locked, or a kind/provider that cannot be served).
     /// Used as defense-in-depth by GC to evict any cached files that raced an
     /// in-flight download or pre-dated sync-time purging.
-    pub async fn list_ineligible_cache_keys(&self) -> AppResult<HashSet<String>> {
+    pub async fn list_ineligible_cache_keys(&self) -> DbResult<HashSet<String>> {
         let rows = sqlx::query(concat!(
             "SELECT c.key \
              FROM cache_entries c \
@@ -225,7 +225,7 @@ impl Db {
     }
 
     /// Aggregate entry counts and total disk bytes for the admin status page.
-    pub async fn cache_summary(&self) -> AppResult<CacheSummary> {
+    pub async fn cache_summary(&self) -> DbResult<CacheSummary> {
         let row = sqlx::query(
             "SELECT \
                  COALESCE(SUM(CASE WHEN path IS NOT NULL THEN 1 ELSE 0 END), 0) AS positive_entries, \
@@ -246,7 +246,6 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::AppError;
 
     #[tokio::test]
     async fn cache_entry_decode_type_mismatch_returns_db_error_instead_of_panicking() {
@@ -265,14 +264,14 @@ mod tests {
         let get_err = db
             .get_cache_entry("bad-row")
             .await
-            .expect_err("type mismatch must return AppError::Db instead of panicking");
-        assert!(matches!(get_err, AppError::Db(_)), "got {get_err:?}");
+            .expect_err("type mismatch must return DbError::Sql instead of panicking");
+        assert!(matches!(get_err, DbError::Sql(_)), "got {get_err:?}");
 
         let list_err = db
             .list_cache_entries_lru()
             .await
-            .expect_err("list type mismatch must return AppError::Db instead of panicking");
-        assert!(matches!(list_err, AppError::Db(_)), "got {list_err:?}");
+            .expect_err("list type mismatch must return DbError::Sql instead of panicking");
+        assert!(matches!(list_err, DbError::Sql(_)), "got {list_err:?}");
     }
 
     #[tokio::test]

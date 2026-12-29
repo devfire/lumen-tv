@@ -17,9 +17,9 @@ use tokio_util::sync::CancellationToken;
 use crate::crypto::MasterKey;
 use crate::db::Db;
 use crate::db::sync::{SyncGenerationOp, SyncState};
-use crate::error::{AppError, AppResult};
 use crate::model::LibraryPage;
 use crate::model::ProviderKind;
+use crate::providers::error::{SyncError, SyncResult};
 use crate::providers::model::{CachePurgeTarget, SyncReport};
 use crate::providers::sync::lifecycle::sync_lifecycle;
 use crate::providers::sync::{SyncRun, next_generation};
@@ -45,7 +45,7 @@ pub trait AmazonLibrarySource: Send + Sync {
         offset: u64,
         limit: u64,
         cancel: &CancellationToken,
-    ) -> AppResult<AmazonSearchPage>;
+    ) -> SyncResult<AmazonSearchPage>;
 
     /// Delay to wait between consecutive pages (defaults to zero for fakes).
     fn page_delay(&self) -> Duration {
@@ -78,7 +78,7 @@ impl AmazonLibrarySource for AmazonLibrary<'_> {
         offset: u64,
         limit: u64,
         cancel: &CancellationToken,
-    ) -> AppResult<AmazonSearchPage> {
+    ) -> SyncResult<AmazonSearchPage> {
         self.api
             .search_photos(self.cookies, offset, limit, cancel)
             .await
@@ -154,7 +154,7 @@ pub async fn sync_amazon_account(
     account_id: i64,
     cancel: &CancellationToken,
     cache_purge: Option<CachePurgeTarget>,
-) -> AppResult<SyncReport> {
+) -> SyncResult<SyncReport> {
     let mut run = SyncRun::start(db, account_id, cache_purge).await?;
     let result = page_listing(&mut run, source, cancel).await;
     run.finish(result).await
@@ -164,7 +164,7 @@ async fn page_listing(
     run: &mut SyncRun<'_>,
     source: &dyn AmazonLibrarySource,
     cancel: &CancellationToken,
-) -> AppResult<()> {
+) -> SyncResult<()> {
     let account_id = run.account_id;
     let current_generation = run.cursor.sync_generation;
     let (offset, generation) = match &run.cursor.state {
@@ -180,7 +180,7 @@ async fn page_listing(
     let mut walk = ListingWalk::new(offset);
     loop {
         if cancel.is_cancelled() {
-            return Err(AppError::Cancelled);
+            return Err(SyncError::Cancelled);
         }
         if run.report.pages >= MAX_PAGES_PER_RUN {
             run.report.state = "initializing".to_string();
@@ -198,7 +198,7 @@ async fn page_listing(
                     .mark_needs_resync_if_cursor(account_id, &run.cursor, None)
                     .await?;
             }
-            return Err(AppError::Upstream(format!(
+            return Err(SyncError::Upstream(format!(
                 "Amazon search returned no further items at offset {} of {}",
                 walk.offset, page.total_count
             )));
@@ -249,7 +249,7 @@ async fn page_listing(
         if !delay.is_zero() {
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => return Err(AppError::Cancelled),
+                () = cancel.cancelled() => return Err(SyncError::Cancelled),
                 () = tokio::time::sleep(delay) => {}
             }
         }
@@ -263,16 +263,20 @@ pub async fn sync_amazon_lifecycle<F, Fut>(
     account_id: i64,
     key: &MasterKey,
     run_sync: F,
-) -> AppResult<SyncReport>
+) -> SyncResult<SyncReport>
 where
     F: FnOnce(AmazonCookies) -> Fut,
-    Fut: Future<Output = AppResult<SyncReport>>,
+    Fut: Future<Output = SyncResult<SyncReport>>,
 {
     sync_lifecycle(
         db,
         account_id,
         ProviderKind::Amazon,
-        |account| AmazonCookies::from_storage_secret(&account.master_token(key)?),
+        |account| {
+            Ok(AmazonCookies::from_storage_secret(
+                &account.master_token(key)?,
+            )?)
+        },
         run_sync,
     )
     .await

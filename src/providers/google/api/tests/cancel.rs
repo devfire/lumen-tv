@@ -6,8 +6,8 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-use crate::error::AppError;
 use crate::providers::OriginError;
+use crate::providers::error::SyncError;
 
 use super::super::library_retry_policy;
 use super::{minimal_library_page_bytes, mount_bearer, setup_api};
@@ -61,7 +61,7 @@ async fn post_library_cancels_during_retry_after_sleep() {
         .library_state(&auth, "", &cancel)
         .await
         .expect_err("must return Cancelled during Retry-After sleep");
-    assert!(matches!(err, AppError::Cancelled), "unexpected: {err:?}");
+    assert!(matches!(err, SyncError::Cancelled), "unexpected: {err:?}");
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "cancellation took too long: {:?}",
@@ -110,7 +110,7 @@ async fn post_library_cancels_in_flight_slow_request() {
         .library_state(&auth, "", &cancel)
         .await
         .expect_err("must cancel slow in-flight library RPC");
-    assert!(matches!(err, AppError::Cancelled), "unexpected: {err:?}");
+    assert!(matches!(err, SyncError::Cancelled), "unexpected: {err:?}");
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "cancellation took too long: {:?}",

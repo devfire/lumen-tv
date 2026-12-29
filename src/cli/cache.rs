@@ -2,19 +2,19 @@
 
 use std::path::Path;
 
+use super::CliResult;
 use lumen_tv::cache::{SystemClock, gc_offline};
-use lumen_tv::error::AppError;
 
 use super::args::CacheCommand;
 use super::shared::with_db;
 
-pub(super) async fn run(action: CacheCommand, config_path: &Path) -> Result<(), AppError> {
+pub(super) async fn run(action: CacheCommand, config_path: &Path) -> CliResult {
     match action {
         CacheCommand::Gc => gc(config_path).await,
     }
 }
 
-async fn gc(config_path: &Path) -> Result<(), AppError> {
+async fn gc(config_path: &Path) -> CliResult {
     with_db(
         config_path,
         async |cfg, db| {

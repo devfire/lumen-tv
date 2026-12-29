@@ -1,10 +1,11 @@
 //! Device-code pairing persistence (`start_pairing`, `approve_pairing`, `poll_pairing`).
 
 use sqlx::Row;
+use thiserror::Error;
 
-use crate::crypto::{is_sha256_hex, random_token, sha256_hex};
+use crate::crypto::{CryptoError, is_sha256_hex, random_token, sha256_hex};
+use crate::db::error::DbError;
 use crate::db::{Db, rollback_tx};
-use crate::error::{AppError, AppResult};
 
 use super::{
     Device, PAIRING_MAX_ACTIVE, PAIRING_MAX_ATTEMPTS, PAIRING_POLL_INTERVAL_SECS, PollOutcome,
@@ -12,14 +13,52 @@ use super::{
     normalize_user_code, sanitize_device_name,
 };
 
+/// Why a device-code pairing step was refused.
+#[derive(Debug, Error)]
+pub enum PairingError {
+    #[error("not found")]
+    NotFound,
+
+    #[error("pairing code has expired")]
+    Expired,
+
+    #[error("pairing code locked after too many attempts")]
+    Locked,
+
+    #[error("pairing code has already been approved")]
+    AlreadyApproved,
+
+    #[error("too many requests; slow down")]
+    RateLimited { retry_after_secs: u64 },
+
+    #[error(transparent)]
+    Db(#[from] DbError),
+}
+
+impl From<sqlx::Error> for PairingError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Db(err.into())
+    }
+}
+
+impl From<CryptoError> for PairingError {
+    fn from(err: CryptoError) -> Self {
+        Self::Db(err.into())
+    }
+}
+
 impl Db {
     /// Start a new device-code pairing, purging expired rows and enforcing
     /// [`PAIRING_MAX_ACTIVE`]. Only SHA-256 hashes of both codes are stored.
-    pub async fn start_pairing(&self, now_ms: i64, ttl_ms: i64) -> AppResult<StartedPairing> {
+    pub async fn start_pairing(
+        &self,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<StartedPairing, PairingError> {
         let device_code_raw = random_token(32)?;
         let user_code = generate_user_code()?;
         let normalized_user = normalize_user_code(&user_code)
-            .ok_or(AppError::Crypto("generated invalid user code"))?;
+            .ok_or(CryptoError::Failed("generated invalid user code"))?;
         let device_code_hash = sha256_hex(device_code_raw.expose().as_bytes());
         let user_code_hash = sha256_hex(normalized_user.as_bytes());
         let expires_at = now_ms.saturating_add(ttl_ms);
@@ -47,7 +86,7 @@ impl Db {
             .await?;
         if active >= PAIRING_MAX_ACTIVE {
             tx.commit().await?;
-            return Err(AppError::RateLimited {
+            return Err(PairingError::RateLimited {
                 retry_after_secs: PAIRING_POLL_INTERVAL_SECS,
             });
         }
@@ -83,7 +122,7 @@ impl Db {
         device_name: &str,
         account_ids: &[i64],
         now_ms: i64,
-    ) -> AppResult<Device> {
+    ) -> Result<Device, PairingError> {
         let normalized = normalize_user_code(user_code);
         let mut tx = self.begin_immediate().await?;
 
@@ -112,7 +151,7 @@ impl Db {
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
-            return Err(AppError::NotFound);
+            return Err(PairingError::NotFound);
         };
 
         let device_code_hash: String = row.try_get("device_code_hash")?;
@@ -122,15 +161,15 @@ impl Db {
 
         if approved_device_id.is_some() {
             rollback_tx(tx).await;
-            return Err(AppError::PairingAlreadyApproved);
+            return Err(PairingError::AlreadyApproved);
         }
         if expires_at <= now_ms {
             rollback_tx(tx).await;
-            return Err(AppError::PairingExpired);
+            return Err(PairingError::Expired);
         }
         if attempts >= PAIRING_MAX_ATTEMPTS {
             rollback_tx(tx).await;
-            return Err(AppError::PairingLocked);
+            return Err(PairingError::Locked);
         }
 
         let seed = generate_slideshow_seed()?;
@@ -158,7 +197,7 @@ impl Db {
         .await?;
         if updated.rows_affected() != 1 {
             rollback_tx(tx).await;
-            return Err(AppError::PairingAlreadyApproved);
+            return Err(PairingError::AlreadyApproved);
         }
 
         tx.commit().await?;
@@ -181,9 +220,9 @@ impl Db {
         &self,
         device_code_hash: &str,
         now_ms: i64,
-    ) -> AppResult<PollOutcome> {
+    ) -> Result<PollOutcome, PairingError> {
         if !is_sha256_hex(device_code_hash) {
-            return Err(AppError::NotFound);
+            return Err(PairingError::NotFound);
         }
         let mut tx = self.begin_immediate().await?;
         let row = sqlx::query(
@@ -196,7 +235,7 @@ impl Db {
 
         let Some(row) = row else {
             rollback_tx(tx).await;
-            return Err(AppError::NotFound);
+            return Err(PairingError::NotFound);
         };
         let attempts: i64 = row.try_get("attempts")?;
         let expires_at: i64 = row.try_get("expires_at")?;
@@ -214,13 +253,13 @@ impl Db {
                     .await?;
             }
             tx.commit().await?;
-            return Err(AppError::PairingExpired);
+            return Err(PairingError::Expired);
         }
 
         let Some(device_id) = approved_device_id else {
             if attempts >= PAIRING_MAX_ATTEMPTS {
                 rollback_tx(tx).await;
-                return Err(AppError::PairingLocked);
+                return Err(PairingError::Locked);
             }
             tx.rollback().await?;
             return Ok(PollOutcome::Pending);
@@ -236,7 +275,7 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
-            return Err(AppError::NotFound);
+            return Err(PairingError::NotFound);
         };
         let device_name: String = device_row.try_get("name")?;
 

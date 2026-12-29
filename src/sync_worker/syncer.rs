@@ -9,10 +9,10 @@ use tokio_util::sync::CancellationToken;
 use crate::cache::PassThroughCache;
 use crate::crypto::MasterKey;
 use crate::db::Db;
-use crate::error::{AppError, AppResult};
 use crate::model::ProviderKind;
 use crate::providers::amazon::api::AmazonApi;
 use crate::providers::amazon::sync::{AmazonLibrary, sync_amazon_account, sync_amazon_lifecycle};
+use crate::providers::error::{SyncError, SyncResult};
 use crate::providers::google::GoogleAuthCache;
 use crate::providers::google::api::GoogleApi;
 use crate::providers::google::auth::GoogleAuth;
@@ -29,7 +29,7 @@ pub trait AccountSyncer: Send + Sync {
         &self,
         account_id: i64,
         cancel: CancellationToken,
-    ) -> AppResult<SyncReport>;
+    ) -> SyncResult<SyncReport>;
 }
 
 /// Production [`AccountSyncer`] wired to Google Photos library sync.
@@ -80,7 +80,7 @@ impl AccountSyncer for GoogleAccountSyncer {
         &self,
         account_id: i64,
         cancel: CancellationToken,
-    ) -> AppResult<SyncReport> {
+    ) -> SyncResult<SyncReport> {
         let auth_cache = Arc::clone(&self.auth_cache);
         let api = self.api.clone();
         let db = self.db.clone();
@@ -91,7 +91,7 @@ impl AccountSyncer for GoogleAccountSyncer {
             let source = GoogleLibrary::new(&api, &account_auth);
             let res =
                 sync_account_with_cache_purge(&db, &source, account_id, &cancel, cache_purge).await;
-            if matches!(res, Err(AppError::NeedsRelink)) {
+            if matches!(res, Err(SyncError::NeedsRelink)) {
                 auth_cache.invalidate_account_if_generation(account_id, secret_generation);
             }
             res
@@ -132,7 +132,7 @@ impl AccountSyncer for AmazonAccountSyncer {
         &self,
         account_id: i64,
         cancel: CancellationToken,
-    ) -> AppResult<SyncReport> {
+    ) -> SyncResult<SyncReport> {
         let api = self.api.clone();
         let db = self.db.clone();
         let cache_purge = self.cache.clone().map(CachePurgeTarget::Live);
@@ -169,12 +169,12 @@ impl AccountSyncer for MultiProviderAccountSyncer {
         &self,
         account_id: i64,
         cancel: CancellationToken,
-    ) -> AppResult<SyncReport> {
+    ) -> SyncResult<SyncReport> {
         let account = self
             .db
             .get_account(account_id)
             .await?
-            .ok_or(AppError::NotFound)?;
+            .ok_or(SyncError::NotFound)?;
         match account.provider {
             ProviderKind::Google => self.google.sync_account(account_id, cancel).await,
             ProviderKind::Amazon => self.amazon.sync_account(account_id, cancel).await,

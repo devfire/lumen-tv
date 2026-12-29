@@ -32,7 +32,7 @@ use crate::cache::{CacheDrainReport, Clock, PassThroughCache};
 use crate::crypto::sha256_hex;
 use crate::db::Db;
 use crate::db::devices::Device;
-use crate::error::{AppError, AppResult, UnauthorizedReason};
+use crate::error::{AppError, UnauthorizedReason};
 use crate::providers::VideoOrigin;
 use crate::providers::google::GoogleAuthCache;
 use crate::slideshow::SlideshowCache;
@@ -478,7 +478,7 @@ pub async fn serve<F>(
     state: AppState,
     shutdown: F,
     drain_timeout: Duration,
-) -> AppResult<ShutdownReport>
+) -> std::io::Result<ShutdownReport>
 where
     F: Future<Output = ()> + Send + 'static,
 {
@@ -540,7 +540,7 @@ where
     });
 
     if let Some(Err(err)) = http_result {
-        return Err(AppError::Io(err));
+        return Err(err);
     }
 
     let report = ShutdownReport {

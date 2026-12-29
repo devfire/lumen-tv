@@ -4,11 +4,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::CliResult;
 use lumen_tv::cache::PassThroughCache;
 use lumen_tv::config::Config;
 use lumen_tv::crypto::MasterKey;
 use lumen_tv::db::Db;
-use lumen_tv::error::AppError;
 use lumen_tv::http::web::{AdminAuth, ProviderAccountLinker};
 use lumen_tv::http::{AppState, serve};
 use lumen_tv::providers::MultiProviderImageOrigin;
@@ -22,11 +22,11 @@ use lumen_tv::sync_worker::{
     MultiProviderAccountSyncer, SyncWorker,
 };
 
-pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
+pub(super) async fn run(config_path: &Path) -> CliResult {
     let cfg = Config::load(config_path)?;
     let key = Arc::new(MasterKey::load(cfg.secret_key(), &cfg.secret_key_path())?);
     let db = Db::open_existing(&cfg.db_path()).await?;
-    let serve_res: Result<(), AppError> = async {
+    let serve_res: CliResult = async {
         db.migrate().await?;
         let reset_syncing = db.reset_stale_syncing_accounts().await?;
         if reset_syncing > 0 {

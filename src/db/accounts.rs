@@ -11,8 +11,9 @@ use std::str::FromStr;
 
 use sqlx::Row;
 
+use crate::crypto::CryptoError;
 use crate::crypto::{MasterKey, SecretText};
-use crate::error::{AppError, AppResult};
+use crate::db::error::{DbError, DbResult};
 use crate::model::ProviderKind;
 
 use super::resync::ResyncPolicy;
@@ -37,14 +38,14 @@ impl AccountStatus {
 }
 
 impl FromStr for AccountStatus {
-    type Err = AppError;
+    type Err = DbError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "ok" => Ok(Self::Ok),
             "syncing" => Ok(Self::Syncing),
             "needs_relink" => Ok(Self::NeedsRelink),
-            other => Err(AppError::Internal(format!(
+            other => Err(DbError::Internal(format!(
                 "unknown account status {other:?}"
             ))),
         }
@@ -122,14 +123,14 @@ macro_rules! select_accounts_sql {
     };
 }
 
-fn sealed_account_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<SealedAccount> {
+fn sealed_account_from_row(row: &sqlx::sqlite::SqliteRow) -> DbResult<SealedAccount> {
     Ok(SealedAccount {
         account: account_from_row(row)?,
         secret_enc: row.try_get("secret_enc")?,
     })
 }
 
-fn account_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<Account> {
+fn account_from_row(row: &sqlx::sqlite::SqliteRow) -> DbResult<Account> {
     let provider_raw: String = row.try_get("provider")?;
     let provider: ProviderKind = provider_raw.parse()?;
     let status_raw: String = row.try_get("status")?;
@@ -150,17 +151,17 @@ fn account_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<Account> {
 impl SealedAccount {
     /// Decrypt the stored master token. Fails if the row has no secret or
     /// the ciphertext belongs to a different account/key (AAD mismatch).
-    pub fn master_token(&self, key: &MasterKey) -> AppResult<SecretText> {
+    pub fn master_token(&self, key: &MasterKey) -> DbResult<SecretText> {
         let blob = self
             .secret_enc
             .as_deref()
-            .ok_or(AppError::Crypto("account has no stored secret"))?;
+            .ok_or(CryptoError::Failed("account has no stored secret"))?;
         let Account { id, provider, .. } = self.account;
         let plain = key.decrypt(blob, &account_aad(id, provider))?;
         // Borrow as UTF-8 first so `plain` (Zeroizing) is zeroized on drop
         // on both success and error paths; never move it into String::from_utf8.
         let text = std::str::from_utf8(&plain)
-            .map_err(|_| AppError::Crypto("stored secret is not valid UTF-8"))?;
+            .map_err(|_| CryptoError::Failed("stored secret is not valid UTF-8"))?;
         Ok(SecretText::new(text))
     }
 }
@@ -177,7 +178,7 @@ impl Db {
         email: &str,
         master_token: &SecretText,
         android_id: &str,
-    ) -> AppResult<Account> {
+    ) -> DbResult<Account> {
         self.upsert_account_inner(
             ProviderKind::Google,
             key,
@@ -196,7 +197,7 @@ impl Db {
         key: &MasterKey,
         email: &str,
         secret: &SecretText,
-    ) -> AppResult<Account> {
+    ) -> DbResult<Account> {
         self.upsert_account_inner(ProviderKind::Amazon, key, email, secret, None)
             .await
     }
@@ -208,7 +209,7 @@ impl Db {
         email: &str,
         secret: &SecretText,
         android_id: Option<&str>,
-    ) -> AppResult<Account> {
+    ) -> DbResult<Account> {
         let normalized_email = normalize_email(email);
         let mut tx = self.begin_immediate().await?;
 
@@ -269,12 +270,12 @@ impl Db {
         row.as_ref()
             .map(account_from_row)
             .transpose()?
-            .ok_or(AppError::Internal(
+            .ok_or(DbError::Internal(
                 "account vanished after upsert".to_string(),
             ))
     }
 
-    pub async fn get_account(&self, account_id: i64) -> AppResult<Option<Account>> {
+    pub async fn get_account(&self, account_id: i64) -> DbResult<Option<Account>> {
         let row = sqlx::query(select_accounts_sql!("", "WHERE a.id = ?"))
             .bind(account_id)
             .fetch_optional(&self.read_pool)
@@ -283,7 +284,7 @@ impl Db {
     }
 
     /// [`Self::get_account`] including the encrypted credentials.
-    pub async fn get_sealed_account(&self, account_id: i64) -> AppResult<Option<SealedAccount>> {
+    pub async fn get_sealed_account(&self, account_id: i64) -> DbResult<Option<SealedAccount>> {
         let row = sqlx::query(select_accounts_sql!(", a.secret_enc", "WHERE a.id = ?"))
             .bind(account_id)
             .fetch_optional(&self.read_pool)
@@ -291,7 +292,7 @@ impl Db {
         row.as_ref().map(sealed_account_from_row).transpose()
     }
 
-    pub async fn list_accounts(&self) -> AppResult<Vec<Account>> {
+    pub async fn list_accounts(&self) -> DbResult<Vec<Account>> {
         let rows = sqlx::query(select_accounts_sql!("", "ORDER BY a.id"))
             .fetch_all(&self.read_pool)
             .await?;
@@ -300,7 +301,7 @@ impl Db {
 
     /// Verify every account with stored encrypted credentials can be decrypted
     /// with `key`. Read-only; returns the count of accounts verified.
-    pub async fn verify_account_credentials(&self, key: &MasterKey) -> AppResult<usize> {
+    pub async fn verify_account_credentials(&self, key: &MasterKey) -> DbResult<usize> {
         let rows = sqlx::query(select_accounts_sql!(", a.secret_enc", "ORDER BY a.id"))
             .fetch_all(&self.read_pool)
             .await?;
@@ -315,11 +316,7 @@ impl Db {
         Ok(verified)
     }
 
-    pub async fn set_account_status(
-        &self,
-        account_id: i64,
-        status: AccountStatus,
-    ) -> AppResult<()> {
+    pub async fn set_account_status(&self, account_id: i64, status: AccountStatus) -> DbResult<()> {
         sqlx::query("UPDATE accounts SET status = ? WHERE id = ?")
             .bind(status.as_str())
             .bind(account_id)
@@ -334,7 +331,7 @@ impl Db {
         &self,
         account_id: i64,
         policy: ResyncPolicy,
-    ) -> AppResult<bool> {
+    ) -> DbResult<bool> {
         let secs = policy.to_column()?;
         let res = sqlx::query("UPDATE accounts SET resync_interval_secs = ? WHERE id = ?")
             .bind(secs)
@@ -352,7 +349,7 @@ impl Db {
         account_id: i64,
         expected_generation: i64,
         status: AccountStatus,
-    ) -> AppResult<bool> {
+    ) -> DbResult<bool> {
         let res =
             sqlx::query("UPDATE accounts SET status = ? WHERE id = ? AND secret_generation = ?")
                 .bind(status.as_str())
@@ -366,7 +363,7 @@ impl Db {
     /// Reset any accounts left in [`AccountStatus::Syncing`] (for example after
     /// a crash, hard kill, or aborted shutdown drain) back to
     /// [`AccountStatus::Ok`]. Leaves `ok` and `needs_relink` untouched.
-    pub async fn reset_stale_syncing_accounts(&self) -> AppResult<u64> {
+    pub async fn reset_stale_syncing_accounts(&self) -> DbResult<u64> {
         let res = sqlx::query("UPDATE accounts SET status = ? WHERE status = ?")
             .bind(AccountStatus::Ok.as_str())
             .bind(AccountStatus::Syncing.as_str())
@@ -378,7 +375,7 @@ impl Db {
     /// Reset a single account from [`AccountStatus::Syncing`] back to
     /// [`AccountStatus::Ok`], leaving `ok` and `needs_relink` untouched.
     /// Returns `true` if the row was updated.
-    pub async fn reset_account_status_if_syncing(&self, account_id: i64) -> AppResult<bool> {
+    pub async fn reset_account_status_if_syncing(&self, account_id: i64) -> DbResult<bool> {
         let res = sqlx::query("UPDATE accounts SET status = ? WHERE id = ? AND status = ?")
             .bind(AccountStatus::Ok.as_str())
             .bind(account_id)
@@ -390,7 +387,7 @@ impl Db {
 
     /// Dashboard overview joining each account with its `sync_state` and media
     /// item count.
-    pub async fn list_account_dashboard(&self) -> AppResult<Vec<AccountDashboardRow>> {
+    pub async fn list_account_dashboard(&self) -> DbResult<Vec<AccountDashboardRow>> {
         let rows = sqlx::query(
             "SELECT \
                  a.id, a.provider, a.email, a.status, a.resync_interval_secs, \
@@ -430,7 +427,7 @@ impl Db {
     /// Returns `Ok(None)` if no account with `account_id` exists; otherwise
     /// returns the deleted account metadata and any committed cache file paths
     /// that callers should unlink from disk.
-    pub async fn delete_account(&self, account_id: i64) -> AppResult<Option<DeletedAccount>> {
+    pub async fn delete_account(&self, account_id: i64) -> DbResult<Option<DeletedAccount>> {
         let mut tx = self.begin_immediate().await?;
         let row = sqlx::query("SELECT provider, email FROM accounts WHERE id = ?")
             .bind(account_id)
@@ -593,7 +590,7 @@ mod tests {
             .verify_account_credentials(&wrong_key)
             .await
             .expect_err("wrong key must fail decryption check");
-        assert!(matches!(err, AppError::Crypto(_)));
+        assert!(matches!(err, DbError::Crypto(_)));
     }
 
     #[tokio::test]
@@ -666,7 +663,7 @@ mod tests {
             .await
             .expect_err("get_account must reject unknown provider");
         assert!(
-            matches!(get_err, AppError::Internal(ref msg) if msg.contains("unknown provider")),
+            matches!(get_err, DbError::Internal(ref msg) if msg.contains("unknown provider")),
             "unexpected error: {get_err:?}"
         );
 
@@ -675,7 +672,7 @@ mod tests {
             .await
             .expect_err("list_accounts must reject unknown provider");
         assert!(
-            matches!(list_err, AppError::Internal(ref msg) if msg.contains("unknown provider")),
+            matches!(list_err, DbError::Internal(ref msg) if msg.contains("unknown provider")),
             "unexpected error: {list_err:?}"
         );
     }
@@ -693,7 +690,7 @@ mod tests {
         let err = "bogus"
             .parse::<AccountStatus>()
             .expect_err("unknown status");
-        assert!(matches!(err, AppError::Internal(_)));
+        assert!(matches!(err, DbError::Internal(_)));
     }
 
     #[tokio::test]

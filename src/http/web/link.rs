@@ -6,10 +6,10 @@ use axum::response::Response;
 
 use crate::crypto::SecretText;
 use crate::db::accounts::Account;
-use crate::error::{AppError, AppResult};
 use crate::http::AppState;
 use crate::model::ProviderKind;
 use crate::providers::amazon::auth::AmazonRegion;
+use crate::providers::error::LinkError;
 use crate::sync_worker::TriggerOutcome;
 
 use super::error::{InternalContext, WebError};
@@ -222,7 +222,7 @@ impl LinkForm {
 }
 
 impl LinkCredentials {
-    async fn link(&self, linker: &dyn AccountLinker) -> AppResult<Account> {
+    async fn link(&self, linker: &dyn AccountLinker) -> Result<Account, LinkError> {
         match self {
             Self::Google { oauth_token } => linker.link_google(oauth_token).await,
             Self::Amazon {
@@ -239,9 +239,9 @@ impl LinkCredentials {
 }
 
 /// Status and admin-facing message for a failed link attempt.
-fn link_failure(provider: ProviderKind, err: &AppError) -> (StatusCode, &'static str) {
+fn link_failure(provider: ProviderKind, err: &LinkError) -> (StatusCode, &'static str) {
     match err {
-        AppError::BadRequest(_) => (
+        LinkError::InvalidInput(_) => (
             StatusCode::BAD_REQUEST,
             match provider {
                 ProviderKind::Google => {
@@ -252,7 +252,7 @@ fn link_failure(provider: ProviderKind, err: &AppError) -> (StatusCode, &'static
                 }
             },
         ),
-        AppError::NeedsRelink => (
+        LinkError::Rejected => (
             StatusCode::BAD_GATEWAY,
             match provider {
                 ProviderKind::Google => {
@@ -263,7 +263,7 @@ fn link_failure(provider: ProviderKind, err: &AppError) -> (StatusCode, &'static
                 }
             },
         ),
-        AppError::Upstream(_) => (
+        LinkError::Upstream(_) => (
             StatusCode::BAD_GATEWAY,
             match provider {
                 ProviderKind::Google => {
@@ -274,26 +274,7 @@ fn link_failure(provider: ProviderKind, err: &AppError) -> (StatusCode, &'static
                 }
             },
         ),
-        AppError::Config(_)
-        | AppError::Db(_)
-        | AppError::Migrate(_)
-        | AppError::Io(_)
-        | AppError::Crypto(_)
-        | AppError::Forbidden(_)
-        | AppError::Unauthorized(_)
-        | AppError::NotFound
-        | AppError::MethodNotAllowed
-        | AppError::PayloadTooLarge(_)
-        | AppError::UnsupportedMediaType(_)
-        | AppError::SyncConflict
-        | AppError::SyncTokenRejected(_)
-        | AppError::Cancelled
-        | AppError::CacheLocked
-        | AppError::PairingExpired
-        | AppError::PairingLocked
-        | AppError::PairingAlreadyApproved
-        | AppError::RateLimited { .. }
-        | AppError::Internal(_) => (
+        LinkError::Db(_) | LinkError::Internal(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Internal error while linking account. Check server logs.",
         ),

@@ -185,8 +185,8 @@ fn pair_and_google_lifecycle_cli_subcommands_parse() {
 
 #[tokio::test]
 async fn unlink_rejects_account_of_other_provider() {
+    use super::CliError;
     use lumen_tv::db::Db;
-    use lumen_tv::error::AppError;
     use lumen_tv::model::ProviderKind;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -214,14 +214,18 @@ async fn unlink_rejects_account_of_other_provider() {
     db.close().await;
 
     // Each provider's unlink must refuse the other provider's account.
-    assert!(matches!(
-        super::shared::unlink(&config_path, ProviderKind::Google, amazon_id).await,
-        Err(AppError::BadRequest(_))
-    ));
-    assert!(matches!(
-        super::shared::unlink(&config_path, ProviderKind::Amazon, google_id).await,
-        Err(AppError::BadRequest(_))
-    ));
+    for (provider, other_id) in [
+        (ProviderKind::Google, amazon_id),
+        (ProviderKind::Amazon, google_id),
+    ] {
+        let err = super::shared::unlink(&config_path, provider, other_id)
+            .await
+            .expect_err("unlink must refuse the other provider's account");
+        assert!(matches!(
+            err.downcast_ref::<CliError>(),
+            Some(CliError::BadRequest(_))
+        ));
+    }
 
     let db = Db::open_existing(&db_path).await.expect("reopen db");
     assert!(

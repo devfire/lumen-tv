@@ -4,8 +4,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 
-use crate::db::devices::DEFAULT_DEVICE_NAME;
-use crate::error::AppError;
+use crate::db::devices::{DEFAULT_DEVICE_NAME, PairingError};
 use crate::http::AppState;
 
 use super::accounts::{load_account_options, parse_account_selection};
@@ -74,43 +73,23 @@ pub(super) async fn post_pair(
                     return Ok(redirect_see_other("/?msg=device_approved"));
                 }
                 Err(err) => match err {
-                    AppError::NotFound => (
+                    PairingError::NotFound => (
                         StatusCode::NOT_FOUND,
                         "Pairing code not found. Double-check the code on your TV and try again.",
                     ),
-                    AppError::PairingExpired => (
+                    PairingError::Expired => (
                         StatusCode::GONE,
                         "This pairing code has expired. Start pairing again on your TV.",
                     ),
-                    AppError::PairingLocked => (
+                    PairingError::Locked => (
                         StatusCode::GONE,
                         "This pairing code was locked after too many invalid attempts. Start pairing again on your TV.",
                     ),
-                    AppError::PairingAlreadyApproved => (
+                    PairingError::AlreadyApproved => (
                         StatusCode::CONFLICT,
                         "This pairing code has already been approved.",
                     ),
-                    AppError::BadRequest(_) => {
-                        (StatusCode::BAD_REQUEST, "Invalid pairing request.")
-                    }
-                    AppError::Config(_)
-                    | AppError::Db(_)
-                    | AppError::Migrate(_)
-                    | AppError::Io(_)
-                    | AppError::Crypto(_)
-                    | AppError::Forbidden(_)
-                    | AppError::Unauthorized(_)
-                    | AppError::MethodNotAllowed
-                    | AppError::PayloadTooLarge(_)
-                    | AppError::UnsupportedMediaType(_)
-                    | AppError::NeedsRelink
-                    | AppError::SyncConflict
-                    | AppError::SyncTokenRejected(_)
-                    | AppError::Cancelled
-                    | AppError::CacheLocked
-                    | AppError::RateLimited { .. }
-                    | AppError::Upstream(_)
-                    | AppError::Internal(_) => {
+                    PairingError::RateLimited { .. } | PairingError::Db(_) => {
                         tracing::error!(error = %err, "unexpected error approving pairing via web");
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,

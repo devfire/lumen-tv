@@ -8,9 +8,9 @@
 
 use serde::Deserialize;
 
-use crate::error::{AppError, AppResult};
 use crate::model::MediaItem;
 use crate::model::MediaKind;
+use crate::providers::error::{SyncError, SyncResult};
 
 /// Maximum node ID length accepted from upstream (matches Google's key cap).
 pub const MAX_NODE_ID_LEN: usize = 512;
@@ -228,12 +228,12 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
 }
 
 /// Parse a bounded `/drive/v1/search` JSON payload into [`AmazonSearchPage`].
-pub fn parse_search_response(bytes: &[u8]) -> AppResult<AmazonSearchPage> {
+pub fn parse_search_response(bytes: &[u8]) -> SyncResult<AmazonSearchPage> {
     let wire: SearchResponseWire = serde_json::from_slice(bytes)
-        .map_err(|e| AppError::Upstream(format!("malformed Amazon search JSON: {e}")))?;
+        .map_err(|e| SyncError::Upstream(format!("malformed Amazon search JSON: {e}")))?;
 
     if wire.data.len() > MAX_PAGE_ITEMS {
-        return Err(AppError::Upstream(format!(
+        return Err(SyncError::Upstream(format!(
             "Amazon search page returned {} items, exceeding cap of {MAX_PAGE_ITEMS}",
             wire.data.len()
         )));

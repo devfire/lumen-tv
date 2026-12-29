@@ -22,7 +22,22 @@ use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
 
-use crate::error::AppError;
+use thiserror::Error;
+
+/// Key loading, randomness and AEAD failures. Messages never include key or
+/// plaintext bytes.
+#[derive(Debug, Error)]
+pub enum CryptoError {
+    #[error("crypto error: {0}")]
+    Failed(&'static str),
+
+    /// No key was configured and there is no key file.
+    #[error("configuration error: {0}")]
+    MissingKey(String),
+
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
 
 pub const KEY_VERSION: u8 = 1;
 const NONCE_LEN: usize = 12;
@@ -105,25 +120,25 @@ impl fmt::Debug for MasterKey {
 }
 
 impl MasterKey {
-    pub fn generate() -> Result<Self, AppError> {
+    pub fn generate() -> Result<Self, CryptoError> {
         let mut fill_res = Ok(());
         let key = SecretBox::init_with_mut(|bytes: &mut [u8; KEY_LEN]| {
             fill_res = getrandom::fill(bytes);
         });
-        fill_res.map_err(|_| AppError::Crypto("rng failure"))?;
+        fill_res.map_err(|_| CryptoError::Failed("rng failure"))?;
         Ok(Self(key))
     }
 
-    pub fn from_base64(encoded: &str) -> Result<Self, AppError> {
+    pub fn from_base64(encoded: &str) -> Result<Self, CryptoError> {
         let decoded = SecretBox::new(Box::new(
             B64.decode(encoded.trim())
-                .map_err(|_| AppError::Crypto("secret key is not valid base64"))?,
+                .map_err(|_| CryptoError::Failed("secret key is not valid base64"))?,
         ));
         let raw: &[u8; KEY_LEN] = decoded
             .expose_secret()
             .as_slice()
             .try_into()
-            .map_err(|_| AppError::Crypto("secret key must decode to 32 bytes"))?;
+            .map_err(|_| CryptoError::Failed("secret key must decode to 32 bytes"))?;
         let key = SecretBox::init_with_mut(|bytes: &mut [u8; KEY_LEN]| {
             bytes.copy_from_slice(raw);
         });
@@ -134,16 +149,16 @@ impl MasterKey {
         SecretText::new(B64.encode(self.0.expose_secret()))
     }
 
-    fn cipher(&self) -> Result<ChaCha20Poly1305, AppError> {
+    fn cipher(&self) -> Result<ChaCha20Poly1305, CryptoError> {
         let key = Key::try_from(&self.0.expose_secret()[..])
-            .map_err(|_| AppError::Crypto("invalid key length"))?;
+            .map_err(|_| CryptoError::Failed("invalid key length"))?;
         Ok(ChaCha20Poly1305::new(&key))
     }
 
     /// Encrypt `plaintext` bound to `aad`. Output carries version + nonce.
-    pub fn encrypt(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, AppError> {
+    pub fn encrypt(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let mut nonce = [0u8; NONCE_LEN];
-        getrandom::fill(&mut nonce).map_err(|_| AppError::Crypto("rng failure"))?;
+        getrandom::fill(&mut nonce).map_err(|_| CryptoError::Failed("rng failure"))?;
         let ct = self
             .cipher()?
             .encrypt(
@@ -153,7 +168,7 @@ impl MasterKey {
                     aad,
                 },
             )
-            .map_err(|_| AppError::Crypto("encryption failed"))?;
+            .map_err(|_| CryptoError::Failed("encryption failed"))?;
         let mut out = Vec::with_capacity(1 + NONCE_LEN + ct.len());
         out.push(KEY_VERSION);
         out.extend_from_slice(&nonce);
@@ -161,24 +176,24 @@ impl MasterKey {
         Ok(out)
     }
 
-    pub fn decrypt(&self, blob: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    pub fn decrypt(&self, blob: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         let Some((&version, rest)) = blob.split_first() else {
-            return Err(AppError::Crypto("empty ciphertext"));
+            return Err(CryptoError::Failed("empty ciphertext"));
         };
         if version != KEY_VERSION {
-            return Err(AppError::Crypto("unsupported key version"));
+            return Err(CryptoError::Failed("unsupported key version"));
         }
         if rest.len() < NONCE_LEN {
-            return Err(AppError::Crypto("truncated ciphertext"));
+            return Err(CryptoError::Failed("truncated ciphertext"));
         }
         let (nonce, ct) = rest.split_at(NONCE_LEN);
         let nonce: [u8; NONCE_LEN] = nonce
             .try_into()
-            .map_err(|_| AppError::Crypto("invalid nonce length"))?;
+            .map_err(|_| CryptoError::Failed("invalid nonce length"))?;
         let plain = self
             .cipher()?
             .decrypt(&Nonce::from(nonce), Payload { msg: ct, aad })
-            .map_err(|_| AppError::Crypto("decryption failed (wrong key or AAD)"))?;
+            .map_err(|_| CryptoError::Failed("decryption failed (wrong key or AAD)"))?;
         Ok(Zeroizing::new(plain))
     }
 
@@ -210,13 +225,13 @@ impl MasterKey {
     /// Load the master key from `LUMEN_SECRET_KEY` if configured, else from the
     /// key file at `path`. Fails closed if the file is missing (never creates a
     /// key on disk).
-    pub fn load(config_key: Option<&SecretText>, path: &Path) -> Result<Self, AppError> {
+    pub fn load(config_key: Option<&SecretText>, path: &Path) -> Result<Self, CryptoError> {
         if let Some(k) = config_key {
             return Self::from_base64(k.expose());
         }
         match try_read_key_file(path)? {
             Some(key) => Ok(key),
-            None => Err(AppError::config(format!(
+            None => Err(CryptoError::MissingKey(format!(
                 "secret key not found at {} (run `lumen init` or set LUMEN_SECRET_KEY)",
                 path.display()
             ))),
@@ -226,7 +241,10 @@ impl MasterKey {
     /// Load the master key from `LUMEN_SECRET_KEY` if configured, else from the
     /// key file, atomically creating it (0600 on Unix) on first use. Intended
     /// only for `lumen init`; operational commands must use [`Self::load`].
-    pub fn load_or_create(config_key: Option<&SecretText>, path: &Path) -> Result<Self, AppError> {
+    pub fn load_or_create(
+        config_key: Option<&SecretText>,
+        path: &Path,
+    ) -> Result<Self, CryptoError> {
         if let Some(k) = config_key {
             return Self::from_base64(k.expose());
         }
@@ -270,20 +288,20 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn try_read_key_file(path: &Path) -> Result<Option<MasterKey>, AppError> {
+fn try_read_key_file(path: &Path) -> Result<Option<MasterKey>, CryptoError> {
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(AppError::Io(err)),
+        Err(err) => return Err(CryptoError::Io(err)),
     };
     let mut buf = Vec::new();
     file.take(MAX_KEY_FILE_READ).read_to_end(&mut buf)?;
     let buf = SecretBox::new(Box::new(buf));
     if buf.expose_secret().len() > MAX_KEY_FILE_BYTES {
-        return Err(AppError::Crypto("secret key file is too large"));
+        return Err(CryptoError::Failed("secret key file is too large"));
     }
     let raw = std::str::from_utf8(buf.expose_secret())
-        .map_err(|_| AppError::Crypto("secret key file is not valid UTF-8"))?;
+        .map_err(|_| CryptoError::Failed("secret key file is not valid UTF-8"))?;
     MasterKey::from_base64(raw).map(Some)
 }
 
@@ -291,7 +309,7 @@ fn try_read_key_file(path: &Path) -> Result<Option<MasterKey>, AppError> {
 /// overwriting an existing file: stage to a `0600` temp file in the same
 /// directory, enforce permissions on the open fd, `sync_all()`, and atomically
 /// `hard_link` into place.
-fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, AppError> {
+fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, CryptoError> {
     write_secret_file_with_linker(path, bytes, |src, dst| std::fs::hard_link(src, dst))
 }
 
@@ -299,7 +317,7 @@ fn write_secret_file_with_linker<F>(
     path: &Path,
     bytes: &[u8],
     hard_link: F,
-) -> Result<WriteOutcome, AppError>
+) -> Result<WriteOutcome, CryptoError>
 where
     F: FnOnce(&Path, &Path) -> std::io::Result<()>,
 {
@@ -329,7 +347,7 @@ where
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 4 => {
                     attempt += 1;
                 }
-                Err(err) => return Err(AppError::Io(err)),
+                Err(err) => return Err(CryptoError::Io(err)),
             }
         }
     };
@@ -372,11 +390,11 @@ where
             // where Linux `link(2)` returns EPERM -> PermissionDenied).
             write_secret_file_direct(path, bytes)
         }
-        Err(err) => Err(AppError::Io(err)),
+        Err(err) => Err(CryptoError::Io(err)),
     }
 }
 
-fn write_secret_file_direct(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, AppError> {
+fn write_secret_file_direct(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, CryptoError> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -389,7 +407,7 @@ fn write_secret_file_direct(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, A
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             return Ok(WriteOutcome::AlreadyExists);
         }
-        Err(err) => return Err(AppError::Io(err)),
+        Err(err) => return Err(CryptoError::Io(err)),
     };
     #[cfg(unix)]
     {
@@ -403,9 +421,9 @@ fn write_secret_file_direct(path: &Path, bytes: &[u8]) -> Result<WriteOutcome, A
 
 /// Random URL-safe token with `nbytes` of entropy (device tokens, codes).
 /// Returned as [`SecretText`] so the raw token is zeroized on drop.
-pub fn random_token(nbytes: usize) -> Result<SecretText, AppError> {
+pub fn random_token(nbytes: usize) -> Result<SecretText, CryptoError> {
     let mut buf = vec![0u8; nbytes];
-    getrandom::fill(&mut buf).map_err(|_| AppError::Crypto("rng failure"))?;
+    getrandom::fill(&mut buf).map_err(|_| CryptoError::Failed("rng failure"))?;
     let buf = SecretBox::new(Box::new(buf));
     Ok(SecretText::new(URL_SAFE_NO_PAD.encode(buf.expose_secret())))
 }
@@ -439,19 +457,19 @@ impl fmt::Debug for HmacKey {
 
 impl HmacKey {
     /// Generate a fresh random 32-byte HMAC key from the OS CSPRNG.
-    pub fn generate() -> Result<Self, AppError> {
+    pub fn generate() -> Result<Self, CryptoError> {
         let mut fill_res = Ok(());
         let key = SecretBox::init_with_mut(|bytes: &mut [u8; KEY_LEN]| {
             fill_res = getrandom::fill(bytes);
         });
-        fill_res.map_err(|_| AppError::Crypto("rng failure"))?;
+        fill_res.map_err(|_| CryptoError::Failed("rng failure"))?;
         Ok(Self(key))
     }
 
     /// Compute the 32-byte HMAC-SHA256 tag over `message`.
-    pub fn sign(&self, message: &[u8]) -> Result<[u8; KEY_LEN], AppError> {
+    pub fn sign(&self, message: &[u8]) -> Result<[u8; KEY_LEN], CryptoError> {
         let mut mac = HmacSha256::new_from_slice(self.0.expose_secret())
-            .map_err(|_| AppError::Crypto("invalid hmac key length"))?;
+            .map_err(|_| CryptoError::Failed("invalid hmac key length"))?;
         mac.update(message);
         Ok(mac.finalize().into_bytes().into())
     }
@@ -594,7 +612,7 @@ mod tests {
 
         let err = MasterKey::load(None, &key_path).expect_err("missing key must fail closed");
         assert!(
-            matches!(err, AppError::Config(_)),
+            matches!(err, CryptoError::MissingKey(_)),
             "expected config error, got {err:?}"
         );
         assert!(!key_path.exists(), "load must not create key file");
@@ -669,7 +687,7 @@ mod tests {
         std::fs::write(&key_path, "not-valid-base64!!!").expect("write corrupt");
 
         let err = MasterKey::load_or_create(None, &key_path).expect_err("corrupt key must fail");
-        assert!(matches!(err, AppError::Crypto(_)));
+        assert!(matches!(err, CryptoError::Failed(_)));
         assert_eq!(
             std::fs::read_to_string(&key_path).expect("read"),
             "not-valid-base64!!!"
@@ -678,7 +696,7 @@ mod tests {
         let big_path = dir.path().join("big.key");
         std::fs::write(&big_path, vec![b'A'; MAX_KEY_FILE_BYTES + 16]).expect("write big");
         let err = MasterKey::load(None, &big_path).expect_err("oversized key must fail");
-        assert!(matches!(err, AppError::Crypto(_)));
+        assert!(matches!(err, CryptoError::Failed(_)));
     }
 
     #[test]
@@ -748,7 +766,7 @@ mod tests {
         })
         .err()
         .expect("unrelated link error must propagate");
-        assert!(matches!(err, AppError::Io(_)));
+        assert!(matches!(err, CryptoError::Io(_)));
         assert!(!key_path.exists());
     }
 

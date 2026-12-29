@@ -1,6 +1,8 @@
+use crate::crypto::CryptoError;
 use crate::crypto::{MasterKey, SecretText};
+use crate::db::DbError;
 use crate::db::accounts::AccountStatus;
-use crate::error::AppError;
+use crate::providers::error::SyncError;
 
 use crate::providers::model::SyncReport;
 use crate::providers::sync::lifecycle::{SyncPhase, status_after_sync_error};
@@ -11,8 +13,8 @@ use super::{FakeSource, account_status, item, page, test_encrypted_account};
 
 #[test]
 fn status_after_sync_error_handles_all_phases_and_priors() {
-    let upstream = AppError::Upstream("503".to_string());
-    let crypto = AppError::Crypto("bad ciphertext");
+    let upstream = SyncError::Upstream("503".to_string());
+    let crypto = SyncError::Db(CryptoError::Failed("bad ciphertext").into());
 
     // NeedsRelink error always yields NeedsRelink regardless of prior or phase.
     for prior in [
@@ -22,7 +24,7 @@ fn status_after_sync_error_handles_all_phases_and_priors() {
     ] {
         for phase in [SyncPhase::BeforeSyncing, SyncPhase::Syncing] {
             assert_eq!(
-                status_after_sync_error(prior, phase, &AppError::NeedsRelink),
+                status_after_sync_error(prior, phase, &SyncError::NeedsRelink),
                 Some(AccountStatus::NeedsRelink)
             );
         }
@@ -70,7 +72,7 @@ async fn lifecycle_transient_upstream_error_preserves_needs_relink() {
     fake.states
         .lock()
         .expect("l")
-        .push_back(Err(AppError::Upstream("503".to_string())));
+        .push_back(Err(SyncError::Upstream("503".to_string())));
 
     let err = sync_account_lifecycle(&db, id, &key, |_creds| {
         let db = &db;
@@ -84,7 +86,7 @@ async fn lifecycle_transient_upstream_error_preserves_needs_relink() {
     .await
     .expect_err("upstream error must propagate");
 
-    assert!(matches!(err, AppError::Upstream(_)), "unexpected: {err:?}");
+    assert!(matches!(err, SyncError::Upstream(_)), "unexpected: {err:?}");
     assert_eq!(account_status(&db, id).await, AccountStatus::NeedsRelink);
 }
 
@@ -105,7 +107,10 @@ async fn lifecycle_crypto_error_preserves_needs_relink_without_calling_sync() {
     .expect_err("wrong key must fail decryption");
 
     assert!(!called, "sync closure must not run when decryption fails");
-    assert!(matches!(err, AppError::Crypto(_)), "unexpected: {err:?}");
+    assert!(
+        matches!(err, SyncError::Db(DbError::Crypto(_))),
+        "unexpected: {err:?}"
+    );
     assert_eq!(account_status(&db, id).await, AccountStatus::NeedsRelink);
 }
 
@@ -116,7 +121,7 @@ async fn lifecycle_needs_relink_error_transitions_ok_account_to_needs_relink() {
     fake.states
         .lock()
         .expect("l")
-        .push_back(Err(AppError::NeedsRelink));
+        .push_back(Err(SyncError::NeedsRelink));
 
     let err = sync_account_lifecycle(&db, id, &key, |creds| {
         let db = &db;
@@ -132,7 +137,7 @@ async fn lifecycle_needs_relink_error_transitions_ok_account_to_needs_relink() {
     .await
     .expect_err("needs_relink must propagate");
 
-    assert!(matches!(err, AppError::NeedsRelink), "unexpected: {err:?}");
+    assert!(matches!(err, SyncError::NeedsRelink), "unexpected: {err:?}");
     assert_eq!(account_status(&db, id).await, AccountStatus::NeedsRelink);
 }
 
@@ -143,7 +148,7 @@ async fn lifecycle_transient_error_restores_ok_account_from_syncing() {
     fake.states
         .lock()
         .expect("l")
-        .push_back(Err(AppError::Upstream("timeout".to_string())));
+        .push_back(Err(SyncError::Upstream("timeout".to_string())));
 
     let err = sync_account_lifecycle(&db, id, &key, |_creds| {
         let db = &db;
@@ -156,7 +161,7 @@ async fn lifecycle_transient_error_restores_ok_account_from_syncing() {
     .await
     .expect_err("upstream error must propagate");
 
-    assert!(matches!(err, AppError::Upstream(_)), "unexpected: {err:?}");
+    assert!(matches!(err, SyncError::Upstream(_)), "unexpected: {err:?}");
     assert_eq!(account_status(&db, id).await, AccountStatus::Ok);
 }
 
@@ -196,7 +201,7 @@ async fn lifecycle_stale_syncing_status_clears_to_ok_on_transient_error() {
     fake.states
         .lock()
         .expect("l")
-        .push_back(Err(AppError::Upstream("503".to_string())));
+        .push_back(Err(SyncError::Upstream("503".to_string())));
 
     let err = sync_account_lifecycle(&db, id, &key, |_creds| {
         let db = &db;
@@ -206,7 +211,7 @@ async fn lifecycle_stale_syncing_status_clears_to_ok_on_transient_error() {
     .await
     .expect_err("upstream error must propagate");
 
-    assert!(matches!(err, AppError::Upstream(_)), "unexpected: {err:?}");
+    assert!(matches!(err, SyncError::Upstream(_)), "unexpected: {err:?}");
     assert_eq!(account_status(&db, id).await, AccountStatus::Ok);
 }
 
@@ -224,7 +229,10 @@ async fn lifecycle_crypto_error_on_ok_account_leaves_status_ok() {
     .expect_err("wrong key must fail decryption");
 
     assert!(!called);
-    assert!(matches!(err, AppError::Crypto(_)), "unexpected: {err:?}");
+    assert!(
+        matches!(err, SyncError::Db(DbError::Crypto(_))),
+        "unexpected: {err:?}"
+    );
     assert_eq!(account_status(&db, id).await, AccountStatus::Ok);
 }
 
@@ -252,12 +260,12 @@ async fn stale_sync_needs_relink_does_not_overwrite_fresh_relink() {
             assert_eq!(relinked.status, AccountStatus::Ok);
 
             // The old generation-1 credential then fails with NeedsRelink.
-            Err(AppError::NeedsRelink)
+            Err(SyncError::NeedsRelink)
         }
     })
     .await
     .expect_err("stale sync propagates NeedsRelink");
-    assert!(matches!(err, AppError::NeedsRelink), "unexpected: {err:?}");
+    assert!(matches!(err, SyncError::NeedsRelink), "unexpected: {err:?}");
 
     // Freshly relinked generation-2 account must stay Ok, NOT NeedsRelink.
     assert_eq!(account_status(&db, id).await, AccountStatus::Ok);

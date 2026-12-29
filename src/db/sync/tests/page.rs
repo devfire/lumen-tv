@@ -1,5 +1,5 @@
+use crate::db::CommitError;
 use crate::db::sync::{DeltaCycle, SyncGenerationOp, SyncState};
-use crate::error::AppError;
 use crate::model::LibraryPage;
 
 use super::{item, test_db};
@@ -116,7 +116,7 @@ async fn apply_sync_page_cas_rejects_concurrent_writers_and_rolls_back() {
         )
         .await
         .expect_err("process A must fail CAS on initial insert");
-    assert!(matches!(err, AppError::SyncConflict), "unexpected: {err:?}");
+    assert!(matches!(err, CommitError::Conflict), "unexpected: {err:?}");
 
     // 2. Both processes start from Ready{S1} (same version).
     let snap_a = cur_b.clone();
@@ -166,7 +166,7 @@ async fn apply_sync_page_cas_rejects_concurrent_writers_and_rolls_back() {
         )
         .await
         .expect_err("stale mid-cycle snapshot must fail CAS");
-    assert!(matches!(err, AppError::SyncConflict), "unexpected: {err:?}");
+    assert!(matches!(err, CommitError::Conflict), "unexpected: {err:?}");
 
     // Verify none of the aborted ghost items were written and REAL survived.
     let keys: Vec<String> = sqlx::query_scalar(

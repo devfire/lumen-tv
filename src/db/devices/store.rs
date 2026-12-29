@@ -4,8 +4,8 @@ use sqlx::Row;
 
 use crate::crypto::{SecretText, constant_time_eq, is_sha256_hex, random_token, sha256_hex};
 use crate::db::accounts::AccountStatus;
+use crate::db::error::DbResult;
 use crate::db::{Db, rollback_tx};
-use crate::error::{AppError, AppResult};
 use crate::model::ProviderKind;
 
 use super::{
@@ -21,7 +21,7 @@ impl Db {
         name: &str,
         account_ids: &[i64],
         now_ms: i64,
-    ) -> AppResult<(Device, SecretText)> {
+    ) -> DbResult<(Device, SecretText)> {
         let seed = generate_slideshow_seed()?;
         self.create_device_direct_with_seed(name, account_ids, now_ms, seed)
             .await
@@ -35,7 +35,7 @@ impl Db {
         account_ids: &[i64],
         now_ms: i64,
         slideshow_seed: u64,
-    ) -> AppResult<(Device, SecretText)> {
+    ) -> DbResult<(Device, SecretText)> {
         let token_raw = random_token(32)?;
         let token_hash = sha256_hex(token_raw.expose().as_bytes());
         let clean_name = sanitize_device_name(name);
@@ -74,7 +74,7 @@ impl Db {
         &self,
         token_hash: &str,
         now_ms: i64,
-    ) -> AppResult<Option<Device>> {
+    ) -> DbResult<Option<Device>> {
         if !is_sha256_hex(token_hash) {
             return Ok(None);
         }
@@ -111,7 +111,7 @@ impl Db {
     }
 
     /// Accounts linked to a device (for `GET /v1/me`).
-    pub async fn device_accounts(&self, device_id: i64) -> AppResult<Vec<DeviceAccountSummary>> {
+    pub async fn device_accounts(&self, device_id: i64) -> DbResult<Vec<DeviceAccountSummary>> {
         let rows = sqlx::query(
             "SELECT a.id, a.provider, a.email, a.status \
              FROM accounts a \
@@ -140,7 +140,7 @@ impl Db {
     }
 
     /// Link additional accounts to an existing device.
-    pub async fn link_device_accounts(&self, device_id: i64, account_ids: &[i64]) -> AppResult<()> {
+    pub async fn link_device_accounts(&self, device_id: i64, account_ids: &[i64]) -> DbResult<()> {
         let mut tx = self.begin_immediate().await?;
         insert_device_accounts(&mut tx, device_id, account_ids).await?;
         tx.commit().await?;
@@ -149,7 +149,7 @@ impl Db {
 
     /// Fetch a single claimed paired device by id. Rows awaiting TV poll
     /// completion are excluded.
-    pub async fn get_device(&self, device_id: i64) -> AppResult<Option<Device>> {
+    pub async fn get_device(&self, device_id: i64) -> DbResult<Option<Device>> {
         let row = sqlx::query(
             "SELECT id, name, slideshow_seed, created_at, last_seen \
              FROM claimed_devices \
@@ -162,9 +162,9 @@ impl Db {
     }
 
     /// Atomically replace the set of accounts linked to a claimed paired
-    /// device. Returns [`AppError::NotFound`] if the device does not exist
+    /// device. Returns `false`, changing nothing, if the device does not exist
     /// (or is still unclaimed).
-    pub async fn set_device_accounts(&self, device_id: i64, account_ids: &[i64]) -> AppResult<()> {
+    pub async fn set_device_accounts(&self, device_id: i64, account_ids: &[i64]) -> DbResult<bool> {
         let mut tx = self.begin_immediate().await?;
         let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM claimed_devices WHERE id = ?")
             .bind(device_id)
@@ -172,7 +172,7 @@ impl Db {
             .await?;
         if exists.is_none() {
             rollback_tx(tx).await;
-            return Err(AppError::NotFound);
+            return Ok(false);
         }
 
         sqlx::query("DELETE FROM device_accounts WHERE device_id = ?")
@@ -181,12 +181,12 @@ impl Db {
             .await?;
         insert_device_accounts(&mut tx, device_id, account_ids).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Grant every currently claimed paired device access to `account_id`.
     /// Returns the number of devices newly linked to `account_id`.
-    pub async fn link_account_to_all_devices(&self, account_id: i64) -> AppResult<u64> {
+    pub async fn link_account_to_all_devices(&self, account_id: i64) -> DbResult<u64> {
         let mut tx = self.begin_immediate().await?;
         let res = sqlx::query(
             "INSERT INTO device_accounts (device_id, account_id) \
@@ -204,7 +204,7 @@ impl Db {
 
     /// Permanently revoke and delete a claimed paired device (and cascade its
     /// `device_accounts` links). Returns `true` if a device row was deleted.
-    pub async fn revoke_device(&self, device_id: i64) -> AppResult<bool> {
+    pub async fn revoke_device(&self, device_id: i64) -> DbResult<bool> {
         let mut tx = self.begin_immediate().await?;
         let res = sqlx::query(
             "DELETE FROM devices WHERE id IN (SELECT id FROM claimed_devices WHERE id = ?)",
@@ -218,7 +218,7 @@ impl Db {
 
     /// List all claimed paired devices ordered by creation id.
     /// Rows awaiting TV poll completion are excluded.
-    pub async fn list_devices(&self) -> AppResult<Vec<Device>> {
+    pub async fn list_devices(&self) -> DbResult<Vec<Device>> {
         let rows = sqlx::query(
             "SELECT id, name, slideshow_seed, created_at, last_seen \
              FROM claimed_devices \
@@ -230,7 +230,7 @@ impl Db {
     }
 
     /// Dashboard overview of claimed paired devices with linked-account counts.
-    pub async fn list_device_dashboard(&self) -> AppResult<Vec<DeviceDashboardRow>> {
+    pub async fn list_device_dashboard(&self) -> DbResult<Vec<DeviceDashboardRow>> {
         let rows = sqlx::query(
             "SELECT \
                  d.id, d.name, d.created_at, d.last_seen, \

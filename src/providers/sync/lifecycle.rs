@@ -3,8 +3,8 @@
 
 use crate::db::Db;
 use crate::db::accounts::{AccountStatus, SealedAccount};
-use crate::error::{AppError, AppResult};
 use crate::model::ProviderKind;
+use crate::providers::error::{SyncError, SyncResult};
 
 use crate::providers::model::SyncReport;
 
@@ -17,9 +17,9 @@ pub(crate) enum SyncPhase {
 /// Compute the [`AccountStatus`] to persist after a sync attempt fails, or
 /// `None` if `accounts.status` should be left untouched.
 ///
-/// - [`AppError::NeedsRelink`] always transitions the account to
+/// - [`SyncError::NeedsRelink`] always transitions the account to
 ///   [`AccountStatus::NeedsRelink`].
-/// - [`AppError::SyncConflict`] leaves the status untouched so a losing
+/// - [`SyncError::Conflict`] leaves the status untouched so a losing
 ///   concurrent sync does not clobber the active/relinked account status.
 /// - Any other error leaves the status untouched when [`AccountStatus::Syncing`]
 ///   was never entered (e.g. local secret decryption failed, or the account was
@@ -30,32 +30,17 @@ pub(crate) enum SyncPhase {
 pub(crate) fn status_after_sync_error(
     prior_status: AccountStatus,
     phase: SyncPhase,
-    err: &AppError,
+    err: &SyncError,
 ) -> Option<AccountStatus> {
     match err {
-        AppError::NeedsRelink => Some(AccountStatus::NeedsRelink),
-        AppError::SyncConflict => None,
-        AppError::Config(_)
-        | AppError::Db(_)
-        | AppError::Migrate(_)
-        | AppError::Io(_)
-        | AppError::Crypto(_)
-        | AppError::BadRequest(_)
-        | AppError::Forbidden(_)
-        | AppError::Unauthorized(_)
-        | AppError::NotFound
-        | AppError::MethodNotAllowed
-        | AppError::PayloadTooLarge(_)
-        | AppError::UnsupportedMediaType(_)
-        | AppError::CacheLocked
-        | AppError::PairingExpired
-        | AppError::PairingLocked
-        | AppError::PairingAlreadyApproved
-        | AppError::RateLimited { .. }
-        | AppError::Cancelled
-        | AppError::SyncTokenRejected(_)
-        | AppError::Upstream(_)
-        | AppError::Internal(_) => match phase {
+        SyncError::NeedsRelink => Some(AccountStatus::NeedsRelink),
+        SyncError::Conflict => None,
+        SyncError::TokenRejected(_)
+        | SyncError::Cancelled
+        | SyncError::Upstream(_)
+        | SyncError::NotFound
+        | SyncError::Db(_)
+        | SyncError::Internal(_) => match phase {
             SyncPhase::BeforeSyncing => None,
             SyncPhase::Syncing => match prior_status {
                 AccountStatus::NeedsRelink => Some(AccountStatus::NeedsRelink),
@@ -79,26 +64,26 @@ pub(crate) fn status_after_sync_error(
 /// - Accounts in [`AccountStatus::Ok`] (or a stale [`AccountStatus::Syncing`])
 ///   enter [`AccountStatus::Syncing`], transition to [`AccountStatus::Ok`] on
 ///   success or non-relink failure, and transition to
-///   [`AccountStatus::NeedsRelink`] on [`AppError::NeedsRelink`].
+///   [`AccountStatus::NeedsRelink`] on [`SyncError::NeedsRelink`].
 pub(crate) async fn sync_lifecycle<C, D, F, Fut>(
     db: &Db,
     account_id: i64,
     provider: ProviderKind,
     decode: D,
     run_sync: F,
-) -> AppResult<SyncReport>
+) -> SyncResult<SyncReport>
 where
-    D: FnOnce(&SealedAccount) -> AppResult<C>,
+    D: FnOnce(&SealedAccount) -> SyncResult<C>,
     F: FnOnce(C) -> Fut,
-    Fut: Future<Output = AppResult<SyncReport>>,
+    Fut: Future<Output = SyncResult<SyncReport>>,
 {
     let sealed = db
         .get_sealed_account(account_id)
         .await?
-        .ok_or(AppError::NotFound)?;
+        .ok_or(SyncError::NotFound)?;
     let account = &sealed.account;
     if account.provider != provider {
-        return Err(AppError::Internal(format!(
+        return Err(SyncError::Internal(format!(
             "account {account_id} is provider {}, expected {}",
             account.provider.as_str(),
             provider.as_str()
@@ -108,7 +93,7 @@ where
     let secret_generation = account.secret_generation;
     let mut phase = SyncPhase::BeforeSyncing;
 
-    let result: AppResult<SyncReport> = async {
+    let result: SyncResult<SyncReport> = async {
         let credentials = decode(&sealed)?;
 
         if prior_status != AccountStatus::NeedsRelink {
@@ -120,7 +105,7 @@ where
                 )
                 .await?;
             if !updated {
-                return Err(AppError::SyncConflict);
+                return Err(SyncError::Conflict);
             }
             phase = SyncPhase::Syncing;
         }
@@ -166,7 +151,7 @@ where
                             db_error = %db_err,
                             "failed to update account status after sync error"
                         );
-                        return Err(db_err);
+                        return Err(db_err.into());
                     }
                 }
             }

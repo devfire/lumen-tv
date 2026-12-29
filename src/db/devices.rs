@@ -14,13 +14,16 @@
 
 use sqlx::Row;
 
+use crate::crypto::CryptoError;
 use crate::crypto::SecretText;
 use crate::db::accounts::AccountStatus;
-use crate::error::{AppError, AppResult};
+use crate::db::error::DbResult;
 use crate::model::ProviderKind;
 
 mod pairing;
 mod store;
+
+pub use pairing::PairingError;
 
 #[cfg(test)]
 mod tests;
@@ -94,12 +97,12 @@ pub enum PollOutcome {
 }
 
 /// Generate an 8-character unambiguous user code formatted as `XXXX-XXXX`.
-pub fn generate_user_code() -> AppResult<String> {
+pub fn generate_user_code() -> DbResult<String> {
     let mut out = String::with_capacity(USER_CODE_LEN + 1);
     let mut count = 0usize;
     let mut buf = [0u8; 16];
     while count < USER_CODE_LEN {
-        getrandom::fill(&mut buf).map_err(|_| AppError::Crypto("rng failure"))?;
+        getrandom::fill(&mut buf).map_err(|_| CryptoError::Failed("rng failure"))?;
         for byte in buf {
             if byte >= USER_CODE_REJECTION_LIMIT {
                 continue;
@@ -111,7 +114,7 @@ pub fn generate_user_code() -> AppResult<String> {
             let ch = USER_CODE_ALPHABET
                 .get(idx)
                 .copied()
-                .ok_or(AppError::Crypto("user code alphabet index out of range"))?;
+                .ok_or(CryptoError::Failed("user code alphabet index out of range"))?;
             out.push(char::from(ch));
             count += 1;
             if count == USER_CODE_LEN {
@@ -143,9 +146,9 @@ pub fn normalize_user_code(input: &str) -> Option<String> {
     (cleaned.len() == USER_CODE_LEN).then_some(cleaned)
 }
 
-fn generate_slideshow_seed() -> AppResult<u64> {
+fn generate_slideshow_seed() -> DbResult<u64> {
     let mut raw = [0u8; 8];
-    getrandom::fill(&mut raw).map_err(|_| AppError::Crypto("rng failure"))?;
+    getrandom::fill(&mut raw).map_err(|_| CryptoError::Failed("rng failure"))?;
     Ok(u64::from_le_bytes(raw))
 }
 
@@ -157,7 +160,7 @@ fn sanitize_device_name(name: &str) -> String {
     trimmed.chars().take(MAX_DEVICE_NAME_CHARS).collect()
 }
 
-fn device_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<Device> {
+fn device_from_row(row: &sqlx::sqlite::SqliteRow) -> DbResult<Device> {
     let seed_signed: i64 = row.try_get("slideshow_seed")?;
     Ok(Device {
         id: row.try_get("id")?,
@@ -172,7 +175,7 @@ async fn insert_device_accounts(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     device_id: i64,
     account_ids: &[i64],
-) -> AppResult<()> {
+) -> DbResult<()> {
     for &account_id in account_ids {
         // Target only the composite primary key so duplicate account_ids are
         // deduplicated without suppressing other constraint errors.

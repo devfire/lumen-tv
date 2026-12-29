@@ -8,8 +8,6 @@
 //! Invariants: parsing never panics on malformed or truncated input, and
 //! nesting is depth-capped by callers via [`sub_fields`].
 
-use crate::error::AppError;
-
 pub const MAX_PROTO_DEPTH: usize = 8;
 /// Maximum legal protobuf field number (`2^29 - 1`, per the protobuf wire spec).
 pub const MAX_FIELD_NUMBER: u32 = 536_870_911;
@@ -52,12 +50,6 @@ pub enum WireError {
     TooDeep,
     #[error("template missing field 1")]
     MissingTemplateField,
-}
-
-impl From<WireError> for AppError {
-    fn from(e: WireError) -> Self {
-        Self::Upstream(format!("protobuf decode failed: {e}"))
-    }
 }
 
 pub type WireResult<T> = Result<T, WireError>;

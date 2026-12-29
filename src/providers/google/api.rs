@@ -31,8 +31,9 @@ pub use video::{SignedVideoUrl, VideoQuality, VideoStreamAttempt, video_url};
 
 use std::time::Duration;
 
-use crate::error::AppResult;
-use crate::providers::http::{RetryPolicy, api_client, build_client, client_builder};
+use crate::providers::http::{
+    ClientBuildError, RetryPolicy, api_client, build_client, client_builder,
+};
 
 const LIBRARY_ENDPOINT: &str =
     "https://photosdata-pa.googleapis.com/6439526531001121323/18047484249733410717";
@@ -67,7 +68,7 @@ fn library_retry_policy() -> RetryPolicy {
 /// timeout so long videos stream cleanly; per-header and per-chunk timeouts
 /// are enforced explicitly, redirects disabled, gzip disabled for clean
 /// `Range` / `Content-Length` proxying).
-pub fn video_stream_http_client() -> AppResult<reqwest::Client> {
+pub fn video_stream_http_client() -> Result<reqwest::Client, ClientBuildError> {
     build_client(client_builder())
 }
 
@@ -81,7 +82,7 @@ pub struct GoogleApi {
 }
 
 impl GoogleApi {
-    pub fn new() -> AppResult<Self> {
+    pub fn new() -> Result<Self, ClientBuildError> {
         Ok(Self {
             client: api_client()?,
             stream_client: video_stream_http_client()?,

@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
+use super::{CliError, CliResult};
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::accounts::Account;
-use lumen_tv::error::AppError;
 use lumen_tv::model::ProviderKind;
 use lumen_tv::providers::amazon::api::AmazonApi;
 use lumen_tv::providers::amazon::link_amazon_account;
@@ -16,7 +16,7 @@ use lumen_tv::providers::model::CachePurgeTarget;
 use super::args::AmazonCommand;
 use super::shared::{sync_accounts, unlink, with_db};
 
-pub(super) async fn run(action: AmazonCommand, config_path: &Path) -> Result<(), AppError> {
+pub(super) async fn run(action: AmazonCommand, config_path: &Path) -> CliResult {
     match action {
         AmazonCommand::Link {
             email,
@@ -37,9 +37,9 @@ async fn link(
     cookies: Option<SecretText>,
     tld: Option<&str>,
     link_devices: bool,
-) -> Result<(), AppError> {
+) -> CliResult {
     let cookies = cookies.ok_or_else(|| {
-        AppError::BadRequest(
+        CliError::BadRequest(
             "pass --cookies <cookie-header> or set LUMEN_AMAZON_COOKIES".to_string(),
         )
     })?;
@@ -69,7 +69,7 @@ async fn link(
     .await
 }
 
-async fn sync(config_path: &Path, account_id: Option<i64>, resync: bool) -> Result<(), AppError> {
+async fn sync(config_path: &Path, account_id: Option<i64>, resync: bool) -> CliResult {
     with_db(config_path, async |cfg, db| {
         let key = MasterKey::load(cfg.secret_key(), &cfg.secret_key_path())?;
         let api = AmazonApi::new()?;
@@ -81,7 +81,7 @@ async fn sync(config_path: &Path, account_id: Option<i64>, resync: bool) -> Resu
             account_id,
             resync,
             "no linked Amazon Photos account to sync (run `lumen amazon link` first)",
-            async |account: &Account| -> Result<String, AppError> {
+            async |account: &Account| -> CliResult<String> {
                 let report = sync_amazon_lifecycle(db, account.id, &key, |cookies| {
                     let api = &api;
                     let account_id = account.id;

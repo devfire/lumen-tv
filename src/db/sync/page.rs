@@ -3,9 +3,9 @@
 
 use sqlx::Row;
 
+use crate::db::error::{CommitError, DbError, DbResult};
 use crate::db::media::is_slideshow_eligible;
 use crate::db::{Db, now_ms, rollback_tx};
-use crate::error::{AppError, AppResult};
 use crate::model::ProviderKind;
 use crate::model::{CollectionItem, LibraryPage, MediaItem};
 
@@ -22,7 +22,7 @@ async fn purge_cache_entries_for_key(
     account_id: i64,
     provider_key: &str,
     purged: &mut Vec<PurgedCacheFile>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     let rows = sqlx::query(
         "DELETE FROM cache_entries \
          WHERE account_id = ? AND provider_key = ? \
@@ -38,7 +38,7 @@ async fn purge_cache_entries_for_key(
 fn collect_purged_cache_files(
     rows: Vec<sqlx::sqlite::SqliteRow>,
     purged: &mut Vec<PurgedCacheFile>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     for row in rows {
         let path: Option<String> = row.try_get("path")?;
         if let Some(path) = path {
@@ -59,7 +59,7 @@ async fn claim_sync_state_transition(
     next: &SyncState,
     next_generation: i64,
     last_sync_at: Option<i64>,
-) -> AppResult<Option<i64>> {
+) -> DbResult<Option<i64>> {
     let next_tokens = next.persisted_tokens();
     match expected.version {
         None => {
@@ -88,7 +88,7 @@ async fn claim_sync_state_transition(
         Some(expected_version) => {
             let next_version = expected_version
                 .checked_add(1)
-                .ok_or_else(|| AppError::Internal("sync_state version overflow".to_string()))?;
+                .ok_or_else(|| DbError::Internal("sync_state version overflow".to_string()))?;
             let exp_tokens = expected.state.persisted_tokens();
             let res = sqlx::query(
                 "UPDATE sync_state \
@@ -136,14 +136,14 @@ async fn upsert_media_items(
     items: &[MediaItem],
     next_generation: i64,
     purged_cache_files: &mut Vec<PurgedCacheFile>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     // `file_name`, `size_bytes`, and `is_favorite` are intentionally
     // mirrored from providers for future filtering/admin inspection even
     // though current slideshow read queries do not select them.
     // `accounts.provider` is CHECK-constrained to google/amazon, so an
     // unparseable value is a broken invariant, not user input.
     let provider = ProviderKind::parse(account_provider).ok_or_else(|| {
-        AppError::Internal(format!(
+        DbError::Internal(format!(
             "unknown provider {account_provider:?} on account {account_id}"
         ))
     })?;
@@ -211,7 +211,7 @@ async fn delete_media_items(
     account_id: i64,
     deletions: &[String],
     purged_cache_files: &mut Vec<PurgedCacheFile>,
-) -> AppResult<()> {
+) -> DbResult<()> {
     for key in deletions {
         purge_cache_entries_for_key(tx, account_id, key, purged_cache_files).await?;
         sqlx::query("DELETE FROM media_items WHERE account_id = ? AND provider_key = ?")
@@ -228,7 +228,7 @@ async fn upsert_albums(
     account_id: i64,
     collections: &[CollectionItem],
     next_generation: i64,
-) -> AppResult<()> {
+) -> DbResult<()> {
     for coll in collections {
         let now = now_ms();
         sqlx::query(
@@ -260,7 +260,7 @@ async fn delete_albums(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     account_id: i64,
     collection_deletions: &[String],
-) -> AppResult<()> {
+) -> DbResult<()> {
     for key in collection_deletions {
         sqlx::query("DELETE FROM albums WHERE account_id = ? AND provider_key = ?")
             .bind(account_id)
@@ -276,7 +276,7 @@ async fn sweep_stale_generation(
     account_id: i64,
     next_generation: i64,
     purged_cache_files: &mut Vec<PurgedCacheFile>,
-) -> AppResult<(u64, u64)> {
+) -> DbResult<(u64, u64)> {
     let swept_cache_rows = sqlx::query(
         "DELETE FROM cache_entries \
          WHERE account_id = ? \
@@ -311,7 +311,7 @@ async fn sweep_stale_generation(
 impl Db {
     /// Apply one fetched page and advance the state atomically using
     /// compare-and-swap against `expected`. Returns the updated [`SyncPageCommit`]
-    /// on success, or [`AppError::SyncConflict`] (with the entire transaction
+    /// on success, or [`CommitError::Conflict`] (with the entire transaction
     /// rolled back) if another sync process concurrently modified `sync_state`.
     pub async fn apply_sync_page(
         &self,
@@ -320,7 +320,7 @@ impl Db {
         page: &LibraryPage,
         next: &SyncState,
         gen_op: SyncGenerationOp,
-    ) -> AppResult<SyncPageCommit> {
+    ) -> Result<SyncPageCommit, CommitError> {
         next.validate_for_persist()?;
         let (next_generation, sweep) = gen_op.resolve(expected.sync_generation, next)?;
         let last_sync_at: Option<i64> =
@@ -342,7 +342,7 @@ impl Db {
         .await?
         else {
             rollback_tx(tx).await;
-            return Err(AppError::SyncConflict);
+            return Err(CommitError::Conflict);
         };
 
         let account_provider: String =
@@ -354,7 +354,7 @@ impl Db {
                 Some(p) => p,
                 None => {
                     rollback_tx(tx).await;
-                    return Err(AppError::NotFound);
+                    return Err(CommitError::AccountGone);
                 }
             };
 

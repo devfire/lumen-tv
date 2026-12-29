@@ -6,7 +6,7 @@
 //! committed page — never half a page, never a token advanced past its
 //! items.
 
-use crate::error::{AppError, AppResult};
+use crate::db::error::{DbError, DbResult};
 
 mod cursor;
 mod page;
@@ -98,24 +98,24 @@ impl SyncState {
         }
     }
 
-    fn validate_for_persist(&self) -> AppResult<()> {
+    fn validate_for_persist(&self) -> DbResult<()> {
         match self {
-            Self::Ready { sync_token, .. } if sync_token.is_empty() => Err(AppError::Internal(
+            Self::Ready { sync_token, .. } if sync_token.is_empty() => Err(DbError::Internal(
                 "cannot persist sync_state 'ready' with empty sync_token".to_string(),
             )),
             Self::Ready {
                 cycle: Some(cycle), ..
-            } if cycle.resume_token.is_empty() => Err(AppError::Internal(
+            } if cycle.resume_token.is_empty() => Err(DbError::Internal(
                 "cannot persist sync_state 'ready' delta cycle with empty resume_token".to_string(),
             )),
             Self::Ready {
                 cycle: Some(cycle), ..
-            } if cycle.pending_sync_token.is_empty() => Err(AppError::Internal(
+            } if cycle.pending_sync_token.is_empty() => Err(DbError::Internal(
                 "cannot persist sync_state 'ready' delta cycle with empty pending_sync_token"
                     .to_string(),
             )),
             Self::Initializing { resume_token, .. } if resume_token.is_empty() => {
-                Err(AppError::Internal(
+                Err(DbError::Internal(
                     "cannot persist sync_state 'initializing' with empty resume_token".to_string(),
                 ))
             }
@@ -153,13 +153,13 @@ pub enum SyncGenerationOp {
 }
 
 impl SyncGenerationOp {
-    fn resolve(self, current_generation: i64, next: &SyncState) -> AppResult<(i64, bool)> {
+    fn resolve(self, current_generation: i64, next: &SyncState) -> DbResult<(i64, bool)> {
         let (next_generation, sweep) = match self {
             Self::Preserve => (current_generation, false),
             Self::Stamp { generation } => (generation, false),
             Self::StampAndSweep { generation } => {
                 if !matches!(next, SyncState::Ready { cycle: None, .. }) {
-                    return Err(AppError::Internal(
+                    return Err(DbError::Internal(
                         "cannot sweep stale media items unless transitioning to ready without an active delta cycle"
                             .to_string(),
                     ));
@@ -168,12 +168,12 @@ impl SyncGenerationOp {
             }
         };
         if next_generation < 0 {
-            return Err(AppError::Internal(format!(
+            return Err(DbError::Internal(format!(
                 "cannot persist negative sync_generation {next_generation}"
             )));
         }
         if next_generation < current_generation {
-            return Err(AppError::Internal(format!(
+            return Err(DbError::Internal(format!(
                 "sync_generation cannot decrease from {current_generation} to {next_generation}"
             )));
         }

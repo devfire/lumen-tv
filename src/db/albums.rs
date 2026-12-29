@@ -7,7 +7,7 @@
 
 use sqlx::{Row, SqliteExecutor};
 
-use crate::error::AppResult;
+use crate::db::error::DbResult;
 
 use super::media::{dedup_group_sql, representative_order_sql, slideshow_eligible_sql};
 use super::{Db, ReadTx};
@@ -40,7 +40,7 @@ pub struct AlbumSummary {
     pub cover_media_id: Option<i64>,
 }
 
-fn album_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<AlbumRecord> {
+fn album_from_row(row: &sqlx::sqlite::SqliteRow) -> DbResult<AlbumRecord> {
     Ok(AlbumRecord {
         id: row.try_get("id")?,
         account_id: row.try_get("account_id")?,
@@ -55,7 +55,7 @@ fn album_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<AlbumRecord> {
 async fn list_albums_for_device_exec<'e, E>(
     executor: E,
     device_id: i64,
-) -> AppResult<Vec<AlbumSummary>>
+) -> DbResult<Vec<AlbumSummary>>
 where
     E: SqliteExecutor<'e>,
 {
@@ -111,7 +111,7 @@ impl ReadTx<'_> {
     /// List all albums visible to `device_id` that have at least one eligible
     /// slideshow photo, ordered by title, each with its eligible deduplicated
     /// photo count and a deterministic cover (lowest representative media id).
-    pub async fn list_albums_for_device(&mut self, device_id: i64) -> AppResult<Vec<AlbumSummary>> {
+    pub async fn list_albums_for_device(&mut self, device_id: i64) -> DbResult<Vec<AlbumSummary>> {
         list_albums_for_device_exec(&mut *self.tx, device_id).await
     }
 }
@@ -123,7 +123,7 @@ impl Db {
         &self,
         device_id: i64,
         album_id: i64,
-    ) -> AppResult<Option<AlbumRecord>> {
+    ) -> DbResult<Option<AlbumRecord>> {
         let row = sqlx::query(
             "SELECT a.id, a.account_id, a.provider_key, a.title, a.item_count, \
                     a.collection_type, a.created_at \

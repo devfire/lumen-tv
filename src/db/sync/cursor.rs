@@ -2,8 +2,8 @@
 
 use sqlx::Row;
 
+use crate::db::error::{CommitError, DbError, DbResult};
 use crate::db::{Db, rollback_tx};
-use crate::error::{AppError, AppResult};
 
 use super::{DeltaCycle, SyncCursor, SyncState};
 
@@ -11,7 +11,7 @@ impl Db {
     /// Load the account's sync state, optimistic-concurrency version, and
     /// monotonic `sync_generation`; a missing row is `Uninitialized` with
     /// `version: None` and `sync_generation: 0`.
-    pub async fn load_sync_cursor(&self, account_id: i64) -> AppResult<SyncCursor> {
+    pub async fn load_sync_cursor(&self, account_id: i64) -> DbResult<SyncCursor> {
         let row = sqlx::query(
             "SELECT status, sync_token, resume_token, pending_sync_token, \
                     pending_trigger_next, sync_generation, version \
@@ -36,7 +36,7 @@ impl Db {
         let version: i64 = row.try_get("version")?;
 
         if sync_generation < 0 {
-            return Err(AppError::Internal(format!(
+            return Err(DbError::Internal(format!(
                 "corrupt sync_state for account {account_id}: negative sync_generation {sync_generation}"
             )));
         }
@@ -44,7 +44,7 @@ impl Db {
             0 => false,
             1 => true,
             other => {
-                return Err(AppError::Internal(format!(
+                return Err(DbError::Internal(format!(
                     "corrupt sync_state for account {account_id}: invalid pending_trigger_next {other}"
                 )));
             }
@@ -67,7 +67,7 @@ impl Db {
 
     /// Record a sync failure without touching tokens, so the next run
     /// resumes exactly where this one stopped.
-    pub async fn set_sync_error(&self, account_id: i64, message: &str) -> AppResult<()> {
+    pub async fn set_sync_error(&self, account_id: i64, message: &str) -> DbResult<()> {
         sqlx::query(
             "INSERT INTO sync_state (account_id, status, last_error) VALUES (?, 'uninitialized', ?) \
              ON CONFLICT (account_id) DO UPDATE SET last_error = excluded.last_error",
@@ -87,7 +87,7 @@ impl Db {
         account_id: i64,
         expected_version: Option<i64>,
         message: &str,
-    ) -> AppResult<bool> {
+    ) -> DbResult<bool> {
         let res = match expected_version {
             None => {
                 sqlx::query(
@@ -119,20 +119,20 @@ impl Db {
     /// compare-and-swap, preserving `sync_generation`, clearing tokens,
     /// bumping `version`, and optionally recording `last_error`.
     ///
-    /// Returns [`AppError::SyncConflict`] if another writer concurrently
+    /// Returns [`CommitError::Conflict`] if another writer concurrently
     /// modified `sync_state`.
     pub async fn mark_needs_resync_if_cursor(
         &self,
         account_id: i64,
         expected: &SyncCursor,
         last_error: Option<&str>,
-    ) -> AppResult<SyncCursor> {
+    ) -> Result<SyncCursor, CommitError> {
         let Some(expected_version) = expected.version else {
-            return Err(AppError::SyncConflict);
+            return Err(CommitError::Conflict);
         };
         let next_version = expected_version
             .checked_add(1)
-            .ok_or_else(|| AppError::Internal("sync_state version overflow".to_string()))?;
+            .ok_or_else(|| DbError::Internal("sync_state version overflow".to_string()))?;
         let exp_tokens = expected.state.persisted_tokens();
         let mut tx = self.begin_immediate().await?;
         let res = sqlx::query(
@@ -167,7 +167,7 @@ impl Db {
         .await?;
         if res.rows_affected() != 1 {
             rollback_tx(tx).await;
-            return Err(AppError::SyncConflict);
+            return Err(CommitError::Conflict);
         }
         tx.commit().await?;
         Ok(SyncCursor {
@@ -183,7 +183,7 @@ impl Db {
     /// Returns `Ok(true)` if the state was transitioned to `NeedsResync`,
     /// or `Ok(false)` if the account is already `Uninitialized` or
     /// `NeedsResync` (so its next sync will already be a full init).
-    pub async fn request_resync(&self, account_id: i64) -> AppResult<bool> {
+    pub async fn request_resync(&self, account_id: i64) -> Result<bool, CommitError> {
         let cursor = self.load_sync_cursor(account_id).await?;
         match cursor.state {
             SyncState::Uninitialized | SyncState::NeedsResync => Ok(false),
@@ -203,12 +203,12 @@ fn decode_sync_state(
     resume_token: Option<String>,
     pending_sync_token: Option<String>,
     trigger_next: bool,
-) -> AppResult<SyncState> {
+) -> DbResult<SyncState> {
     match status {
         "uninitialized" => Ok(SyncState::Uninitialized),
         "initializing" => {
             let resume_token = resume_token.filter(|s| !s.is_empty()).ok_or_else(|| {
-                AppError::Internal(format!(
+                DbError::Internal(format!(
                     "corrupt sync_state for account {account_id}: status 'initializing' missing resume_token"
                 ))
             })?;
@@ -219,7 +219,7 @@ fn decode_sync_state(
         }
         "ready" => {
             let sync_token = sync_token.filter(|s| !s.is_empty()).ok_or_else(|| {
-                AppError::Internal(format!(
+                DbError::Internal(format!(
                     "corrupt sync_state for account {account_id}: status 'ready' missing sync_token"
                 ))
             })?;
@@ -228,7 +228,7 @@ fn decode_sync_state(
             let cycle = match (resume, pending) {
                 (None, None) => {
                     if trigger_next {
-                        return Err(AppError::Internal(format!(
+                        return Err(DbError::Internal(format!(
                             "corrupt sync_state for account {account_id}: status 'ready' has pending_trigger_next without active delta cycle"
                         )));
                     }
@@ -240,12 +240,12 @@ fn decode_sync_state(
                     trigger_next,
                 }),
                 (Some(_), None) => {
-                    return Err(AppError::Internal(format!(
+                    return Err(DbError::Internal(format!(
                         "corrupt sync_state for account {account_id}: status 'ready' has resume_token without pending_sync_token"
                     )));
                 }
                 (None, Some(_)) => {
-                    return Err(AppError::Internal(format!(
+                    return Err(DbError::Internal(format!(
                         "corrupt sync_state for account {account_id}: status 'ready' has pending_sync_token without resume_token"
                     )));
                 }
@@ -253,7 +253,7 @@ fn decode_sync_state(
             Ok(SyncState::Ready { sync_token, cycle })
         }
         "needs_resync" => Ok(SyncState::NeedsResync),
-        other => Err(AppError::Internal(format!(
+        other => Err(DbError::Internal(format!(
             "corrupt sync_state for account {account_id}: unknown status '{other}'"
         ))),
     }

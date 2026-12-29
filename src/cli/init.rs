@@ -3,12 +3,12 @@
 use std::io::Write;
 use std::path::Path;
 
+use super::CliResult;
 use lumen_tv::config::Config;
 use lumen_tv::crypto::MasterKey;
 use lumen_tv::db::Db;
-use lumen_tv::error::AppError;
 
-pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
+pub(super) async fn run(config_path: &Path) -> CliResult {
     // Load TOML alone first so unreadable/corrupt configs fail loudly and
     // transient env overrides (LUMEN_DATA_DIR / LUMEN_BIND) are not
     // persisted into a newly generated config.toml.
@@ -39,7 +39,7 @@ pub(super) async fn run(config_path: &Path) -> Result<(), AppError> {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 println!("config exists, kept: {}", config_path.display());
             }
-            Err(err) => return Err(AppError::Io(err)),
+            Err(err) => return Err(err.into()),
         }
     } else {
         println!("config exists, kept: {}", config_path.display());

@@ -1,6 +1,5 @@
 use crate::crypto::sha256_hex;
 use crate::db::devices::{PAIRING_TTL_MS, PollOutcome};
-use crate::error::AppError;
 
 use super::{assert_foreign_key_error, setup_db};
 
@@ -225,12 +224,12 @@ async fn set_device_accounts_replaces_links_and_rejects_missing_or_pending_devic
             .is_empty()
     );
 
-    // Missing device returns NotFound.
-    let err = db
-        .set_device_accounts(999_999, &[acct1])
-        .await
-        .expect_err("missing device");
-    assert!(matches!(err, AppError::NotFound));
+    // A missing device reports that nothing changed.
+    assert!(
+        !db.set_device_accounts(999_999, &[acct1])
+            .await
+            .expect("missing device")
+    );
 
     // Unclaimed pending device is excluded from get_device & set_device_accounts.
     let started = db
@@ -242,11 +241,11 @@ async fn set_device_accounts_replaces_links_and_rejects_missing_or_pending_devic
         .await
         .expect("approve");
     assert!(db.get_device(pending.id).await.expect("get").is_none());
-    let err = db
-        .set_device_accounts(pending.id, &[acct1])
-        .await
-        .expect_err("pending device");
-    assert!(matches!(err, AppError::NotFound));
+    assert!(
+        !db.set_device_accounts(pending.id, &[acct1])
+            .await
+            .expect("pending device")
+    );
 }
 
 #[tokio::test]

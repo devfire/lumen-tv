@@ -4,22 +4,22 @@
 
 use std::path::Path;
 
+use super::{CliError, CliResult};
 use lumen_tv::cache::{SystemClock, gc_offline, purge_cache_files};
 use lumen_tv::config::Config;
 use lumen_tv::db::Db;
 use lumen_tv::db::accounts::Account;
-use lumen_tv::error::AppError;
 use lumen_tv::model::ProviderKind;
 
 /// Open the existing DB, migrate it, run `f`, and always close the DB.
 /// The result of `f` (or of migration) is returned unchanged.
-pub(super) async fn with_db<F>(config_path: &Path, f: F) -> Result<(), AppError>
+pub(super) async fn with_db<F>(config_path: &Path, f: F) -> CliResult
 where
-    F: AsyncFnOnce(&Config, &Db) -> Result<(), AppError>,
+    F: AsyncFnOnce(&Config, &Db) -> CliResult,
 {
     let cfg = Config::load(config_path)?;
     let db = Db::open_existing(&cfg.db_path()).await?;
-    let res: Result<(), AppError> = async {
+    let res: CliResult = async {
         db.migrate().await?;
         f(&cfg, &db).await
     }
@@ -42,22 +42,22 @@ pub(super) async fn unlink(
     config_path: &Path,
     provider: ProviderKind,
     account_id: i64,
-) -> Result<(), AppError> {
+) -> CliResult {
     with_db(
         config_path,
-        async |cfg: &Config, db: &Db| -> Result<(), AppError> {
+        async |cfg: &Config, db: &Db| -> CliResult {
             let Some(existing) = db.get_account(account_id).await? else {
-                return Err(AppError::NotFound);
+                return Err(CliError::NotFound.into());
             };
             if existing.provider != provider {
-                return Err(AppError::BadRequest(format!(
+                return Err(CliError::BadRequest(format!(
                     "account {account_id} is provider {}, not {}",
                     existing.provider.as_str(),
                     provider.as_str()
-                )));
+                )).into());
             }
             let Some(deleted) = db.delete_account(account_id).await? else {
-                return Err(AppError::NotFound);
+                return Err(CliError::NotFound.into());
             };
             let purged = purge_cache_files(&cfg.cache_dir(), &deleted.purged_cache_files).await;
             // Mirror the web unlink path: run cache GC so orphaned
@@ -97,9 +97,9 @@ pub(super) async fn sync_accounts<F>(
     resync: bool,
     empty_message: &str,
     mut run_one: F,
-) -> Result<(), AppError>
+) -> CliResult
 where
-    F: AsyncFnMut(&Account) -> Result<String, AppError>,
+    F: AsyncFnMut(&Account) -> CliResult<String>,
 {
     let accounts: Vec<Account> = db
         .list_accounts()
@@ -109,7 +109,7 @@ where
         .filter(|a| account_id.is_none_or(|want| a.id == want))
         .collect();
     if accounts.is_empty() {
-        return Err(AppError::BadRequest(empty_message.to_string()));
+        return Err(CliError::BadRequest(empty_message.to_string()).into());
     }
     let mut failures = 0usize;
     for account in &accounts {
@@ -128,9 +128,7 @@ where
         }
     }
     if failures > 0 {
-        return Err(AppError::Upstream(format!(
-            "{failures} account(s) failed to sync"
-        )));
+        return Err(CliError::SyncFailed(failures).into());
     }
     Ok(())
 }

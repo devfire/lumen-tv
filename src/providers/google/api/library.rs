@@ -4,8 +4,8 @@
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{AppError, AppResult};
 use crate::model::LibraryPage;
+use crate::providers::error::{SyncError, SyncResult};
 use crate::providers::http::{Call, Sent};
 
 use super::super::auth::AccountAuth;
@@ -41,7 +41,7 @@ impl GoogleApi {
         auth: &AccountAuth,
         sync_token: &str,
         cancel: &CancellationToken,
-    ) -> AppResult<LibraryPage> {
+    ) -> SyncResult<LibraryPage> {
         let body = patch_token(STATE_TEMPLATE, 6, sync_token)?;
         self.post_library(
             auth,
@@ -58,7 +58,7 @@ impl GoogleApi {
         auth: &AccountAuth,
         resume_token: &str,
         cancel: &CancellationToken,
-    ) -> AppResult<LibraryPage> {
+    ) -> SyncResult<LibraryPage> {
         let body = patch_token(PAGE_INIT_TEMPLATE, 4, resume_token)?;
         self.post_library(
             auth,
@@ -76,7 +76,7 @@ impl GoogleApi {
         resume_token: &str,
         sync_token: &str,
         cancel: &CancellationToken,
-    ) -> AppResult<LibraryPage> {
+    ) -> SyncResult<LibraryPage> {
         let body = patch_token(PAGE_TEMPLATE, 4, resume_token)?;
         let body = patch_token(&body, 6, sync_token)?;
         let token_presence =
@@ -90,7 +90,7 @@ impl GoogleApi {
         body: Vec<u8>,
         token_presence: TokenPresence,
         cancel: &CancellationToken,
-    ) -> AppResult<LibraryPage> {
+    ) -> SyncResult<LibraryPage> {
         let policy = self.library_retry_policy;
         let mut call = Call::new(
             "library request",
@@ -116,13 +116,13 @@ impl GoogleApi {
             } = call.send(&mut exchange).await?;
             let status = resp.status();
             if deadline_exceeded {
-                return Err(AppError::Upstream(format!(
+                return Err(SyncError::Upstream(format!(
                     "library RPC returned HTTP {status} (Retry-After exceeds deadline)"
                 )));
             }
             if !status.is_success() {
                 if status.as_u16() == 401 && exchange.has_refreshed() {
-                    return Err(AppError::Upstream(
+                    return Err(SyncError::Upstream(
                         "library RPC still unauthorized after bearer refresh".to_string(),
                     ));
                 }
@@ -133,13 +133,13 @@ impl GoogleApi {
                 if token_presence == TokenPresence::Present
                     && matches!(status.as_u16(), 400 | 410 | 412)
                 {
-                    return Err(AppError::SyncTokenRejected(msg));
+                    return Err(SyncError::TokenRejected(msg));
                 }
-                return Err(AppError::Upstream(msg));
+                return Err(SyncError::Upstream(msg));
             }
 
             match call.read_capped(resp, MAX_LIBRARY_BODY).await {
-                Ok(bytes) => return parse_library_page(&bytes).map_err(AppError::from),
+                Ok(bytes) => return parse_library_page(&bytes).map_err(SyncError::from),
                 Err(err) => {
                     if err.is_transient() && call.retry().await? {
                         continue;

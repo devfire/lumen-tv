@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::db::DbError;
 use crate::db::now_ms;
-use crate::error::AppError;
 
 /// Wall-clock source for cache freshness, grace, negative TTL and LRU touch
 /// throttling. Injected so tests never rely on real sleeps.
@@ -72,21 +72,29 @@ pub enum CacheError {
     #[error("origin error: {0}")]
     Upstream(String),
     #[error("database error: {0}")]
-    Db(#[from] AppError),
+    Db(#[from] DbError),
     #[error("cache internal error: {0}")]
     Internal(String),
 }
 
-impl From<CacheError> for AppError {
-    fn from(err: CacheError) -> Self {
-        match err {
-            CacheError::NotFound => Self::NotFound,
-            CacheError::NeedsRelink => Self::NeedsRelink,
-            CacheError::Upstream(msg) => Self::Upstream(msg),
-            CacheError::Db(e) => e,
-            CacheError::Internal(msg) => Self::Internal(msg),
-        }
-    }
+/// Why opening or garbage-collecting a cache directory failed.
+#[derive(Debug, Error)]
+pub enum MaintenanceError {
+    /// Another process holds the cache directory (e.g. `lumen serve` while
+    /// `lumen cache gc` is invoked, or two concurrent `lumen cache gc` runs).
+    #[error(
+        "cache directory is locked by another lumen process (stop `lumen serve` or let the built-in janitor run)"
+    )]
+    Locked,
+
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    Db(#[from] DbError),
+
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 /// Cloneable error shared across coalesced waiters via `watch`.

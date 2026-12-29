@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::sync::{DeltaCycle, SyncGenerationOp, SyncState};
-use crate::error::{AppError, AppResult};
 use crate::model::{CollectionItem, LibraryPage};
+use crate::providers::error::{SyncError, SyncResult};
 
 use super::super::LibrarySource;
 use super::super::engine::MAX_PAGES_PER_RUN;
@@ -63,7 +63,7 @@ async fn crash_mid_delta_resumes_from_committed_page_without_replaying() {
         .pages
         .lock()
         .expect("l")
-        .push_back(Err(AppError::Upstream("503".to_string())));
+        .push_back(Err(SyncError::Upstream("503".to_string())));
 
     assert!(sync_account(&db, &fake1, id).await.is_err());
     // Sync token stays at S1 and mid-cycle progress (R2 -> S2) is persisted.
@@ -156,7 +156,7 @@ async fn cancel_mid_delta_cycle_commits_progress_and_resumes_next_run() {
             &self,
             sync_token: &str,
             _cancel: &CancellationToken,
-        ) -> AppResult<LibraryPage> {
+        ) -> SyncResult<LibraryPage> {
             assert_eq!(sync_token, "S1");
             self.cancel.cancel();
             Ok(page(vec![item("K1")], "R1", "S2"))
@@ -165,16 +165,16 @@ async fn cancel_mid_delta_cycle_commits_progress_and_resumes_next_run() {
             &self,
             _resume_token: &str,
             _cancel: &CancellationToken,
-        ) -> AppResult<LibraryPage> {
-            Err(AppError::Internal("unexpected page_init".to_string()))
+        ) -> SyncResult<LibraryPage> {
+            Err(SyncError::Internal("unexpected page_init".to_string()))
         }
         async fn page(
             &self,
             _resume_token: &str,
             _sync_token: &str,
             _cancel: &CancellationToken,
-        ) -> AppResult<LibraryPage> {
-            Err(AppError::Internal(
+        ) -> SyncResult<LibraryPage> {
+            Err(SyncError::Internal(
                 "page must not run after cancellation".to_string(),
             ))
         }
@@ -316,7 +316,7 @@ async fn interrupted_delta_cycle_preserves_trigger_next_and_runs_following_cycle
         .pages
         .lock()
         .expect("l")
-        .push_back(Err(AppError::Upstream("503".to_string())));
+        .push_back(Err(SyncError::Upstream("503".to_string())));
     assert!(sync_account(&db, &fake1, id).await.is_err());
     assert_eq!(
         db.load_sync_cursor(id).await.expect("state").state,
@@ -375,7 +375,7 @@ async fn interrupted_delta_cycle_with_unchanged_token_and_trigger_next_still_abo
         .pages
         .lock()
         .expect("l")
-        .push_back(Err(AppError::Upstream("503".to_string())));
+        .push_back(Err(SyncError::Upstream("503".to_string())));
     assert!(sync_account(&db, &fake1, id).await.is_err());
 
     let fake2 = FakeSource::default();

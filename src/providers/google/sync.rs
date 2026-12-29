@@ -22,7 +22,7 @@ pub use source::{GoogleLibrary, LibrarySource};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::providers::error::SyncResult;
 use crate::providers::model::{CachePurgeTarget, SyncReport};
 use crate::providers::sync::SyncRun;
 
@@ -41,7 +41,7 @@ pub async fn sync_account_with_cache_purge(
     account_id: i64,
     cancel: &CancellationToken,
     cache_purge: Option<CachePurgeTarget>,
-) -> AppResult<SyncReport> {
+) -> SyncResult<SyncReport> {
     let mut run = SyncRun::start(db, account_id, cache_purge).await?;
     let result = Ctx {
         sync: &mut run,

@@ -159,6 +159,9 @@ mod tests {
             .search_photos(&cookies, 0, 200, &CancellationToken::new())
             .await
             .expect_err("deadline must fail the search");
-        assert!(matches!(err, crate::error::AppError::Upstream(_)), "{err}");
+        assert!(
+            matches!(err, crate::providers::error::SyncError::Upstream(_)),
+            "{err}"
+        );
     }
 }

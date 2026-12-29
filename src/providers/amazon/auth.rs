@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::crypto::SecretText;
-use crate::error::{AppError, AppResult};
 
 /// Maximum accepted raw cookie input length (16 KiB).
 pub const MAX_COOKIES_INPUT_BYTES: usize = 16 * 1024;
@@ -171,9 +171,21 @@ struct StoredAmazonCookies {
     at_value: String,
 }
 
-fn validate_cookie_value(name: &str, value: &str) -> AppResult<()> {
+/// Why a set of Amazon cookies cannot be used.
+#[derive(Debug, Error)]
+pub enum CookieError {
+    /// The cookies are missing, malformed or inconsistent.
+    #[error("bad request: {0}")]
+    Invalid(String),
+
+    /// The stored form cannot be written or read back.
+    #[error("internal error: {0}")]
+    Storage(String),
+}
+
+fn validate_cookie_value(name: &str, value: &str) -> Result<(), CookieError> {
     if value.is_empty() || value.len() > MAX_COOKIE_VALUE_LEN {
-        return Err(AppError::BadRequest(format!(
+        return Err(CookieError::Invalid(format!(
             "Amazon cookie {name:?} has invalid length"
         )));
     }
@@ -181,32 +193,32 @@ fn validate_cookie_value(name: &str, value: &str) -> AppResult<()> {
         .bytes()
         .all(|b| (0x21..=0x7E).contains(&b) && b != b';')
     {
-        return Err(AppError::BadRequest(format!(
+        return Err(CookieError::Invalid(format!(
             "Amazon cookie {name:?} contains disallowed characters"
         )));
     }
     Ok(())
 }
 
-fn parse_raw_pairs(input: &str) -> AppResult<BTreeMap<String, String>> {
+fn parse_raw_pairs(input: &str) -> Result<BTreeMap<String, String>, CookieError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err(AppError::BadRequest(
+        return Err(CookieError::Invalid(
             "Amazon cookies input must not be empty".to_string(),
         ));
     }
     if trimmed.len() > MAX_COOKIES_INPUT_BYTES {
-        return Err(AppError::BadRequest(format!(
+        return Err(CookieError::Invalid(format!(
             "Amazon cookies input exceeds {MAX_COOKIES_INPUT_BYTES} bytes"
         )));
     }
 
     if trimmed.starts_with('{') {
         let map: BTreeMap<String, String> = serde_json::from_str(trimmed).map_err(|_| {
-            AppError::BadRequest("invalid JSON object for Amazon cookies".to_string())
+            CookieError::Invalid("invalid JSON object for Amazon cookies".to_string())
         })?;
         if map.len() > MAX_COOKIE_MAP_ENTRIES {
-            return Err(AppError::BadRequest(
+            return Err(CookieError::Invalid(
                 "Amazon cookies JSON has too many entries".to_string(),
             ));
         }
@@ -225,7 +237,7 @@ fn parse_raw_pairs(input: &str) -> AppResult<BTreeMap<String, String>> {
     let mut pairs = BTreeMap::new();
     let segments: Vec<&str> = if body.contains(';') {
         if body.contains('\r') || body.contains('\n') {
-            return Err(AppError::BadRequest(
+            return Err(CookieError::Invalid(
                 "Amazon Cookie header must not contain newline characters".to_string(),
             ));
         }
@@ -239,7 +251,7 @@ fn parse_raw_pairs(input: &str) -> AppResult<BTreeMap<String, String>> {
             continue;
         }
         let Some((k, v)) = segment.split_once('=') else {
-            return Err(AppError::BadRequest(
+            return Err(CookieError::Invalid(
                 "malformed Amazon cookie entry (expected key=value)".to_string(),
             ));
         };
@@ -255,7 +267,7 @@ fn parse_raw_pairs(input: &str) -> AppResult<BTreeMap<String, String>> {
 impl AmazonCookies {
     /// Parse and validate Amazon Photos cookies from either a browser `Cookie`
     /// header string, newline-separated `key=value` pairs, or a JSON object.
-    pub fn parse(raw: &SecretText, explicit_tld: Option<&str>) -> AppResult<Self> {
+    pub fn parse(raw: &SecretText, explicit_tld: Option<&str>) -> Result<Self, CookieError> {
         let pairs = parse_raw_pairs(raw.expose())?;
 
         // Accept both hyphenated (`session-id`, `ubid-main`, `at-main`) and
@@ -265,7 +277,7 @@ impl AmazonCookies {
             .get("session-id")
             .or_else(|| pairs.get("session_id"))
             .ok_or_else(|| {
-                AppError::BadRequest("missing required Amazon cookie `session-id`".to_string())
+                CookieError::Invalid("missing required Amazon cookie `session-id`".to_string())
             })?
             .clone();
         validate_cookie_value("session-id", &session_id)?;
@@ -284,7 +296,7 @@ impl AmazonCookies {
                 ))
             })
             .ok_or_else(|| {
-                AppError::BadRequest(
+                CookieError::Invalid(
                     "missing required Amazon cookie `ubid-main` (or regional `ubid-acb*`)"
                         .to_string(),
                 )
@@ -303,21 +315,21 @@ impl AmazonCookies {
                 ))
             })
             .ok_or_else(|| {
-                AppError::BadRequest(
+                CookieError::Invalid(
                     "missing required Amazon cookie `at-main` (or regional `at-acb*`)".to_string(),
                 )
             })?;
         validate_cookie_value(&at_name, &at_value)?;
 
         if ubid_region != at_region {
-            return Err(AppError::BadRequest(format!(
+            return Err(CookieError::Invalid(format!(
                 "mismatched Amazon cookie regions: {ubid_name} vs {at_name}"
             )));
         }
 
         let region = match explicit_tld.map(str::trim).filter(|s| !s.is_empty()) {
             Some(tld) => AmazonRegion::parse_tld(tld).ok_or_else(|| {
-                AppError::BadRequest(format!(
+                CookieError::Invalid(format!(
                     "unsupported Amazon TLD {tld:?} (expected com, ca, co.uk, de, fr, it, es, co.jp, or com.au)"
                 ))
             })?,
@@ -356,7 +368,7 @@ impl AmazonCookies {
 
     /// Serialize into a JSON [`SecretText`] suitable for encrypted storage in
     /// `accounts.secret_enc`.
-    pub fn to_storage_secret(&self) -> AppResult<SecretText> {
+    pub fn to_storage_secret(&self) -> Result<SecretText, CookieError> {
         let wire = StoredAmazonCookies {
             region: self.region,
             session_id: self.session_id.expose().to_string(),
@@ -366,26 +378,26 @@ impl AmazonCookies {
             at_value: self.at_value.expose().to_string(),
         };
         let json = serde_json::to_string(&wire)
-            .map_err(|e| AppError::Internal(format!("failed serializing Amazon cookies: {e}")))?;
+            .map_err(|e| CookieError::Storage(format!("failed serializing Amazon cookies: {e}")))?;
         Ok(SecretText::new(json))
     }
 
     /// Deserialize and re-validate cookies decrypted from `accounts.secret_enc`.
-    pub fn from_storage_secret(secret: &SecretText) -> AppResult<Self> {
+    pub fn from_storage_secret(secret: &SecretText) -> Result<Self, CookieError> {
         if secret.expose().len() > MAX_COOKIES_INPUT_BYTES {
-            return Err(AppError::Internal(
+            return Err(CookieError::Storage(
                 "stored Amazon cookies exceed size cap".to_string(),
             ));
         }
         let wire: StoredAmazonCookies = serde_json::from_str(secret.expose())
-            .map_err(|_| AppError::Internal("stored Amazon cookies are malformed".to_string()))?;
+            .map_err(|_| CookieError::Storage("stored Amazon cookies are malformed".to_string()))?;
         validate_cookie_value("session-id", &wire.session_id)?;
         if !wire
             .ubid_name
             .strip_prefix("ubid-")
             .is_some_and(|s| AmazonRegion::from_cookie_suffix(s).is_some())
         {
-            return Err(AppError::Internal(
+            return Err(CookieError::Storage(
                 "stored Amazon ubid cookie name is invalid".to_string(),
             ));
         }
@@ -394,7 +406,7 @@ impl AmazonCookies {
             .strip_prefix("at-")
             .is_some_and(|s| AmazonRegion::from_cookie_suffix(s).is_some())
         {
-            return Err(AppError::Internal(
+            return Err(CookieError::Storage(
                 "stored Amazon at cookie name is invalid".to_string(),
             ));
         }

@@ -1,4 +1,5 @@
 use crate::crypto::sha256_hex;
+use crate::db::devices::PairingError;
 use crate::db::devices::{
     PAIRING_MAX_ATTEMPTS, PAIRING_TTL_MS, PAIRING_TTL_SECS, PollOutcome, generate_user_code,
     normalize_user_code,
@@ -82,7 +83,7 @@ async fn pairing_happy_path_is_single_use_and_stores_only_hashes() {
         .approve_pairing(&started.user_code, "Other TV", &[acct], now + 6_000)
         .await
         .expect_err("single-use approve");
-    assert_eq!(dup.code(), "pairing_already_approved");
+    assert!(matches!(dup, PairingError::AlreadyApproved));
 
     // Poll now yields a fresh device_token and deletes the pairing row.
     let outcome = db
@@ -109,7 +110,7 @@ async fn pairing_happy_path_is_single_use_and_stores_only_hashes() {
         .poll_pairing(&dc_hash, now + 11_000)
         .await
         .expect_err("single-use poll");
-    assert_eq!(replay.code(), "not_found");
+    assert!(matches!(replay, PairingError::NotFound));
 
     // Authenticate with the returned token.
     let tok_hash = sha256_hex(token.expose().as_bytes());
@@ -136,12 +137,12 @@ async fn pairing_expires_and_brute_force_locks_out_after_five_attempts() {
         .approve_pairing(&exp.user_code, "TV", &[acct], now + PAIRING_TTL_MS)
         .await
         .expect_err("expired approve");
-    assert_eq!(err.code(), "pairing_expired");
+    assert!(matches!(err, PairingError::Expired));
     let err = db
         .poll_pairing(&exp_hash, now + PAIRING_TTL_MS)
         .await
         .expect_err("expired poll");
-    assert_eq!(err.code(), "pairing_expired");
+    assert!(matches!(err, PairingError::Expired));
 
     // 2. Brute-force lockout after 5 wrong guesses.
     let p = db
@@ -155,19 +156,19 @@ async fn pairing_expires_and_brute_force_locks_out_after_five_attempts() {
             .approve_pairing("ZZZZ-ZZZZ", "Attacker", &[acct], t)
             .await
             .expect_err("bad guess");
-        assert_eq!(err.code(), "not_found");
+        assert!(matches!(err, PairingError::NotFound));
     }
     // Now even the real user_code is locked out.
     let err = db
         .approve_pairing(&p.user_code, "TV", &[acct], t + 1)
         .await
         .expect_err("locked approve");
-    assert_eq!(err.code(), "pairing_locked");
+    assert!(matches!(err, PairingError::Locked));
     let err = db
         .poll_pairing(&p_hash, t + 1)
         .await
         .expect_err("locked poll");
-    assert_eq!(err.code(), "pairing_locked");
+    assert!(matches!(err, PairingError::Locked));
 }
 
 #[tokio::test]
@@ -258,7 +259,7 @@ async fn expired_approved_pairing_purges_pending_device_on_start_and_poll() {
         .poll_pairing(&p4_hash, t_after_p1 + 20 + PAIRING_TTL_MS)
         .await
         .expect_err("expired poll");
-    assert_eq!(err.code(), "pairing_expired");
+    assert!(matches!(err, PairingError::Expired));
 
     let pending_remaining: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE token_hash IS NULL")

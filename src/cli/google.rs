@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
+use super::{CliError, CliResult};
 use lumen_tv::crypto::{MasterKey, SecretText};
 use lumen_tv::db::accounts::Account;
-use lumen_tv::error::AppError;
 use lumen_tv::model::ProviderKind;
 use lumen_tv::providers::google::api::GoogleApi;
 use lumen_tv::providers::google::auth::{AccountAuth, GoogleAuth};
@@ -17,7 +17,7 @@ use lumen_tv::providers::model::CachePurgeTarget;
 use super::args::GoogleCommand;
 use super::shared::{sync_accounts, unlink, with_db};
 
-pub(super) async fn run(action: GoogleCommand, config_path: &Path) -> Result<(), AppError> {
+pub(super) async fn run(action: GoogleCommand, config_path: &Path) -> CliResult {
     match action {
         GoogleCommand::Link {
             oauth_token,
@@ -34,9 +34,9 @@ async fn link(
     config_path: &Path,
     oauth_token: Option<SecretText>,
     link_devices: bool,
-) -> Result<(), AppError> {
+) -> CliResult {
     let oauth_token = oauth_token.ok_or_else(|| {
-        AppError::BadRequest("pass --oauth-token <cookie> or set LUMEN_OAUTH_TOKEN".to_string())
+        CliError::BadRequest("pass --oauth-token <cookie> or set LUMEN_OAUTH_TOKEN".to_string())
     })?;
     with_db(config_path, async |cfg, db| {
         let key = MasterKey::load(cfg.secret_key(), &cfg.secret_key_path())?;
@@ -57,7 +57,7 @@ async fn link(
     .await
 }
 
-async fn sync(config_path: &Path, account_id: Option<i64>, resync: bool) -> Result<(), AppError> {
+async fn sync(config_path: &Path, account_id: Option<i64>, resync: bool) -> CliResult {
     with_db(
         config_path,
         async |cfg, db| {
@@ -72,7 +72,7 @@ async fn sync(config_path: &Path, account_id: Option<i64>, resync: bool) -> Resu
                 account_id,
                 resync,
                 "no linked Google account to sync (run `lumen google link` first)",
-                async |account: &Account| -> Result<String, AppError> {
+                async |account: &Account| -> CliResult<String> {
                     let report = sync_account_lifecycle(db, account.id, &key, |creds| {
                         let auth = auth.clone();
                         let api = &api;

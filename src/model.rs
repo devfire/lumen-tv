@@ -5,7 +5,15 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::AppError;
+use thiserror::Error;
+
+/// A provider or media kind name this build does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("unknown {what} {value:?}")]
+pub struct UnknownVariant {
+    what: &'static str,
+    value: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,10 +40,13 @@ impl ProviderKind {
 }
 
 impl FromStr for ProviderKind {
-    type Err = AppError;
+    type Err = UnknownVariant;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s).ok_or_else(|| AppError::Internal(format!("unknown provider {s:?}")))
+        Self::parse(s).ok_or_else(|| UnknownVariant {
+            what: "provider",
+            value: s.to_owned(),
+        })
     }
 }
 
@@ -67,10 +78,13 @@ impl MediaKind {
 }
 
 impl FromStr for MediaKind {
-    type Err = AppError;
+    type Err = UnknownVariant;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s).ok_or_else(|| AppError::Internal(format!("unknown media kind {s:?}")))
+        Self::parse(s).ok_or_else(|| UnknownVariant {
+            what: "media kind",
+            value: s.to_owned(),
+        })
     }
 }
 

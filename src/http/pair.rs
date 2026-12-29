@@ -16,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::crypto::{SecretText, sha256_hex};
+use crate::db::devices::PairingError;
 use crate::db::devices::{
     PAIRING_POLL_INTERVAL_SECS, PAIRING_TTL_MS, PAIRING_TTL_SECS, PollOutcome,
 };
@@ -401,31 +402,14 @@ pub async fn poll_pairing(
         }
         Err(err) => {
             match err {
-                AppError::PairingExpired | AppError::PairingLocked | AppError::NotFound => {
+                PairingError::Expired | PairingError::Locked | PairingError::NotFound => {
                     state.pair_limiter.forget_poll(&device_code_hash);
                 }
-                AppError::Config(_)
-                | AppError::Db(_)
-                | AppError::Migrate(_)
-                | AppError::Io(_)
-                | AppError::Crypto(_)
-                | AppError::BadRequest(_)
-                | AppError::Forbidden(_)
-                | AppError::Unauthorized(_)
-                | AppError::MethodNotAllowed
-                | AppError::PayloadTooLarge(_)
-                | AppError::UnsupportedMediaType(_)
-                | AppError::NeedsRelink
-                | AppError::SyncConflict
-                | AppError::SyncTokenRejected(_)
-                | AppError::Cancelled
-                | AppError::CacheLocked
-                | AppError::PairingAlreadyApproved
-                | AppError::RateLimited { .. }
-                | AppError::Upstream(_)
-                | AppError::Internal(_) => {}
+                PairingError::AlreadyApproved
+                | PairingError::RateLimited { .. }
+                | PairingError::Db(_) => {}
             }
-            Err(err)
+            Err(err.into())
         }
     }
 }

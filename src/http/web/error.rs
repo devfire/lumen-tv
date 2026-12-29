@@ -5,9 +5,9 @@ use std::borrow::Cow;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use crate::error::{AppError, AppResult};
-
 use super::response::plain_error;
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Debug)]
 pub(super) enum WebError {
@@ -20,7 +20,7 @@ pub(super) enum WebError {
     /// Unexpected failure. The cause is logged, never sent to the client.
     Internal {
         context: Cow<'static, str>,
-        source: AppError,
+        source: BoxError,
     },
 }
 
@@ -29,10 +29,13 @@ impl WebError {
         Self::BadRequest(msg.into())
     }
 
-    pub(super) fn internal(context: impl Into<Cow<'static, str>>, source: AppError) -> Self {
+    pub(super) fn internal(
+        context: impl Into<Cow<'static, str>>,
+        source: impl Into<BoxError>,
+    ) -> Self {
         Self::Internal {
             context: context.into(),
-            source,
+            source: source.into(),
         }
     }
 }
@@ -42,7 +45,7 @@ pub(super) trait InternalContext<T> {
     fn internal(self, context: &'static str) -> Result<T, WebError>;
 }
 
-impl<T> InternalContext<T> for AppResult<T> {
+impl<T, E: Into<BoxError>> InternalContext<T> for Result<T, E> {
     fn internal(self, context: &'static str) -> Result<T, WebError> {
         self.map_err(|source| WebError::internal(context, source))
     }

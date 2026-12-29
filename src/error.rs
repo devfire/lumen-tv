@@ -1,8 +1,9 @@
-//! Application error type with a stable TV-facing error envelope.
+//! HTTP error type with a stable TV-facing error envelope.
 //!
-//! Every error maps to a machine-readable `code` the TV client can act on.
-//! Internal details are logged server-side; the wire message for 5xx errors
-//! never leaks implementation detail.
+//! Every layer below `http` has its own error enum; this is where they become
+//! a status and a machine-readable `code` the TV client can act on. Internal
+//! details are logged server-side; the wire message for 5xx errors never leaks
+//! implementation detail.
 
 use axum::Json;
 use axum::http::header::{RETRY_AFTER, WWW_AUTHENTICATE};
@@ -10,6 +11,11 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use thiserror::Error;
+
+use crate::cache::CacheError;
+use crate::crypto::CryptoError;
+use crate::db::DbError;
+use crate::db::devices::PairingError;
 
 /// Why a bearer-authenticated request was rejected with `401 Unauthorized`.
 ///
@@ -35,20 +41,14 @@ impl UnauthorizedReason {
 
 #[derive(Debug, Error)]
 pub enum AppError {
-    #[error("configuration error: {0}")]
-    Config(String),
-
-    #[error("database error: {0}")]
-    Db(#[from] sqlx::Error),
-
-    #[error("migration error: {0}")]
-    Migrate(#[from] sqlx::migrate::MigrateError),
+    #[error(transparent)]
+    Db(#[from] DbError),
 
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("crypto error: {0}")]
-    Crypto(&'static str),
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
 
     #[error("bad request: {0}")]
     BadRequest(String),
@@ -71,33 +71,15 @@ pub enum AppError {
     #[error("unsupported media type: {0}")]
     UnsupportedMediaType(String),
 
-    /// The linked Google account must be re-linked (BadAuthentication /
-    /// NeedsBrowser upstream). The TV surfaces this as an actionable state.
+    /// The linked account must be re-linked. The TV surfaces this as an
+    /// actionable state.
     #[error("account needs relink")]
     NeedsRelink,
-
-    /// Another sync process concurrently modified this account's sync state
-    /// or credentials while this sync was in flight.
-    #[error("sync conflict: account state changed concurrently")]
-    SyncConflict,
-
-    /// Upstream deterministically rejected a stale or expired sync/resume
-    /// token; the account has been transitioned to `needs_resync`.
-    #[error("sync token rejected by upstream: {0}")]
-    SyncTokenRejected(String),
 
     /// An in-flight operation was cleanly cancelled (e.g. during graceful
     /// shutdown).
     #[error("operation cancelled")]
     Cancelled,
-
-    /// The cache directory is locked by another process (e.g. `lumen serve`
-    /// while `lumen cache gc` is invoked, or two concurrent `lumen cache gc`
-    /// runs).
-    #[error(
-        "cache directory is locked by another lumen process (stop `lumen serve` or let the built-in janitor run)"
-    )]
-    CacheLocked,
 
     #[error("pairing code has expired")]
     PairingExpired,
@@ -118,16 +100,38 @@ pub enum AppError {
     Internal(String),
 }
 
-impl AppError {
-    pub fn config(msg: impl Into<String>) -> Self {
-        Self::Config(msg.into())
+impl From<PairingError> for AppError {
+    fn from(err: PairingError) -> Self {
+        match err {
+            PairingError::NotFound => Self::NotFound,
+            PairingError::Expired => Self::PairingExpired,
+            PairingError::Locked => Self::PairingLocked,
+            PairingError::AlreadyApproved => Self::PairingAlreadyApproved,
+            PairingError::RateLimited { retry_after_secs } => {
+                Self::RateLimited { retry_after_secs }
+            }
+            PairingError::Db(e) => Self::Db(e),
+        }
     }
+}
 
+impl From<CacheError> for AppError {
+    fn from(err: CacheError) -> Self {
+        match err {
+            CacheError::NotFound => Self::NotFound,
+            CacheError::NeedsRelink => Self::NeedsRelink,
+            CacheError::Upstream(msg) => Self::Upstream(msg),
+            CacheError::Db(e) => Self::Db(e),
+            CacheError::Internal(msg) => Self::Internal(msg),
+        }
+    }
+}
+
+impl AppError {
     /// Stable machine-readable code for the TV error envelope.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Config(_) => "config_error",
-            Self::Db(_) | Self::Migrate(_) => "db_error",
+            Self::Db(e) => e.code(),
             Self::Io(_) => "io_error",
             Self::Crypto(_) => "crypto_error",
             Self::BadRequest(_) => "bad_request",
@@ -138,10 +142,7 @@ impl AppError {
             Self::PayloadTooLarge(_) => "payload_too_large",
             Self::UnsupportedMediaType(_) => "unsupported_media_type",
             Self::NeedsRelink => "needs_relink",
-            Self::SyncConflict => "sync_conflict",
-            Self::SyncTokenRejected(_) => "sync_token_rejected",
             Self::Cancelled => "cancelled",
-            Self::CacheLocked => "cache_locked",
             Self::PairingExpired => "pairing_expired",
             Self::PairingLocked => "pairing_locked",
             Self::PairingAlreadyApproved => "pairing_already_approved",
@@ -160,20 +161,14 @@ impl AppError {
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Self::NeedsRelink
-            | Self::SyncConflict
-            | Self::CacheLocked
-            | Self::PairingAlreadyApproved => StatusCode::CONFLICT,
+            Self::NeedsRelink | Self::PairingAlreadyApproved => StatusCode::CONFLICT,
             Self::PairingExpired | Self::PairingLocked => StatusCode::GONE,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-            Self::Upstream(_) | Self::SyncTokenRejected(_) => StatusCode::BAD_GATEWAY,
+            Self::Upstream(_) => StatusCode::BAD_GATEWAY,
             Self::Cancelled => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Config(_)
-            | Self::Db(_)
-            | Self::Migrate(_)
-            | Self::Io(_)
-            | Self::Crypto(_)
-            | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Db(_) | Self::Io(_) | Self::Crypto(_) | Self::Internal(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         }
     }
 
@@ -205,55 +200,15 @@ impl IntoResponse for AppError {
         if status.is_server_error() {
             tracing::error!(code = self.code(), error = %self, "request failed");
         }
-        let retry_after = match self {
-            Self::RateLimited { retry_after_secs } => Some(retry_after_secs.max(1)),
-            Self::Config(_)
-            | Self::Db(_)
-            | Self::Migrate(_)
-            | Self::Io(_)
-            | Self::Crypto(_)
-            | Self::BadRequest(_)
-            | Self::Forbidden(_)
-            | Self::Unauthorized(_)
-            | Self::NotFound
-            | Self::MethodNotAllowed
-            | Self::PayloadTooLarge(_)
-            | Self::UnsupportedMediaType(_)
-            | Self::NeedsRelink
-            | Self::SyncConflict
-            | Self::SyncTokenRejected(_)
-            | Self::Cancelled
-            | Self::CacheLocked
-            | Self::PairingExpired
-            | Self::PairingLocked
-            | Self::PairingAlreadyApproved
-            | Self::Upstream(_)
-            | Self::Internal(_) => None,
+        let retry_after = if let Self::RateLimited { retry_after_secs } = self {
+            Some(retry_after_secs.max(1))
+        } else {
+            None
         };
-        let www_authenticate = match self {
-            Self::Unauthorized(reason) => Some(reason.www_authenticate_header()),
-            Self::Config(_)
-            | Self::Db(_)
-            | Self::Migrate(_)
-            | Self::Io(_)
-            | Self::Crypto(_)
-            | Self::BadRequest(_)
-            | Self::Forbidden(_)
-            | Self::NotFound
-            | Self::MethodNotAllowed
-            | Self::PayloadTooLarge(_)
-            | Self::UnsupportedMediaType(_)
-            | Self::NeedsRelink
-            | Self::SyncConflict
-            | Self::SyncTokenRejected(_)
-            | Self::Cancelled
-            | Self::CacheLocked
-            | Self::PairingExpired
-            | Self::PairingLocked
-            | Self::PairingAlreadyApproved
-            | Self::RateLimited { .. }
-            | Self::Upstream(_)
-            | Self::Internal(_) => None,
+        let www_authenticate = if let Self::Unauthorized(reason) = self {
+            Some(reason.www_authenticate_header())
+        } else {
+            None
         };
         let body = ErrorEnvelope {
             error: ErrorBody {

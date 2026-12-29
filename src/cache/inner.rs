@@ -12,12 +12,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::CacheConfig;
 use crate::db::Db;
-use crate::error::AppResult;
 use crate::providers::ImageOrigin;
 
 use super::gc::{GcReport, GcScope, gc_impl};
 use super::lock::CacheLock;
-use super::types::{CacheDrainReport, Clock, CommittedObject, SharedFetchError};
+use super::types::{CacheDrainReport, Clock, CommittedObject, MaintenanceError, SharedFetchError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TaskKind {
@@ -233,7 +232,7 @@ impl Inner {
             .unwrap_or_default()
     }
 
-    pub(super) async fn run_gc(&self) -> AppResult<GcReport> {
+    pub(super) async fn run_gc(&self) -> Result<GcReport, MaintenanceError> {
         let _gc_guard = self.gc_lock.lock().await;
         let active_keys = self.snapshot_active_keys();
         let report = gc_impl(GcScope {

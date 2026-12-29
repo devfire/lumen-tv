@@ -3,9 +3,8 @@
 use axum::extract::{Path, State};
 use axum::response::Response;
 
-use crate::error::AppError;
 use crate::http::AppState;
-use crate::sync_worker::TriggerOutcome;
+use crate::sync_worker::{TriggerError, TriggerOutcome};
 
 use super::error::{InternalContext, WebError};
 use super::forms::VerifiedForm;
@@ -89,7 +88,7 @@ pub(super) async fn post_sync(
                 Ok(TriggerOutcome::AlreadyRunning) => "/?msg=sync_already_running",
                 Ok(TriggerOutcome::Busy) => "/?msg=sync_busy",
                 Ok(TriggerOutcome::ShuttingDown) => "/?msg=sync_shutting_down",
-                Err(AppError::NotFound) => {
+                Err(TriggerError::NotFound) => {
                     return Err(WebError::NotFound("account not found"));
                 }
                 Err(err) => {

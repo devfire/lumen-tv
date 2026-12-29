@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::crypto::{MasterKey, SecretText, sha256_hex};
 use crate::db::Db;
 use crate::db::accounts::{Account, AccountStatus};
-use crate::error::{AppError, AppResult};
+use crate::providers::error::{LinkError, SyncError, SyncResult};
 use crate::providers::{
     ByteRangeHeader, FetchMeta, ImageOrigin, MediaRef, OriginError, ProviderKind, SizeBucket,
     VideoOrigin, VideoResponse,
@@ -34,16 +34,16 @@ use self::api::{GoogleApi, SignedVideoUrl, VideoStreamAttempt};
 use self::auth::{AccountAuth, AuthError, GoogleAuth, generate_android_id};
 use self::sync::{AccountCredentials, decode_credentials};
 
-fn map_exchange_error(err: AuthError) -> AppError {
+fn map_exchange_error(err: AuthError) -> LinkError {
     match err {
         AuthError::Malformed(_) | AuthError::BadAuthentication | AuthError::NeedsBrowser => {
-            AppError::BadRequest(err.to_string())
+            LinkError::InvalidInput(err.to_string())
         }
         AuthError::MissingDroidguard
         | AuthError::OtherCode(_)
         | AuthError::Http(_)
         | AuthError::TooLarge
-        | AuthError::Transport(_) => AppError::Upstream(err.to_string()),
+        | AuthError::Transport(_) => LinkError::Upstream(err.to_string()),
     }
 }
 
@@ -57,10 +57,10 @@ pub async fn link_google_account(
     key: &MasterKey,
     auth: &GoogleAuth,
     oauth_token: &SecretText,
-) -> AppResult<Account> {
+) -> Result<Account, LinkError> {
     let trimmed = oauth_token.expose().trim();
     if trimmed.is_empty() {
-        return Err(AppError::BadRequest(
+        return Err(LinkError::InvalidInput(
             "oauth_token must not be empty".to_string(),
         ));
     }
@@ -94,7 +94,11 @@ pub async fn link_google_account(
                 );
             }
         }
-        return Err(AppError::from(e));
+        return Err(if e.is_relink() {
+            LinkError::Rejected
+        } else {
+            LinkError::Upstream(e.to_string())
+        });
     }
     Ok(account)
 }
@@ -170,7 +174,7 @@ impl GoogleAuthCache {
         &self,
         account_id: i64,
         creds: AccountCredentials,
-    ) -> AppResult<Arc<AccountAuth>> {
+    ) -> SyncResult<Arc<AccountAuth>> {
         let secret_generation = creds.secret_generation;
         let fingerprint = creds.secret_fingerprint.clone();
         self.get_or_insert_with(account_id, secret_generation, fingerprint, || Ok(creds))
@@ -183,12 +187,12 @@ impl GoogleAuthCache {
         account_id: i64,
         secret_generation: i64,
         secret_fingerprint: String,
-        load: impl FnOnce() -> AppResult<AccountCredentials>,
-    ) -> AppResult<Arc<AccountAuth>> {
+        load: impl FnOnce() -> SyncResult<AccountCredentials>,
+    ) -> SyncResult<Arc<AccountAuth>> {
         let mut map = self
             .accounts
             .lock()
-            .map_err(|_| AppError::Internal("account auth cache lock poisoned".to_string()))?;
+            .map_err(|_| SyncError::Internal("account auth cache lock poisoned".to_string()))?;
         if let Some(cached) = map.get(&account_id)
             && cached.secret_generation == secret_generation
             && cached.secret_fingerprint == secret_fingerprint
@@ -802,7 +806,7 @@ mod tests {
             .await
             .expect_err("malformed cookie must fail");
         assert!(
-            matches!(err, AppError::BadRequest(_)),
+            matches!(err, LinkError::InvalidInput(_)),
             "expected BadRequest for malformed token, got {err:?}"
         );
 
@@ -824,12 +828,12 @@ mod tests {
                     .await
                     .expect_err("rejected cookie must fail");
             assert!(
-                matches!(err, AppError::BadRequest(_)),
+                matches!(err, LinkError::InvalidInput(_)),
                 "expected BadRequest for {code}, got {err:?}"
             );
         }
 
-        // Upstream/transient errors remain AppError::Upstream.
+        // Upstream/transient errors remain LinkError::Upstream.
         for (status, body) in [(500, ""), (403, "Error=MissingDroidguard\n")] {
             let s = MockServer::start().await;
             Mock::given(method("POST"))
@@ -847,7 +851,7 @@ mod tests {
                     .await
                     .expect_err("upstream failure must fail");
             assert!(
-                matches!(err, AppError::Upstream(_)),
+                matches!(err, LinkError::Upstream(_)),
                 "expected Upstream for status={status} body={body:?}, got {err:?}"
             );
         }
@@ -1048,7 +1052,7 @@ mod tests {
             .sync_account(acct.id, cancel)
             .await
             .expect_err("revoked master token must surface NeedsRelink");
-        assert!(matches!(err, AppError::NeedsRelink), "unexpected: {err:?}");
+        assert!(matches!(err, SyncError::NeedsRelink), "unexpected: {err:?}");
         assert_eq!(
             auth_cache.cached_generation(acct.id),
             None,
@@ -1251,7 +1255,7 @@ mod tests {
             .sync_account(acct.id, CancellationToken::new())
             .await
             .expect_err("auth error must fail sync");
-        assert!(matches!(err, AppError::Upstream(_)), "unexpected: {err:?}");
+        assert!(matches!(err, SyncError::Upstream(_)), "unexpected: {err:?}");
 
         let last_error: Option<String> =
             sqlx::query_scalar("SELECT last_error FROM sync_state WHERE account_id = ?")

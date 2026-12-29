@@ -4,16 +4,16 @@
 
 pub(crate) mod lifecycle;
 
-use crate::db::Db;
 use crate::db::sync::{SyncCursor, SyncGenerationOp, SyncState};
-use crate::error::{AppError, AppResult};
+use crate::db::{CommitError, Db};
 use crate::model::LibraryPage;
+use crate::providers::error::{SyncError, SyncResult};
 use crate::providers::model::{CachePurgeTarget, SyncReport};
 
-pub(crate) fn next_generation(current: i64) -> AppResult<i64> {
+pub(crate) fn next_generation(current: i64) -> SyncResult<i64> {
     current
         .checked_add(1)
-        .ok_or_else(|| AppError::Internal("sync_generation overflow".to_string()))
+        .ok_or_else(|| SyncError::Internal("sync_generation overflow".to_string()))
 }
 
 /// One account's in-flight sync run: the cursor it advances and what it has
@@ -31,7 +31,7 @@ impl<'a> SyncRun<'a> {
         db: &'a Db,
         account_id: i64,
         cache_purge: Option<CachePurgeTarget>,
-    ) -> AppResult<Self> {
+    ) -> SyncResult<Self> {
         match db.load_sync_cursor(account_id).await {
             Ok(cursor) => Ok(Self {
                 db,
@@ -41,6 +41,7 @@ impl<'a> SyncRun<'a> {
                 report: SyncReport::default(),
             }),
             Err(err) => {
+                let err = SyncError::from(err);
                 record_failure(db, account_id, None, &err).await;
                 Err(err)
             }
@@ -54,7 +55,7 @@ impl<'a> SyncRun<'a> {
         page: &LibraryPage,
         next: &SyncState,
         gen_op: SyncGenerationOp,
-    ) -> AppResult<()> {
+    ) -> SyncResult<()> {
         let account_id = self.account_id;
         let commit = self
             .db
@@ -126,10 +127,10 @@ impl<'a> SyncRun<'a> {
         Ok(())
     }
 
-    /// End the run. [`AppError::Cancelled`] is a graceful shutdown, not a
+    /// End the run. [`SyncError::Cancelled`] is a graceful shutdown, not a
     /// failure: committed pages stand and the next run resumes after them.
     /// Any other error is recorded in `sync_state` and returned.
-    pub(crate) async fn finish(self, result: AppResult<()>) -> AppResult<SyncReport> {
+    pub(crate) async fn finish(self, result: SyncResult<()>) -> SyncResult<SyncReport> {
         let Self {
             db,
             account_id,
@@ -139,7 +140,7 @@ impl<'a> SyncRun<'a> {
         } = self;
         match result {
             Ok(()) => {}
-            Err(AppError::Cancelled) => report.state = "paused (shutdown)".to_string(),
+            Err(SyncError::Cancelled) => report.state = "paused (shutdown)".to_string(),
             Err(err) => {
                 record_failure(db, account_id, Some(&cursor), &err).await;
                 return Err(err);
@@ -163,12 +164,12 @@ impl<'a> SyncRun<'a> {
     }
 }
 
-async fn record_failure(db: &Db, account_id: i64, cursor: Option<&SyncCursor>, err: &AppError) {
+async fn record_failure(db: &Db, account_id: i64, cursor: Option<&SyncCursor>, err: &SyncError) {
     // Never clobber last_error when aborting due to a concurrent sync conflict;
     // on deterministic stale-token rejection from Ready or Initializing,
     // transition atomically to NeedsResync via CAS so the next run performs a
     // full resync instead of wedging forever.
-    if matches!(err, AppError::SyncTokenRejected(_))
+    if matches!(err, SyncError::TokenRejected(_))
         && let Some(cursor) = cursor
         && matches!(
             cursor.state,
@@ -186,7 +187,7 @@ async fn record_failure(db: &Db, account_id: i64, cursor: Option<&SyncCursor>, e
                     "upstream rejected sync/resume token; transitioned account to needs_resync"
                 );
             }
-            Err(AppError::SyncConflict) => {
+            Err(CommitError::Conflict) => {
                 tracing::debug!(
                     account_id,
                     sync_error = %err,
@@ -202,7 +203,7 @@ async fn record_failure(db: &Db, account_id: i64, cursor: Option<&SyncCursor>, e
                 );
             }
         }
-    } else if !matches!(err, AppError::SyncConflict) {
+    } else if !matches!(err, SyncError::Conflict) {
         let write_res = match cursor {
             Some(cursor) => db
                 .set_sync_error_if_version(account_id, cursor.version, &err.to_string())

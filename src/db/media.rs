@@ -18,7 +18,7 @@
 
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteExecutor};
 
-use crate::error::{AppError, AppResult};
+use crate::db::error::{DbError, DbResult};
 use crate::model::{MediaKind, ProviderKind};
 
 use super::{Db, ReadTx};
@@ -109,17 +109,17 @@ impl MediaRecord {
     }
 }
 
-fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<MediaRecord> {
+fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> DbResult<MediaRecord> {
     let id: i64 = row.try_get("id")?;
     let provider_raw: String = row.try_get("provider")?;
     let provider = ProviderKind::parse(&provider_raw).ok_or_else(|| {
-        AppError::Internal(format!(
+        DbError::Internal(format!(
             "unknown provider {provider_raw:?} on media item {id}"
         ))
     })?;
     let kind_raw: String = row.try_get("kind")?;
     let kind = MediaKind::parse(&kind_raw).ok_or_else(|| {
-        AppError::Internal(format!(
+        DbError::Internal(format!(
             "unknown media kind {kind_raw:?} on media item {id}"
         ))
     })?;
@@ -146,7 +146,7 @@ async fn media_for_device_exec<'e, E>(
     executor: E,
     device_id: i64,
     ids: &[i64],
-) -> AppResult<Vec<MediaRecord>>
+) -> DbResult<Vec<MediaRecord>>
 where
     E: SqliteExecutor<'e>,
 {
@@ -178,7 +178,7 @@ async fn list_eligible_media_ids_scoped_exec<'e, E>(
     executor: E,
     device_id: i64,
     album: Option<&super::albums::AlbumRecord>,
-) -> AppResult<Vec<i64>>
+) -> DbResult<Vec<i64>>
 where
     E: SqliteExecutor<'e>,
 {
@@ -210,7 +210,7 @@ where
     Ok(ids)
 }
 
-async fn library_generation_exec<'e, E>(executor: E) -> AppResult<i64>
+async fn library_generation_exec<'e, E>(executor: E) -> DbResult<i64>
 where
     E: SqliteExecutor<'e>,
 {
@@ -222,7 +222,7 @@ where
 }
 
 impl ReadTx<'_> {
-    pub async fn library_generation(&mut self) -> AppResult<i64> {
+    pub async fn library_generation(&mut self) -> DbResult<i64> {
         library_generation_exec(&mut *self.tx).await
     }
 
@@ -231,11 +231,11 @@ impl ReadTx<'_> {
         &mut self,
         device_id: i64,
         ids: &[i64],
-    ) -> AppResult<Vec<MediaRecord>> {
+    ) -> DbResult<Vec<MediaRecord>> {
         media_for_device_exec(&mut *self.tx, device_id, ids).await
     }
 
-    pub async fn list_eligible_media_ids(&mut self, device_id: i64) -> AppResult<Vec<i64>> {
+    pub async fn list_eligible_media_ids(&mut self, device_id: i64) -> DbResult<Vec<i64>> {
         list_eligible_media_ids_scoped_exec(&mut *self.tx, device_id, None).await
     }
 
@@ -243,7 +243,7 @@ impl ReadTx<'_> {
         &mut self,
         device_id: i64,
         album: &super::albums::AlbumRecord,
-    ) -> AppResult<Vec<i64>> {
+    ) -> DbResult<Vec<i64>> {
         list_eligible_media_ids_scoped_exec(&mut *self.tx, device_id, Some(album)).await
     }
 }
@@ -251,7 +251,7 @@ impl ReadTx<'_> {
 impl Db {
     /// Current monotonic library generation (incremented by SQLite triggers
     /// whenever `media_items` eligibility/membership or `device_accounts` change).
-    pub async fn library_generation(&self) -> AppResult<i64> {
+    pub async fn library_generation(&self) -> DbResult<i64> {
         library_generation_exec(&self.read_pool).await
     }
 
@@ -262,7 +262,7 @@ impl Db {
         &self,
         device_id: i64,
         media_id: i64,
-    ) -> AppResult<Option<MediaRecord>> {
+    ) -> DbResult<Option<MediaRecord>> {
         Ok(
             media_for_device_exec(&self.read_pool, device_id, &[media_id])
                 .await?
@@ -271,7 +271,7 @@ impl Db {
     }
 
     /// Exact count of eligible deduplicated media visible to `device_id`.
-    pub async fn count_eligible_media(&self, device_id: i64) -> AppResult<u64> {
+    pub async fn count_eligible_media(&self, device_id: i64) -> DbResult<u64> {
         let count: i64 = sqlx::query_scalar(concat!(
             "SELECT COUNT(*) FROM ( \
                  SELECT 1 \
@@ -586,7 +586,7 @@ mod tests {
             .await
             .expect_err("unknown provider must fail");
         assert!(
-            matches!(err, AppError::Internal(ref msg) if msg.contains("unknown provider")),
+            matches!(err, DbError::Internal(ref msg) if msg.contains("unknown provider")),
             "unexpected error: {err:?}"
         );
     }

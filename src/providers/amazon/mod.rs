@@ -19,8 +19,8 @@ use tokio_util::sync::CancellationToken;
 use crate::crypto::{MasterKey, SecretText};
 use crate::db::Db;
 use crate::db::accounts::{Account, AccountStatus};
-use crate::error::{AppError, AppResult};
 use crate::model::ProviderKind;
+use crate::providers::error::LinkError;
 use crate::providers::{FetchMeta, ImageOrigin, MediaRef, OriginError, SizeBucket};
 
 use self::api::AmazonApi;
@@ -28,15 +28,15 @@ use self::auth::AmazonCookies;
 
 const MAX_EMAIL_LEN: usize = 320;
 
-fn validate_email(raw: &str) -> AppResult<String> {
+fn validate_email(raw: &str) -> Result<String, LinkError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_EMAIL_LEN {
-        return Err(AppError::BadRequest(
+        return Err(LinkError::InvalidInput(
             "Amazon account email/label must be 1..=320 characters".to_string(),
         ));
     }
     if trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
-        return Err(AppError::BadRequest(
+        return Err(LinkError::InvalidInput(
             "Amazon account email/label contains control characters".to_string(),
         ));
     }
@@ -54,14 +54,15 @@ pub async fn link_amazon_account(
     email: &str,
     raw_cookies: &SecretText,
     explicit_tld: Option<&str>,
-) -> AppResult<Account> {
+) -> Result<Account, LinkError> {
     let normalized_email = validate_email(email)?;
     let cookies = AmazonCookies::parse(raw_cookies, explicit_tld)?;
     let cancel = CancellationToken::new();
     api.verify_account(&cookies, &cancel).await?;
     let storage_secret = cookies.to_storage_secret()?;
-    db.upsert_amazon_account(key, &normalized_email, &storage_secret)
-        .await
+    Ok(db
+        .upsert_amazon_account(key, &normalized_email, &storage_secret)
+        .await?)
 }
 
 /// Production [`ImageOrigin`] backed by Amazon Photos `/drive/v1/nodes/{id}/content`.

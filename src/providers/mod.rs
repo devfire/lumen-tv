@@ -7,6 +7,7 @@
 //! drive the cache and HTTP stack with in-memory fakes.
 
 pub mod amazon;
+pub mod error;
 pub mod google;
 pub mod http;
 pub mod model;

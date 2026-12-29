@@ -31,7 +31,9 @@ mod tests;
 pub use gc::{GcReport, OFFLINE_ORPHAN_GRACE, gc_offline, purge_cache_files};
 pub use lock::CacheLock;
 pub use paths::cache_key;
-pub use types::{CacheDrainReport, CacheError, CacheHit, CacheStatus, Clock, SystemClock};
+pub use types::{
+    CacheDrainReport, CacheError, CacheHit, CacheStatus, Clock, MaintenanceError, SystemClock,
+};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -47,7 +49,6 @@ use crate::config::CacheConfig;
 use crate::db::Db;
 use crate::db::cache::{CacheEntry, NegativeKind};
 use crate::db::sync::PurgedCacheFile;
-use crate::error::AppResult;
 use crate::providers::{ImageOrigin, MediaRef, SizeBucket};
 
 use fetch::download_and_commit;
@@ -76,14 +77,14 @@ pub struct PassThroughCache {
 
 impl PassThroughCache {
     /// Construct a cache and acquire an exclusive advisory lock on `cache_dir`
-    /// (creating `cache_dir` if needed). Fails with [`crate::error::AppError::CacheLocked`]
+    /// (creating `cache_dir` if needed). Fails with [`MaintenanceError::Locked`]
     /// if another server or offline GC already holds the lock.
     pub fn try_new(
         db: Db,
         origin: Arc<dyn ImageOrigin>,
         cache_dir: PathBuf,
         config: CacheConfig,
-    ) -> AppResult<Self> {
+    ) -> Result<Self, MaintenanceError> {
         Self::try_with_clock(db, origin, cache_dir, config, Arc::new(SystemClock))
     }
 
@@ -94,7 +95,7 @@ impl PassThroughCache {
         cache_dir: PathBuf,
         config: CacheConfig,
         clock: Arc<dyn Clock>,
-    ) -> AppResult<Self> {
+    ) -> Result<Self, MaintenanceError> {
         let dir_lock = CacheLock::try_exclusive(&cache_dir)?;
         Ok(Self {
             inner: Arc::new(Inner {
@@ -503,7 +504,7 @@ impl PassThroughCache {
     /// LRU-over-cap entries, and orphan/temp files on disk while sparing any
     /// actively in-flight keys. Serialized across periodic janitor runs,
     /// budget-triggered background GC, and direct callers.
-    pub async fn gc(&self) -> AppResult<GcReport> {
+    pub async fn gc(&self) -> Result<GcReport, MaintenanceError> {
         self.inner.run_gc().await
     }
 

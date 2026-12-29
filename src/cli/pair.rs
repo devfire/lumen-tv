@@ -3,15 +3,15 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use super::{CliError, CliResult};
 use lumen_tv::cache::{Clock, SystemClock};
 use lumen_tv::config::Config;
 use lumen_tv::db::Db;
-use lumen_tv::error::AppError;
 
 use super::args::PairCommand;
 use super::shared::with_db;
 
-pub(super) async fn run(action: PairCommand, config_path: &Path) -> Result<(), AppError> {
+pub(super) async fn run(action: PairCommand, config_path: &Path) -> CliResult {
     match action {
         PairCommand::Approve {
             user_code,
@@ -28,17 +28,18 @@ pub(super) async fn run(action: PairCommand, config_path: &Path) -> Result<(), A
     }
 }
 
-fn validate_account_ids(valid_ids: &HashSet<i64>, requested: &[i64]) -> Result<(), AppError> {
+fn validate_account_ids(valid_ids: &HashSet<i64>, requested: &[i64]) -> CliResult {
     let unknown: Vec<String> = requested
         .iter()
         .filter(|id| !valid_ids.contains(id))
         .map(ToString::to_string)
         .collect();
     if !unknown.is_empty() {
-        return Err(AppError::BadRequest(format!(
+        return Err(CliError::BadRequest(format!(
             "unknown --account-id value(s): {}",
             unknown.join(", ")
-        )));
+        ))
+        .into());
     }
     Ok(())
 }
@@ -48,7 +49,7 @@ async fn approve(
     user_code: &str,
     name: &str,
     account_ids: Vec<i64>,
-) -> Result<(), AppError> {
+) -> CliResult {
     with_db(config_path, async |_cfg, db| {
         let accounts = db.list_accounts().await?;
         let target_accounts = if account_ids.is_empty() {
@@ -71,10 +72,10 @@ async fn approve(
     .await
 }
 
-async fn list(config_path: &Path) -> Result<(), AppError> {
+async fn list(config_path: &Path) -> CliResult {
     let cfg = Config::load(config_path)?;
     let db = Db::open_read_only(&cfg.db_path()).await?;
-    let res: Result<(), AppError> = async {
+    let res: CliResult = async {
         let devices = db.list_devices().await?;
         if devices.is_empty() {
             println!("no paired devices");
@@ -101,10 +102,10 @@ async fn list(config_path: &Path) -> Result<(), AppError> {
     res
 }
 
-async fn revoke(config_path: &Path, device_id: i64) -> Result<(), AppError> {
+async fn revoke(config_path: &Path, device_id: i64) -> CliResult {
     with_db(config_path, async |_cfg, db| {
         if !db.revoke_device(device_id).await? {
-            return Err(AppError::NotFound);
+            return Err(CliError::NotFound.into());
         }
         println!("revoked device id {device_id}");
         Ok(())
@@ -117,18 +118,21 @@ async fn set_accounts(
     device_id: i64,
     account_ids: Vec<i64>,
     clear: bool,
-) -> Result<(), AppError> {
+) -> CliResult {
     if account_ids.is_empty() && !clear {
-        return Err(AppError::BadRequest(
+        return Err(CliError::BadRequest(
             "pass at least one --account-id <ID>, or --clear to unlink all accounts".to_string(),
-        ));
+        )
+        .into());
     }
     with_db(config_path, async |_cfg, db| {
         let accounts = db.list_accounts().await?;
         let valid_ids: HashSet<i64> = accounts.iter().map(|a| a.id).collect();
         validate_account_ids(&valid_ids, &account_ids)?;
         let target = if clear { Vec::new() } else { account_ids };
-        db.set_device_accounts(device_id, &target).await?;
+        if !db.set_device_accounts(device_id, &target).await? {
+            return Err(CliError::NotFound.into());
+        }
         let linked_accounts = db.device_accounts(device_id).await?.len();
         println!("updated device id {device_id} (linked_accounts={linked_accounts})");
         Ok(())

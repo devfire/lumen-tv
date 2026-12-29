@@ -32,7 +32,9 @@ pub use syncer::{
     AccountSyncer, AmazonAccountSyncer, FixedJitter, GoogleAccountSyncer, JitterSource,
     MultiProviderAccountSyncer, RandomJitter,
 };
-pub use types::{DEFAULT_CACHE_GC_INTERVAL, SyncDrainReport, TriggerAllSummary, TriggerOutcome};
+pub use types::{
+    DEFAULT_CACHE_GC_INTERVAL, SyncDrainReport, TriggerAllSummary, TriggerError, TriggerOutcome,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -45,7 +47,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cache::{Clock, PassThroughCache, SystemClock};
 use crate::db::Db;
-use crate::error::{AppError, AppResult};
 
 use inner::{Dispatch, Inner};
 use types::{PermitAcquisition, WorkerTaskKind};
@@ -266,14 +267,14 @@ impl SyncWorker {
     }
 
     /// Trigger an immediate background sync for a specific account id.
-    /// Returns [`AppError::NotFound`] if the account does not exist.
-    pub async fn trigger_account(&self, account_id: i64) -> AppResult<TriggerOutcome> {
+    /// Returns [`TriggerError::NotFound`] if the account does not exist.
+    pub async fn trigger_account(&self, account_id: i64) -> Result<TriggerOutcome, TriggerError> {
         if self.inner.shutdown.is_cancelled() {
             return Ok(TriggerOutcome::ShuttingDown);
         }
         if self.inner.db.get_account(account_id).await?.is_none() {
             self.inner.remove_idle_account_lock(account_id);
-            return Err(AppError::NotFound);
+            return Err(TriggerError::NotFound);
         }
         self.inner
             .spawn_account_sync(account_id, PermitAcquisition::Immediate)
@@ -282,13 +283,16 @@ impl SyncWorker {
     /// Atomically transition `account_id` to `needs_resync` (while holding its
     /// per-account lock so an in-flight sync is never disrupted) and start an
     /// immediate background full resync.
-    pub async fn trigger_account_resync(&self, account_id: i64) -> AppResult<TriggerOutcome> {
+    pub async fn trigger_account_resync(
+        &self,
+        account_id: i64,
+    ) -> Result<TriggerOutcome, TriggerError> {
         if self.inner.shutdown.is_cancelled() {
             return Ok(TriggerOutcome::ShuttingDown);
         }
         if self.inner.db.get_account(account_id).await?.is_none() {
             self.inner.remove_idle_account_lock(account_id);
-            return Err(AppError::NotFound);
+            return Err(TriggerError::NotFound);
         }
         match self
             .inner
@@ -306,13 +310,16 @@ impl SyncWorker {
     /// an older sync is already in flight for this account, queues one
     /// follow-up run (`TriggerOutcome::Queued`) so the fresh credentials sync
     /// immediately once the stale run finishes.
-    pub async fn trigger_account_after_relink(&self, account_id: i64) -> AppResult<TriggerOutcome> {
+    pub async fn trigger_account_after_relink(
+        &self,
+        account_id: i64,
+    ) -> Result<TriggerOutcome, TriggerError> {
         if self.inner.shutdown.is_cancelled() {
             return Ok(TriggerOutcome::ShuttingDown);
         }
         if self.inner.db.get_account(account_id).await?.is_none() {
             self.inner.remove_idle_account_lock(account_id);
-            return Err(AppError::NotFound);
+            return Err(TriggerError::NotFound);
         }
         self.inner.trigger_account_or_queue(account_id)
     }
@@ -321,7 +328,7 @@ impl SyncWorker {
     /// `needs_relink`. Up to `MAX_CONCURRENT_SYNCS` run concurrently; any
     /// additional eligible accounts hold their per-account lock and wait
     /// cancellably for a semaphore permit so none are starved.
-    pub async fn trigger_all_eligible(&self) -> AppResult<TriggerAllSummary> {
+    pub async fn trigger_all_eligible(&self) -> Result<TriggerAllSummary, TriggerError> {
         if self.inner.shutdown.is_cancelled() {
             return Ok(TriggerAllSummary {
                 started: 0,
@@ -338,7 +345,7 @@ impl SyncWorker {
 
     /// Transition every eligible idle account to `needs_resync` (while holding
     /// its per-account lock) and start a full resync for each.
-    pub async fn trigger_all_eligible_resync(&self) -> AppResult<TriggerAllSummary> {
+    pub async fn trigger_all_eligible_resync(&self) -> Result<TriggerAllSummary, TriggerError> {
         let mut summary = TriggerAllSummary::default();
         if self.inner.shutdown.is_cancelled() {
             summary.shutting_down = true;

@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sqlx::migrate::Migrator;
 use sqlx::{Row, SqlitePool};
 
-use crate::error::{AppError, AppResult};
+pub use error::{CommitError, DbError, DbResult};
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
@@ -22,6 +22,7 @@ pub mod accounts;
 pub(crate) mod albums;
 pub(crate) mod cache;
 pub mod devices;
+pub mod error;
 pub(crate) mod media;
 mod open;
 pub mod resync;
@@ -42,7 +43,7 @@ pub struct Db {
 }
 
 impl Db {
-    pub async fn migrate(&self) -> AppResult<()> {
+    pub async fn migrate(&self) -> DbResult<()> {
         MIGRATOR.run(&self.pool).await?;
         Ok(())
     }
@@ -50,15 +51,16 @@ impl Db {
     /// Read-only verification that `_sqlx_migrations` exists, has no failed
     /// migrations, and includes every migration compiled into this binary.
     /// Returns the number of applied migrations.
-    pub async fn verify_migrations(&self) -> AppResult<usize> {
+    pub async fn verify_migrations(&self) -> DbResult<usize> {
         let has_table: Option<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
         )
         .fetch_optional(&self.read_pool)
         .await?;
         if has_table.is_none() {
-            return Err(AppError::config(
-                "database schema is uninitialized (missing _sqlx_migrations; run `lumen init` first)",
+            return Err(DbError::Config(
+                "database schema is uninitialized (missing _sqlx_migrations; run `lumen init` first)"
+                    .to_string(),
             ));
         }
 
@@ -72,7 +74,7 @@ impl Db {
             let version: i64 = row.try_get("version")?;
             let success: bool = row.try_get("success")?;
             if !success {
-                return Err(AppError::config(format!(
+                return Err(DbError::Config(format!(
                     "database has incomplete/failed migration version {version}"
                 )));
             }
@@ -90,7 +92,7 @@ impl Db {
         }
 
         if !pending.is_empty() {
-            return Err(AppError::config(format!(
+            return Err(DbError::Config(format!(
                 "database has {} pending migration(s): {} (run `lumen init` or `lumen serve` to migrate)",
                 pending.len(),
                 pending.join(", ")
@@ -119,25 +121,25 @@ impl Db {
     /// upgrade in WAL mode.
     pub(crate) async fn begin_immediate(
         &self,
-    ) -> AppResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    ) -> DbResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
         Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
     }
 
     /// Begin a read-only transaction (`BEGIN DEFERRED`) on the concurrent read
     /// pool that pins a consistent WAL MVCC snapshot on its first `SELECT`,
     /// preventing torn reads across multi-query reads.
-    pub async fn begin_read(&self) -> AppResult<ReadTx<'_>> {
+    pub async fn begin_read(&self) -> DbResult<ReadTx<'_>> {
         let tx = self.read_pool.begin().await?;
         Ok(ReadTx { tx })
     }
 
-    pub async fn ping(&self) -> AppResult<()> {
+    pub async fn ping(&self) -> DbResult<()> {
         sqlx::query("SELECT 1").execute(&self.read_pool).await?;
         Ok(())
     }
 
     /// Row counts for `lumen doctor` / readiness reporting.
-    pub async fn counts(&self) -> AppResult<DbCounts> {
+    pub async fn counts(&self) -> DbResult<DbCounts> {
         let row = sqlx::query(
             "SELECT \
                (SELECT COUNT(*) FROM accounts) AS accounts, \
@@ -180,7 +182,7 @@ pub struct ReadTx<'a> {
 impl ReadTx<'_> {
     /// Close the read-only transaction synchronously, releasing its WAL read
     /// snapshot and returning the pooled connection.
-    pub async fn finish(self) -> AppResult<()> {
+    pub async fn finish(self) -> DbResult<()> {
         self.tx.commit().await?;
         Ok(())
     }
@@ -268,7 +270,7 @@ mod tests {
             .err()
             .expect("missing db must fail");
         assert!(
-            matches!(err, AppError::Config(_)),
+            matches!(err, DbError::Config(_)),
             "expected config error, got {err:?}"
         );
         assert!(!db_path.exists());
@@ -304,7 +306,7 @@ mod tests {
             .verify_migrations()
             .await
             .expect_err("uninitialized db must fail");
-        assert!(matches!(err, AppError::Config(_)));
+        assert!(matches!(err, DbError::Config(_)));
         assert!(err.to_string().contains("_sqlx_migrations"));
 
         // Apply all migrations -> passes.
@@ -332,7 +334,7 @@ mod tests {
             .verify_migrations()
             .await
             .expect_err("pending migration must fail");
-        assert!(matches!(err, AppError::Config(_)));
+        assert!(matches!(err, DbError::Config(_)));
         assert!(err.to_string().contains("pending migration"));
 
         // Simulate a failed/incomplete migration row.
@@ -344,7 +346,7 @@ mod tests {
             .verify_migrations()
             .await
             .expect_err("failed migration must fail");
-        assert!(matches!(err, AppError::Config(_)));
+        assert!(matches!(err, DbError::Config(_)));
         assert!(err.to_string().contains("incomplete/failed"));
 
         db.close().await;
@@ -410,7 +412,7 @@ mod tests {
             .err()
             .expect("missing db must fail");
         assert!(
-            matches!(err, AppError::Config(_)),
+            matches!(err, DbError::Config(_)),
             "expected config error, got {err:?}"
         );
         assert!(!db_path.exists());

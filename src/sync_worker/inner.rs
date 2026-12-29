@@ -13,12 +13,12 @@ use tokio_util::sync::CancellationToken;
 use crate::cache::Clock;
 use crate::db::Db;
 use crate::db::accounts::{Account, AccountStatus};
-use crate::error::{AppError, AppResult};
 
 use super::MAX_JITTER;
 use super::syncer::{AccountSyncer, JitterSource};
 use super::types::{
-    PermitAcquisition, SyncDrainReport, TriggerAllSummary, TriggerOutcome, WorkerTaskKind,
+    PermitAcquisition, SyncDrainReport, TriggerAllSummary, TriggerError, TriggerOutcome,
+    WorkerTaskKind,
 };
 
 pub(super) struct Inner {
@@ -56,11 +56,14 @@ pub(super) struct AcquiredAccountSync {
 }
 
 impl Inner {
-    fn lock_for_account(&self, account_id: i64) -> AppResult<Arc<tokio::sync::Mutex<()>>> {
+    fn lock_for_account(
+        &self,
+        account_id: i64,
+    ) -> Result<Arc<tokio::sync::Mutex<()>>, TriggerError> {
         let mut map = self
             .account_locks
             .lock()
-            .map_err(|_| AppError::Internal("sync worker lock map poisoned".to_string()))?;
+            .map_err(|_| TriggerError::Internal("sync worker lock map poisoned".to_string()))?;
         Ok(Arc::clone(
             map.entry(account_id)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
@@ -223,7 +226,7 @@ impl Inner {
         &self,
         account_id: i64,
         mode: PermitAcquisition,
-    ) -> AppResult<Result<AcquiredAccountSync, TriggerOutcome>> {
+    ) -> Result<Result<AcquiredAccountSync, TriggerOutcome>, TriggerError> {
         if self.shutdown.is_cancelled() {
             return Ok(Err(TriggerOutcome::ShuttingDown));
         }
@@ -281,7 +284,7 @@ impl Inner {
         &self,
         account_id: i64,
         mode: PermitAcquisition,
-    ) -> AppResult<TriggerOutcome> {
+    ) -> Result<TriggerOutcome, TriggerError> {
         match self.acquire_account_sync_guard(account_id, mode)? {
             Ok(acquired) => Ok(self.spawn_locked_account_sync(account_id, acquired)),
             Err(outcome) => Ok(outcome),
@@ -291,7 +294,10 @@ impl Inner {
     /// Start a sync for `account_id` immediately, or queue one follow-up run
     /// if a sync is already in flight (used after relinking so fresh
     /// credentials do not wait for the next periodic tick).
-    pub(super) fn trigger_account_or_queue(&self, account_id: i64) -> AppResult<TriggerOutcome> {
+    pub(super) fn trigger_account_or_queue(
+        &self,
+        account_id: i64,
+    ) -> Result<TriggerOutcome, TriggerError> {
         if self.shutdown.is_cancelled() {
             return Ok(TriggerOutcome::ShuttingDown);
         }
@@ -299,10 +305,9 @@ impl Inner {
         // If `try_lock_owned` fails, the active task is guaranteed to still
         // hold the guard and will observe this flag after dropping it.
         {
-            let mut pending = self
-                .pending_reruns
-                .lock()
-                .map_err(|_| AppError::Internal("sync worker rerun map poisoned".to_string()))?;
+            let mut pending = self.pending_reruns.lock().map_err(|_| {
+                TriggerError::Internal("sync worker rerun map poisoned".to_string())
+            })?;
             pending.insert(account_id);
         }
         match self.spawn_account_sync(account_id, PermitAcquisition::Wait)? {
@@ -331,7 +336,7 @@ impl Inner {
         &self,
         accounts: &[Account],
         dispatch: Dispatch,
-    ) -> AppResult<TriggerAllSummary> {
+    ) -> Result<TriggerAllSummary, TriggerError> {
         let mut summary = TriggerAllSummary::default();
         if self.shutdown.is_cancelled() {
             summary.shutting_down = true;

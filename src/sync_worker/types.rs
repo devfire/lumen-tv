@@ -2,6 +2,27 @@
 
 use std::time::Duration;
 
+use thiserror::Error;
+
+use crate::db::{CommitError, DbError};
+
+/// Why an on-demand sync could not be requested.
+#[derive(Debug, Error)]
+pub enum TriggerError {
+    #[error("not found")]
+    NotFound,
+
+    #[error(transparent)]
+    Db(#[from] DbError),
+
+    /// The full-resync request lost a race with another sync.
+    #[error(transparent)]
+    Resync(#[from] CommitError),
+
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
 /// Default periodic cache janitor interval (every 10 min).
 pub const DEFAULT_CACHE_GC_INTERVAL: Duration = Duration::from_secs(600);
 

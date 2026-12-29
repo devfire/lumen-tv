@@ -20,8 +20,8 @@ use tokio::io::AsyncWrite;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{AppError, AppResult};
-use crate::providers::http::{Call, Jitter, RetryPolicy, api_client};
+use crate::providers::error::{SyncError, SyncResult};
+use crate::providers::http::{Call, ClientBuildError, HttpError, Jitter, RetryPolicy, api_client};
 use crate::providers::{FetchMeta, OriginError};
 
 use super::auth::AmazonCookies;
@@ -64,7 +64,7 @@ pub struct AmazonApi {
 }
 
 impl AmazonApi {
-    pub fn new() -> AppResult<Self> {
+    pub fn new() -> Result<Self, ClientBuildError> {
         Ok(Self {
             client: api_client()?,
             base_url_override: None,
@@ -123,7 +123,7 @@ impl AmazonApi {
         &self,
         cookies: &AmazonCookies,
         cancel: &CancellationToken,
-    ) -> AppResult<()> {
+    ) -> Result<(), HttpError> {
         let url = format!("{}/drive/v1/account/usage", self.drive_base_url(cookies));
         let policy = self.retry_policy;
         let mut call = Call::new(
@@ -140,7 +140,7 @@ impl AmazonApi {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(AppError::Upstream(format_http_error(
+            return Err(HttpError::Upstream(format_http_error(
                 "Amazon account verification",
                 status,
             )));
@@ -158,7 +158,7 @@ impl AmazonApi {
         offset: u64,
         limit: u64,
         cancel: &CancellationToken,
-    ) -> AppResult<AmazonSearchPage> {
+    ) -> SyncResult<AmazonSearchPage> {
         let url = format!("{}/drive/v1/search", self.drive_base_url(cookies));
         let policy = self.search_retry_policy;
         let mut call = Call::new(
@@ -185,7 +185,7 @@ impl AmazonApi {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(AppError::Upstream(format_http_error(
+            return Err(SyncError::Upstream(format_http_error(
                 "Amazon search",
                 status,
             )));

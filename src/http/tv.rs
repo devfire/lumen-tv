@@ -307,11 +307,7 @@ pub async fn get_media_image(
         .ok_or(AppError::NotFound)?;
     let media_ref = MediaRef::from(&record);
 
-    let mut hit = state
-        .cache
-        .get_or_fetch(&media_ref, bucket)
-        .await
-        .map_err(AppError::from)?;
+    let mut hit = state.cache.get_or_fetch(&media_ref, bucket).await?;
 
     let if_none_match = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok());
     if let Some(inm) = if_none_match
@@ -329,11 +325,7 @@ pub async fn get_media_image(
     let file = match File::open(&hit.path).await {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            hit = state
-                .cache
-                .get_or_fetch(&media_ref, bucket)
-                .await
-                .map_err(AppError::from)?;
+            hit = state.cache.get_or_fetch(&media_ref, bucket).await?;
             if let Some(inm) = if_none_match
                 && etag_matches(inm, &hit.etag)
             {

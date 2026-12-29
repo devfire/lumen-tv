@@ -1,6 +1,7 @@
 //! Batch dispatch beyond the concurrency cap, lock pruning, and drop behaviour.
 
 use super::*;
+use crate::sync_worker::TriggerError;
 
 #[tokio::test]
 async fn periodic_tick_syncs_all_accounts_beyond_concurrency_cap_without_starvation() {
@@ -260,7 +261,7 @@ async fn deleted_account_locks_are_pruned_on_dispatch_and_not_found() {
         .trigger_account(ids[0])
         .await
         .expect_err("deleted account must return NotFound");
-    assert!(matches!(err, AppError::NotFound));
+    assert!(matches!(err, TriggerError::NotFound));
     assert!(worker.inner.account_locks.lock().expect("lock").is_empty());
 
     // Single-account on-demand trigger still fails fast with Busy when all

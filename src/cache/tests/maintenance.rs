@@ -267,7 +267,7 @@ fn resolve_entry_path_rejects_escapes() {
 
 #[tokio::test]
 async fn gc_offline_refuses_to_run_while_live_cache_holds_shared_lock() {
-    use crate::error::AppError;
+    use crate::cache::MaintenanceError;
 
     let (db, _acct) = test_db().await;
     let dir = TestDir::new("gc-offline-lock");
@@ -289,11 +289,11 @@ async fn gc_offline_refuses_to_run_while_live_cache_holds_shared_lock() {
     std::fs::write(&active_tmp, b"downloading").expect("write tmp");
 
     // While `cache` (a running server) is alive, `gc_offline` must fail with
-    // `AppError::CacheLocked` and touch zero files.
+    // `MaintenanceError::Locked` and touch zero files.
     let err = gc_offline(&db, dir.path(), &test_config(), clock.as_ref())
         .await
         .expect_err("gc_offline must refuse to race a running server");
-    assert!(matches!(err, AppError::CacheLocked), "got {err:?}");
+    assert!(matches!(err, MaintenanceError::Locked), "got {err:?}");
     assert!(active_tmp.exists(), "temp file must remain untouched");
 
     // Dropping `cache` releases its lock; `gc_offline` can now acquire it (and
@@ -304,7 +304,7 @@ async fn gc_offline_refuses_to_run_while_live_cache_holds_shared_lock() {
         let second_err = CacheLock::try_exclusive(dir.path())
             .expect_err("a second lock must fail while the first is held");
         assert!(
-            matches!(second_err, AppError::CacheLocked),
+            matches!(second_err, MaintenanceError::Locked),
             "got {second_err:?}"
         );
         drop(exclusive);
@@ -612,7 +612,7 @@ async fn commits_over_max_bytes_trigger_background_gc_and_seed_from_db() {
 
 #[tokio::test]
 async fn exclusive_cache_lock_creates_missing_dir_and_blocks_second_server() {
-    use crate::error::AppError;
+    use crate::cache::MaintenanceError;
 
     let (db, _acct) = test_db().await;
     let dir = TestDir::new("exclusive-lock");
@@ -641,13 +641,13 @@ async fn exclusive_cache_lock_creates_missing_dir_and_blocks_second_server() {
     )
     .err()
     .expect("second server must fail while first holds exclusive lock");
-    assert!(matches!(err, AppError::CacheLocked), "got {err:?}");
+    assert!(matches!(err, MaintenanceError::Locked), "got {err:?}");
 
     // Offline GC must also fail with CacheLocked while server1 is alive.
     let gc_err = gc_offline(&db, &nested_cache_dir, &test_config(), clock.as_ref())
         .await
         .expect_err("gc_offline must fail while server1 holds exclusive lock");
-    assert!(matches!(gc_err, AppError::CacheLocked), "got {gc_err:?}");
+    assert!(matches!(gc_err, MaintenanceError::Locked), "got {gc_err:?}");
 
     drop(server1);
 
@@ -758,7 +758,7 @@ async fn sync_purges_cached_files_for_deleted_swept_trashed_archived_and_locked_
             &self,
             _sync_token: &str,
             _cancel: &CancellationToken,
-        ) -> crate::error::AppResult<LibraryPage> {
+        ) -> crate::providers::error::SyncResult<LibraryPage> {
             Ok(self
                 .pages
                 .lock()
@@ -770,7 +770,7 @@ async fn sync_purges_cached_files_for_deleted_swept_trashed_archived_and_locked_
             &self,
             _resume_token: &str,
             _cancel: &CancellationToken,
-        ) -> crate::error::AppResult<LibraryPage> {
+        ) -> crate::providers::error::SyncResult<LibraryPage> {
             Ok(self
                 .pages
                 .lock()
@@ -783,7 +783,7 @@ async fn sync_purges_cached_files_for_deleted_swept_trashed_archived_and_locked_
             _resume_token: &str,
             _sync_token: &str,
             _cancel: &CancellationToken,
-        ) -> crate::error::AppResult<LibraryPage> {
+        ) -> crate::providers::error::SyncResult<LibraryPage> {
             Ok(self
                 .pages
                 .lock()

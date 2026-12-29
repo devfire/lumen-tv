@@ -22,9 +22,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-use crate::crypto::SecretText;
-use crate::error::AppError;
-use crate::providers::http::{build_client, client_builder};
+use crate::crypto::{CryptoError, SecretText};
+use crate::providers::http::{ClientBuildError, build_client, client_builder};
 
 /// POST target for the EmbeddedSetup `oauth_token` exchange.
 const EMBEDDED_SETUP_AUTH_ENDPOINT: &str = "https://android.clients.google.com/auth";
@@ -73,16 +72,6 @@ impl AuthError {
     /// True when the stored credential is dead and only a relink helps.
     pub fn is_relink(&self) -> bool {
         matches!(self, Self::BadAuthentication | Self::NeedsBrowser)
-    }
-}
-
-impl From<AuthError> for AppError {
-    fn from(e: AuthError) -> Self {
-        if e.is_relink() {
-            Self::NeedsRelink
-        } else {
-            Self::Upstream(e.to_string())
-        }
     }
 }
 
@@ -165,15 +154,15 @@ fn now_unix() -> i64 {
 /// Generate a fresh Android ID (16 lowercase hex chars) for an EmbeddedSetup
 /// token exchange. Persisted alongside the master token issued for it so every
 /// subsequent bearer mint presents the exact device ID used at exchange time.
-pub fn generate_android_id() -> Result<String, AppError> {
+pub fn generate_android_id() -> Result<String, CryptoError> {
     let mut raw = [0u8; 8];
-    getrandom::fill(&mut raw).map_err(|_| AppError::Crypto("rng failure"))?;
+    getrandom::fill(&mut raw).map_err(|_| CryptoError::Failed("rng failure"))?;
     Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Build the HTTP client for auth calls: no redirects, 5s connect, 30s
 /// total.
-pub fn auth_http_client() -> Result<reqwest::Client, AppError> {
+pub fn auth_http_client() -> Result<reqwest::Client, ClientBuildError> {
     build_client(client_builder().timeout(Duration::from_secs(30)))
 }
 
@@ -186,7 +175,7 @@ pub struct GoogleAuth {
 }
 
 impl GoogleAuth {
-    pub fn new() -> Result<Self, AppError> {
+    pub fn new() -> Result<Self, ClientBuildError> {
         Ok(Self {
             client: auth_http_client()?,
             endpoints: AuthEndpoints::default(),
@@ -528,7 +517,7 @@ mod tests {
         assert!(AuthError::BadAuthentication.is_relink());
         assert!(!AuthError::MissingDroidguard.is_relink());
         assert_eq!(
-            AppError::from(AuthError::NeedsBrowser).code(),
+            crate::providers::error::SyncError::from(AuthError::NeedsBrowser).code(),
             "needs_relink"
         );
     }

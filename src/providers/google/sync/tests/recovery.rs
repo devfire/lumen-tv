@@ -3,8 +3,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
 use crate::db::sync::{SyncGenerationOp, SyncState};
-use crate::error::{AppError, AppResult};
 use crate::model::{CollectionItem, LibraryPage};
+use crate::providers::error::{SyncError, SyncResult};
 use crate::providers::google::parse::parse_library_page;
 use crate::providers::google::wire::{Wire, encode_fields};
 
@@ -30,7 +30,7 @@ async fn malformed_deletion_fails_page_without_advancing_sync_token() {
         (9, Wire::Len(bad_deletion)),
     ]);
     let raw_page = encode_fields(&vec![(1, Wire::Len(inner))]);
-    let parsed_err = parse_library_page(&raw_page).map_err(AppError::from);
+    let parsed_err = parse_library_page(&raw_page).map_err(SyncError::from);
 
     let fake = FakeSource::default();
     fake.states.lock().expect("l").push_back(parsed_err);
@@ -75,7 +75,7 @@ async fn concurrent_sync_conflict_aborts_without_clobbering_winner_or_inserting_
     }
     #[async_trait]
     impl LibrarySource for RacingSource {
-        async fn state(&self, _sync: &str, _cancel: &CancellationToken) -> AppResult<LibraryPage> {
+        async fn state(&self, _sync: &str, _cancel: &CancellationToken) -> SyncResult<LibraryPage> {
             // Simulate another process (e.g. CLI vs serve) advancing S1 -> S2
             // and deleting ALIVE while this sync's RPC was in flight.
             let cur = self.db.load_sync_cursor(self.account_id).await?;
@@ -102,16 +102,16 @@ async fn concurrent_sync_conflict_aborts_without_clobbering_winner_or_inserting_
             &self,
             _resume: &str,
             _cancel: &CancellationToken,
-        ) -> AppResult<LibraryPage> {
-            Err(AppError::Internal("unexpected page_init".to_string()))
+        ) -> SyncResult<LibraryPage> {
+            Err(SyncError::Internal("unexpected page_init".to_string()))
         }
         async fn page(
             &self,
             _resume: &str,
             _sync: &str,
             _cancel: &CancellationToken,
-        ) -> AppResult<LibraryPage> {
-            Err(AppError::Internal("unexpected page".to_string()))
+        ) -> SyncResult<LibraryPage> {
+            Err(SyncError::Internal("unexpected page".to_string()))
         }
     }
 
@@ -126,7 +126,7 @@ async fn concurrent_sync_conflict_aborts_without_clobbering_winner_or_inserting_
     })
     .await
     .expect_err("stale concurrent writer must fail with SyncConflict");
-    assert!(matches!(err, AppError::SyncConflict), "unexpected: {err:?}");
+    assert!(matches!(err, SyncError::Conflict), "unexpected: {err:?}");
 
     // Winner's token S2, items (FRESH only, no GHOST), and NULL last_error
     // must remain completely intact.
@@ -215,7 +215,7 @@ async fn needs_resync_sweeps_upstream_deletions_across_multi_page_crash_resume()
         .inits
         .lock()
         .expect("l")
-        .push_back(Err(AppError::Upstream("503".to_string())));
+        .push_back(Err(SyncError::Upstream("503".to_string())));
     assert!(sync_account(&db, &resync1, id).await.is_err());
 
     // Mid-resync: nothing has been swept yet (K_KEEP_P2 and deleted rows still present).
@@ -344,13 +344,13 @@ async fn stale_token_rejection_transitions_ready_and_initializing_to_needs_resyn
         .states
         .lock()
         .expect("l")
-        .push_back(Err(AppError::SyncTokenRejected(
+        .push_back(Err(SyncError::TokenRejected(
             "HTTP 400 stale sync token".to_string(),
         )));
     let err = sync_account(&db, &rejected, id)
         .await
         .expect_err("must return SyncTokenRejected");
-    assert!(matches!(err, AppError::SyncTokenRejected(_)), "{err:?}");
+    assert!(matches!(err, SyncError::TokenRejected(_)), "{err:?}");
     let cursor = db.load_sync_cursor(id).await.expect("cursor");
     assert_eq!(cursor.state, SyncState::NeedsResync);
     assert_eq!(cursor.sync_generation, 1);
@@ -408,13 +408,13 @@ async fn stale_token_rejection_transitions_ready_and_initializing_to_needs_resyn
         .inits
         .lock()
         .expect("l")
-        .push_back(Err(AppError::SyncTokenRejected(
+        .push_back(Err(SyncError::TokenRejected(
             "HTTP 410 expired resume token".to_string(),
         )));
     let err = sync_account(&db, &init_rejected, id)
         .await
         .expect_err("must return SyncTokenRejected");
-    assert!(matches!(err, AppError::SyncTokenRejected(_)), "{err:?}");
+    assert!(matches!(err, SyncError::TokenRejected(_)), "{err:?}");
     assert_eq!(
         db.load_sync_cursor(id).await.expect("state").state,
         SyncState::NeedsResync

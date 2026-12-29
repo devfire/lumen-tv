@@ -17,7 +17,7 @@ mod tests;
 use std::path::PathBuf;
 
 use clap::Parser;
-use lumen_tv::error::AppError;
+use thiserror::Error;
 
 use args::{Cli, Command};
 
@@ -25,7 +25,22 @@ fn default_config_path() -> PathBuf {
     PathBuf::from("data").join("config.toml")
 }
 
-pub async fn run() -> Result<(), AppError> {
+/// A command's own refusals; failures from the library pass through unchanged.
+#[derive(Debug, Error)]
+enum CliError {
+    #[error("bad request: {0}")]
+    BadRequest(String),
+
+    #[error("not found")]
+    NotFound,
+
+    #[error("{0} account(s) failed to sync")]
+    SyncFailed(usize),
+}
+
+type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+pub async fn run() -> CliResult {
     let cli = Cli::parse();
     let config_path = cli.config.unwrap_or_else(default_config_path);
 

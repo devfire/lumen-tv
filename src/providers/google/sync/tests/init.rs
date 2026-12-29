@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::sync::SyncState;
-use crate::error::{AppError, AppResult};
 use crate::model::LibraryPage;
+use crate::providers::error::{SyncError, SyncResult};
 
 use super::super::LibrarySource;
 use super::{FakeSource, item, item_count, item_keys, page, test_db};
@@ -45,7 +45,7 @@ async fn crash_mid_init_resumes_from_committed_page() {
     fake.inits
         .lock()
         .expect("l")
-        .push_back(Err(AppError::Upstream("boom".to_string())));
+        .push_back(Err(SyncError::Upstream("boom".to_string())));
     assert!(sync_account(&db, &fake, id).await.is_err());
     assert_eq!(
         db.load_sync_cursor(id).await.expect("state").state,
@@ -205,7 +205,7 @@ async fn cancel_between_init_pages_commits_cleanly_and_resumes_next_run() {
             &self,
             _sync_token: &str,
             _cancel: &CancellationToken,
-        ) -> AppResult<LibraryPage> {
+        ) -> SyncResult<LibraryPage> {
             self.cancel.cancel();
             Ok(page(vec![item("K1")], "R1", "S1"))
         }
@@ -213,8 +213,8 @@ async fn cancel_between_init_pages_commits_cleanly_and_resumes_next_run() {
             &self,
             _resume_token: &str,
             _cancel: &CancellationToken,
-        ) -> AppResult<LibraryPage> {
-            Err(AppError::Internal(
+        ) -> SyncResult<LibraryPage> {
+            Err(SyncError::Internal(
                 "page_init must not run after cancellation".to_string(),
             ))
         }
@@ -223,8 +223,8 @@ async fn cancel_between_init_pages_commits_cleanly_and_resumes_next_run() {
             _resume_token: &str,
             _sync_token: &str,
             _cancel: &CancellationToken,
-        ) -> AppResult<LibraryPage> {
-            Err(AppError::Internal(
+        ) -> SyncResult<LibraryPage> {
+            Err(SyncError::Internal(
                 "page must not run during init".to_string(),
             ))
         }
@@ -293,24 +293,24 @@ async fn sync_account_with_cancel_treats_in_flight_cancelled_rpc_as_clean_pause(
             &self,
             _sync_token: &str,
             _cancel: &CancellationToken,
-        ) -> AppResult<LibraryPage> {
+        ) -> SyncResult<LibraryPage> {
             Ok(page(vec![item("K1")], "R1", "S1"))
         }
         async fn page_init(
             &self,
             _resume_token: &str,
             cancel: &CancellationToken,
-        ) -> AppResult<LibraryPage> {
+        ) -> SyncResult<LibraryPage> {
             cancel.cancel();
-            Err(AppError::Cancelled)
+            Err(SyncError::Cancelled)
         }
         async fn page(
             &self,
             _resume_token: &str,
             _sync_token: &str,
             _cancel: &CancellationToken,
-        ) -> AppResult<LibraryPage> {
-            Err(AppError::Internal("unexpected page".to_string()))
+        ) -> SyncResult<LibraryPage> {
+            Err(SyncError::Internal("unexpected page".to_string()))
         }
     }
 

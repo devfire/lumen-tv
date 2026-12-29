@@ -8,11 +8,11 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use reqwest::StatusCode;
+use thiserror::Error;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{AppError, AppResult};
 use crate::providers::{FetchMeta, OriginError, validate_image_content_type};
 
 #[cfg(test)]
@@ -26,14 +26,19 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
         .connect_timeout(Duration::from_secs(5))
 }
 
-pub(crate) fn build_client(builder: reqwest::ClientBuilder) -> AppResult<reqwest::Client> {
-    builder
-        .build()
-        .map_err(|e| AppError::Internal(format!("failed to build HTTP client: {e}")))
+/// The TLS backend or resolver could not be initialised.
+#[derive(Debug, Error)]
+#[error("internal error: failed to build HTTP client: {0}")]
+pub struct ClientBuildError(#[from] reqwest::Error);
+
+pub(crate) fn build_client(
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::Client, ClientBuildError> {
+    Ok(builder.build()?)
 }
 
 /// Build the HTTP client for library and image calls.
-pub fn api_client() -> AppResult<reqwest::Client> {
+pub fn api_client() -> Result<reqwest::Client, ClientBuildError> {
     build_client(client_builder().timeout(Duration::from_secs(60)).gzip(true))
 }
 
@@ -133,21 +138,14 @@ fn is_retryable_status(status: StatusCode) -> bool {
 }
 
 /// Why an upstream call produced no usable response.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum HttpError {
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HttpError {
+    #[error("operation cancelled")]
     Cancelled,
+    #[error("account needs relink")]
     NeedsRelink,
+    #[error("upstream error: {0}")]
     Upstream(String),
-}
-
-impl From<HttpError> for AppError {
-    fn from(err: HttpError) -> Self {
-        match err {
-            HttpError::Cancelled => Self::Cancelled,
-            HttpError::NeedsRelink => Self::NeedsRelink,
-            HttpError::Upstream(msg) => Self::Upstream(msg),
-        }
-    }
 }
 
 impl From<HttpError> for OriginError {

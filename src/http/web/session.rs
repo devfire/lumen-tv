@@ -14,13 +14,14 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use zeroize::Zeroizing;
 
-use crate::crypto::{HmacKey, MasterKey, SecretText, random_token, sha256_hex};
+use crate::crypto::{CryptoError, HmacKey, MasterKey, SecretText, random_token, sha256_hex};
 use crate::db::Db;
 use crate::db::accounts::Account;
 use crate::error::{AppError, AppResult};
 use crate::http::AppState;
 use crate::providers::amazon::api::AmazonApi;
 use crate::providers::amazon::link_amazon_account;
+use crate::providers::error::LinkError;
 use crate::providers::google::auth::GoogleAuth;
 use crate::providers::google::{GoogleAuthCache, link_google_account};
 
@@ -46,14 +47,14 @@ const SESSION_VERSION: &str = "v1";
 /// fake.
 #[async_trait]
 pub trait AccountLinker: Send + Sync {
-    async fn link_google(&self, oauth_token: &SecretText) -> AppResult<Account>;
+    async fn link_google(&self, oauth_token: &SecretText) -> Result<Account, LinkError>;
 
     async fn link_amazon(
         &self,
         email: &str,
         cookies: &SecretText,
         tld: Option<&str>,
-    ) -> AppResult<Account>;
+    ) -> Result<Account, LinkError>;
 }
 
 /// Production [`AccountLinker`] backed by [`GoogleAuth`], [`AmazonApi`], and [`Db`].
@@ -85,7 +86,7 @@ impl ProviderAccountLinker {
 
 #[async_trait]
 impl AccountLinker for ProviderAccountLinker {
-    async fn link_google(&self, oauth_token: &SecretText) -> AppResult<Account> {
+    async fn link_google(&self, oauth_token: &SecretText) -> Result<Account, LinkError> {
         let account =
             link_google_account(&self.db, &self.master_key, &self.auth, oauth_token).await?;
         if let Some(cache) = &self.auth_cache {
@@ -99,7 +100,7 @@ impl AccountLinker for ProviderAccountLinker {
         email: &str,
         cookies: &SecretText,
         tld: Option<&str>,
-    ) -> AppResult<Account> {
+    ) -> Result<Account, LinkError> {
         link_amazon_account(
             &self.db,
             &self.master_key,
@@ -182,7 +183,10 @@ impl AdminAuth {
     /// particular a session revoked before the restart cannot be resurrected
     /// by it (revocations are held only in memory). The salt is not stored:
     /// it is folded into `signing_key` and dropped.
-    pub fn from_master_key(master_key: &MasterKey, password: SecretText) -> AppResult<Self> {
+    pub fn from_master_key(
+        master_key: &MasterKey,
+        password: SecretText,
+    ) -> Result<Self, CryptoError> {
         let pw_hash = sha256_hex(password.expose().as_bytes());
         let salt = random_token(32)?;
         let context = format!("lumen-tv:admin-session:v2|{pw_hash}|{}", salt.expose());

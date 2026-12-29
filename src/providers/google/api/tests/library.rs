@@ -4,7 +4,7 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::error::AppError;
+use crate::providers::error::SyncError;
 
 use super::super::body::MAX_ERROR_BODY;
 use super::{FUTURE_EXPIRY, fast_policy, minimal_library_page_bytes, mount_bearer, setup_api};
@@ -133,7 +133,7 @@ async fn post_library_retries_per_attempt_timeout_and_does_not_retry_400() {
         .library_state(&auth, "", &cancel)
         .await
         .expect_err("400 must not be retried");
-    assert!(matches!(err, AppError::Upstream(_)), "{err:?}");
+    assert!(matches!(err, SyncError::Upstream(_)), "{err:?}");
     server.verify().await;
 }
 
@@ -173,7 +173,7 @@ async fn post_library_maps_400_and_410_with_token_to_sync_token_rejected() {
         .await
         .expect_err("stale sync token must fail");
     assert!(
-        matches!(err, AppError::SyncTokenRejected(_)),
+        matches!(err, SyncError::TokenRejected(_)),
         "expected SyncTokenRejected, got {err:?}"
     );
 
@@ -183,7 +183,7 @@ async fn post_library_maps_400_and_410_with_token_to_sync_token_rejected() {
         .await
         .expect_err("stale resume token must fail");
     assert!(
-        matches!(err, AppError::SyncTokenRejected(_)),
+        matches!(err, SyncError::TokenRejected(_)),
         "expected SyncTokenRejected, got {err:?}"
     );
 
@@ -193,7 +193,7 @@ async fn post_library_maps_400_and_410_with_token_to_sync_token_rejected() {
         .await
         .expect_err("fresh init 400 must fail");
     assert!(
-        matches!(err, AppError::Upstream(_)),
+        matches!(err, SyncError::Upstream(_)),
         "expected Upstream for empty token, got {err:?}"
     );
     server.verify().await;
@@ -275,7 +275,7 @@ async fn post_library_error_response_is_bounded_by_diagnostic_cap() {
         .library_state(&auth, "", &cancel)
         .await
         .expect_err("403 must fail");
-    assert!(matches!(err, AppError::Upstream(_)), "unexpected: {err:?}");
+    assert!(matches!(err, SyncError::Upstream(_)), "unexpected: {err:?}");
     let msg = err.to_string();
     assert!(
         msg.contains("403 Forbidden")

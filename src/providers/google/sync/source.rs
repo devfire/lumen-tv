@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::AppResult;
+use crate::providers::error::SyncResult;
 
 use super::super::api::GoogleApi;
 use super::super::auth::AccountAuth;
@@ -13,18 +13,18 @@ use crate::model::LibraryPage;
 /// [`GoogleLibrary`] in production and by scripted fakes in tests.
 #[async_trait]
 pub trait LibrarySource: Send + Sync {
-    async fn state(&self, sync_token: &str, cancel: &CancellationToken) -> AppResult<LibraryPage>;
+    async fn state(&self, sync_token: &str, cancel: &CancellationToken) -> SyncResult<LibraryPage>;
     async fn page_init(
         &self,
         resume_token: &str,
         cancel: &CancellationToken,
-    ) -> AppResult<LibraryPage>;
+    ) -> SyncResult<LibraryPage>;
     async fn page(
         &self,
         resume_token: &str,
         sync_token: &str,
         cancel: &CancellationToken,
-    ) -> AppResult<LibraryPage>;
+    ) -> SyncResult<LibraryPage>;
 }
 
 /// Production `LibrarySource`: `GoogleApi` calls bound to one account's
@@ -42,7 +42,7 @@ impl<'a> GoogleLibrary<'a> {
 
 #[async_trait]
 impl LibrarySource for GoogleLibrary<'_> {
-    async fn state(&self, sync_token: &str, cancel: &CancellationToken) -> AppResult<LibraryPage> {
+    async fn state(&self, sync_token: &str, cancel: &CancellationToken) -> SyncResult<LibraryPage> {
         self.api.library_state(self.auth, sync_token, cancel).await
     }
 
@@ -50,7 +50,7 @@ impl LibrarySource for GoogleLibrary<'_> {
         &self,
         resume_token: &str,
         cancel: &CancellationToken,
-    ) -> AppResult<LibraryPage> {
+    ) -> SyncResult<LibraryPage> {
         self.api
             .library_page_init(self.auth, resume_token, cancel)
             .await
@@ -61,7 +61,7 @@ impl LibrarySource for GoogleLibrary<'_> {
         resume_token: &str,
         sync_token: &str,
         cancel: &CancellationToken,
-    ) -> AppResult<LibraryPage> {
+    ) -> SyncResult<LibraryPage> {
         self.api
             .library_page(self.auth, resume_token, sync_token, cancel)
             .await

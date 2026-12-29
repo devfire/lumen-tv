@@ -1,5 +1,6 @@
 use crate::db::Db;
-use crate::error::AppError;
+use crate::db::DbError;
+use crate::db::devices::PairingError;
 
 mod pairing;
 mod store;
@@ -17,13 +18,14 @@ pub(super) async fn setup_db() -> (Db, i64) {
     (db, acct)
 }
 
-pub(super) fn assert_foreign_key_error(err: AppError) {
+pub(super) fn assert_foreign_key_error(err: impl Into<PairingError>) {
+    let err = err.into();
     let is_fk = matches!(
         &err,
-        AppError::Db(sqlx::Error::Database(db_err)) if db_err.is_foreign_key_violation()
+        PairingError::Db(DbError::Sql(sqlx::Error::Database(db_err))) if db_err.is_foreign_key_violation()
     );
     assert!(
         is_fk,
-        "expected AppError::Db(Database) FK violation, got: {err:?}"
+        "expected DbError::Sql(Database) FK violation, got: {err:?}"
     );
 }

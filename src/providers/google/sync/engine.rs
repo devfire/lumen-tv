@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::sync::{DeltaCycle, SyncGenerationOp, SyncState};
-use crate::error::{AppError, AppResult};
 use crate::model::LibraryPage;
+use crate::providers::error::{SyncError, SyncResult};
 use crate::providers::sync::{SyncRun, next_generation};
 
 use super::LibrarySource;
@@ -55,7 +55,7 @@ pub(super) struct Ctx<'r, 'a> {
 }
 
 impl Ctx<'_, '_> {
-    pub(super) async fn run(&mut self) -> AppResult<()> {
+    pub(super) async fn run(&mut self) -> SyncResult<()> {
         let current_generation = self.sync.cursor.sync_generation;
         match self.sync.cursor.state.clone() {
             SyncState::Uninitialized | SyncState::NeedsResync => {
@@ -80,12 +80,12 @@ impl Ctx<'_, '_> {
     }
 
     /// Stop at a page boundary on shutdown or an exhausted page budget.
-    fn before_page(&self) -> AppResult<()> {
+    fn before_page(&self) -> SyncResult<()> {
         if self.cancel.is_cancelled() {
-            return Err(AppError::Cancelled);
+            return Err(SyncError::Cancelled);
         }
         if self.sync.report.pages >= MAX_PAGES_PER_RUN {
-            return Err(AppError::Upstream(format!(
+            return Err(SyncError::Upstream(format!(
                 "sync aborted: exceeded {MAX_PAGES_PER_RUN} pages in one run"
             )));
         }
@@ -95,7 +95,7 @@ impl Ctx<'_, '_> {
     /// `page_init` paging until the resume token runs dry. Every page stamps
     /// items with `generation`, and the final page atomically sweeps rows with
     /// an older generation when transitioning to `Ready`.
-    async fn init(&mut self, mode: InitMode) -> AppResult<()> {
+    async fn init(&mut self, mode: InitMode) -> SyncResult<()> {
         let mut seen_resumes = HashSet::new();
         let (generation, mut resume, mut pending_sync) = match mode {
             InitMode::Fresh { generation } => {
@@ -121,7 +121,7 @@ impl Ctx<'_, '_> {
             self.before_page()?;
             let page = self.source.page_init(&resume, self.cancel).await?;
             if !page.resume_token.is_empty() && seen_resumes.contains(&page.resume_token) {
-                return Err(AppError::Upstream(
+                return Err(SyncError::Upstream(
                     "sync aborted: resume token did not advance".to_string(),
                 ));
             }
@@ -140,7 +140,7 @@ impl Ctx<'_, '_> {
         page: &LibraryPage,
         pending_sync: Option<String>,
         generation: i64,
-    ) -> AppResult<String> {
+    ) -> SyncResult<String> {
         let pending_sync = pending_sync.filter(|s| !s.is_empty());
         let (next, gen_op) = if page.resume_token.is_empty() {
             match pending_sync {
@@ -169,13 +169,13 @@ impl Ctx<'_, '_> {
         Ok(page.resume_token.clone())
     }
 
-    fn finish_init(&mut self, pending_sync: Option<String>) -> AppResult<()> {
+    fn finish_init(&mut self, pending_sync: Option<String>) -> SyncResult<()> {
         match pending_sync {
             Some(sync) if !sync.is_empty() => {
                 self.sync.report.state = format!("ready (sync token {} chars)", sync.len());
                 Ok(())
             }
-            _ => Err(AppError::Upstream(
+            _ => Err(SyncError::Upstream(
                 "init completed without a sync token; next run will resync".to_string(),
             )),
         }
@@ -190,7 +190,7 @@ impl Ctx<'_, '_> {
         &mut self,
         mut sync_token: String,
         mut pending_cycle: Option<DeltaCycle>,
-    ) -> AppResult<()> {
+    ) -> SyncResult<()> {
         for _cycle in 0..MAX_DELTA_CYCLES {
             let (new_sync, trigger, mut resume) = match pending_cycle.take() {
                 Some(cycle) => (
@@ -223,7 +223,7 @@ impl Ctx<'_, '_> {
                 self.before_page()?;
                 let p = self.source.page(&resume, &sync_token, self.cancel).await?;
                 if !p.resume_token.is_empty() && seen_resumes.contains(&p.resume_token) {
-                    return Err(AppError::Upstream(
+                    return Err(SyncError::Upstream(
                         "sync aborted: resume token did not advance".to_string(),
                     ));
                 }
@@ -239,14 +239,14 @@ impl Ctx<'_, '_> {
                 return Ok(());
             }
             if new_sync == sync_token {
-                return Err(AppError::Upstream(
+                return Err(SyncError::Upstream(
                     "sync aborted: sync token unchanged across a cycle that claims more data"
                         .to_string(),
                 ));
             }
             sync_token = new_sync;
         }
-        Err(AppError::Upstream(format!(
+        Err(SyncError::Upstream(format!(
             "sync aborted: exceeded {MAX_DELTA_CYCLES} delta cycles in one run"
         )))
     }
