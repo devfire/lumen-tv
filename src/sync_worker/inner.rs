@@ -210,9 +210,7 @@ impl Inner {
     pub(super) fn next_sleep_duration(&self, accounts: &[Account], now_ms: i64) -> Duration {
         let mut earliest: Option<(i64, i64)> = None;
         for account in accounts {
-            if account.status == AccountStatus::Syncing
-                || self.account_sync_in_flight(account.id)
-            {
+            if account.status == AccountStatus::Syncing || self.account_sync_in_flight(account.id) {
                 continue;
             }
             if let Some(due_ms) = self.account_due_ms(account) {
@@ -225,8 +223,10 @@ impl Inner {
         let Some((due_ms, effective)) = earliest else {
             return self.interval;
         };
-        let wait = Duration::from_millis(u64::try_from(due_ms.saturating_sub(now_ms).max(0)).unwrap_or(0));
-        let max_jitter = (Duration::from_secs(u64::try_from(effective.max(1)).unwrap_or(1)) / 4).min(MAX_JITTER);
+        let wait =
+            Duration::from_millis(u64::try_from(due_ms.saturating_sub(now_ms).max(0)).unwrap_or(0));
+        let max_jitter =
+            (Duration::from_secs(u64::try_from(effective.max(1)).unwrap_or(1)) / 4).min(MAX_JITTER);
         wait.saturating_add(self.jitter.jitter(max_jitter))
     }
 
