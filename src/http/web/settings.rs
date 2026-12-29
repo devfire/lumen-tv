@@ -1,9 +1,8 @@
 //! Settings page: per-account preferences (currently the periodic resync
 //! frequency for each linked account).
 
-use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 
 use crate::db::accounts::{
@@ -12,11 +11,10 @@ use crate::db::accounts::{
 };
 use crate::http::AppState;
 
-use super::forms::{FormFields, check_authenticated_post_request};
-use super::response::{
-    FlashKind, csrf_forbidden, flash_message, format_age, plain_error, redirect_see_other,
-    render_html,
-};
+use super::accounts::account_label;
+use super::error::{InternalContext, WebError};
+use super::forms::VerifiedForm;
+use super::response::{FlashKind, flash_message, format_age, redirect_see_other, render_html};
 use super::session::AdminSession;
 use super::templates::{
     ResyncIntervalOptionView, SettingsAccountView, SettingsQuery, SettingsTemplate,
@@ -115,16 +113,14 @@ pub(super) async fn get_settings(
     State(state): State<AppState>,
     session: AdminSession,
     Query(query): Query<SettingsQuery>,
-) -> Response {
+) -> Result<Response, WebError> {
     let default_secs = default_interval_secs(&state);
     let now_ms = state.clock.now_ms();
-    let rows = match state.db.list_account_dashboard().await {
-        Ok(rows) => rows,
-        Err(err) => {
-            tracing::error!(error = %err, "failed loading accounts for settings page");
-            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-        }
-    };
+    let rows = state
+        .db
+        .list_account_dashboard()
+        .await
+        .internal("failed loading accounts for settings page")?;
     let accounts = rows
         .into_iter()
         .map(|row| {
@@ -149,7 +145,7 @@ pub(super) async fn get_settings(
             };
             SettingsAccountView {
                 id: row.id,
-                email: row.email.unwrap_or_else(|| format!("account #{}", row.id)),
+                email: account_label(row.id, row.email),
                 provider: row.provider.as_str(),
                 effective_label,
                 last_sync_label: row.last_sync_at.map(|ts| format_age(now_ms, ts)),
@@ -163,7 +159,7 @@ pub(super) async fn get_settings(
         Some((FlashKind::Warn, msg)) => (None, Some(msg)),
         None => (None, None),
     };
-    render_html(
+    Ok(render_html(
         StatusCode::OK,
         &SettingsTemplate {
             csrf_token: session.csrf_token(),
@@ -172,54 +168,36 @@ pub(super) async fn get_settings(
             default_interval_label: format_interval(default_secs),
             accounts,
         },
-    )
+    ))
 }
 
 pub(super) async fn post_resync_interval(
     State(state): State<AppState>,
-    session: AdminSession,
     Path(account_id): Path<i64>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, Response> {
-    check_authenticated_post_request(&headers)?;
-    let mut form = FormFields::parse(&body)?;
-    let csrf = form.take_secret("csrf_token")?;
-    let interval_raw = form.take_unique("resync_interval_secs")?;
-    form.finish()?;
-    if !session.verify_csrf(csrf.as_ref()) {
-        return Ok(csrf_forbidden());
+    VerifiedForm { mut fields, .. }: VerifiedForm,
+) -> Result<Response, WebError> {
+    let interval_raw = fields.take_unique("resync_interval_secs")?;
+    fields.finish()?;
+    let interval_secs = parse_resync_interval(interval_raw.as_deref())
+        .ok_or_else(|| WebError::bad_request("invalid resync interval"))?;
+
+    let updated = state
+        .db
+        .set_account_resync_interval(account_id, interval_secs)
+        .await
+        .internal("failed updating resync interval via settings page")?;
+    if !updated {
+        return Err(WebError::NotFound("account not found"));
     }
-    let Some(interval_secs) = parse_resync_interval(interval_raw.as_deref()) else {
-        return Ok(plain_error(
-            StatusCode::BAD_REQUEST,
-            "invalid resync interval",
-        ));
-    };
-    Ok(
-        match state
-            .db
-            .set_account_resync_interval(account_id, interval_secs)
-            .await
-        {
-            Ok(true) => {
-                if let Some(worker) = &state.sync_worker {
-                    worker.notify_schedule_changed();
-                }
-                tracing::info!(
-                    account_id,
-                    interval_secs,
-                    "updated account resync interval via settings page"
-                );
-                redirect_see_other("/settings?msg=resync_interval_updated")
-            }
-            Ok(false) => plain_error(StatusCode::NOT_FOUND, "account not found"),
-            Err(err) => {
-                tracing::error!(account_id, error = %err, "failed updating resync interval via settings page");
-                plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-            }
-        },
-    )
+    if let Some(worker) = &state.sync_worker {
+        worker.notify_schedule_changed();
+    }
+    tracing::info!(
+        account_id,
+        interval_secs,
+        "updated account resync interval via settings page"
+    );
+    Ok(redirect_see_other("/settings?msg=resync_interval_updated"))
 }
 
 #[cfg(test)]

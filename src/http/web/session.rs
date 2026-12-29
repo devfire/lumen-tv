@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use axum::extract::FromRequestParts;
 use axum::http::header::COOKIE;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
-use axum::response::Response;
+use axum::http::{HeaderMap, HeaderValue, Method};
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use zeroize::Zeroizing;
@@ -24,7 +24,8 @@ use crate::providers::amazon::link_amazon_account;
 use crate::providers::google::auth::GoogleAuth;
 use crate::providers::google::{GoogleAuthCache, link_google_account};
 
-use super::response::{plain_error, redirect_see_other, render_disabled};
+use super::error::WebError;
+use super::response::{redirect_see_other, render_disabled};
 
 /// Session cookie name.
 pub const SESSION_COOKIE_NAME: &str = "lumen_session";
@@ -451,10 +452,7 @@ impl FromRequestParts<AppState> for AdminSession {
             };
             Err(redirect_see_other(&location))
         } else {
-            Err(plain_error(
-                StatusCode::UNAUTHORIZED,
-                "Admin session required; please sign in.",
-            ))
+            Err(WebError::Unauthorized.into_response())
         }
     }
 }

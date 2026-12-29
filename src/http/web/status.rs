@@ -13,9 +13,11 @@ use crate::db::accounts::AccountStatus;
 use crate::http::AppState;
 use crate::http::transfer_log::ImageTransferEntry;
 
+use super::accounts::account_label;
+use super::error::{InternalContext, WebError};
 use super::response::{
     FlashKind, flash_message, format_age, format_bytes, format_bytes_u64, format_duration_us,
-    format_speed_bps, format_utc_hms, plain_error, render_html,
+    format_speed_bps, format_utc_hms, render_html,
 };
 use super::session::AdminSession;
 use super::templates::{
@@ -121,29 +123,23 @@ pub(super) async fn get_status(
     State(state): State<AppState>,
     session: AdminSession,
     Query(query): Query<StatusQuery>,
-) -> Response {
+) -> Result<Response, WebError> {
     let now_ms = state.clock.now_ms();
-    let accounts_raw = match state.db.list_account_dashboard().await {
-        Ok(rows) => rows,
-        Err(err) => {
-            tracing::error!(error = %err, "failed loading accounts for status page");
-            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-        }
-    };
-    let devices_raw = match state.db.list_device_dashboard().await {
-        Ok(rows) => rows,
-        Err(err) => {
-            tracing::error!(error = %err, "failed loading devices for status page");
-            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-        }
-    };
-    let cache_summary = match state.db.cache_summary().await {
-        Ok(summary) => summary,
-        Err(err) => {
-            tracing::error!(error = %err, "failed loading cache summary for status page");
-            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-        }
-    };
+    let accounts_raw = state
+        .db
+        .list_account_dashboard()
+        .await
+        .internal("failed loading accounts for status page")?;
+    let devices_raw = state
+        .db
+        .list_device_dashboard()
+        .await
+        .internal("failed loading devices for status page")?;
+    let cache_summary = state
+        .db
+        .cache_summary()
+        .await
+        .internal("failed loading cache summary for status page")?;
 
     let total_media_items: i64 = accounts_raw.iter().map(|a| a.item_count).sum();
     let accounts = accounts_raw
@@ -156,7 +152,7 @@ pub(super) async fn get_status(
             };
             AccountView {
                 id: a.id,
-                email: a.email.unwrap_or_else(|| format!("account #{}", a.id)),
+                email: account_label(a.id, a.email),
                 provider: a.provider.as_str(),
                 status_label,
                 status_class,
@@ -190,7 +186,7 @@ pub(super) async fn get_status(
         .map(entry_to_view)
         .collect();
 
-    render_html(
+    Ok(render_html(
         StatusCode::OK,
         &StatusTemplate {
             csrf_token: session.csrf_token(),
@@ -208,7 +204,7 @@ pub(super) async fn get_status(
             transfer_window_bytes_human: format_bytes_u64(transfer_snap.window_bytes),
             transfer_avg_speed_human: format_speed_bps(transfer_snap.avg_speed_bps),
         },
-    )
+    ))
 }
 
 /// `GET /logs/images?after=<seq>` — authenticated JSON feed for the dashboard's
@@ -217,11 +213,8 @@ pub(super) async fn get_image_logs(
     State(state): State<AppState>,
     _session: AdminSession,
     query: Result<Query<ImageLogsQuery>, QueryRejection>,
-) -> Response {
-    let Query(query) = match query {
-        Ok(q) => q,
-        Err(err) => return plain_error(StatusCode::BAD_REQUEST, err.body_text()),
-    };
+) -> Result<Response, WebError> {
+    let Query(query) = query.map_err(|err| WebError::bad_request(err.body_text()))?;
     let snap = state.transfer_log.snapshot(query.after);
     let body = ImageLogsResponse {
         latest_seq: snap.latest_seq,
@@ -233,7 +226,7 @@ pub(super) async fn get_image_logs(
         avg_speed_human: format_speed_bps(snap.avg_speed_bps),
         entries: snap.entries.into_iter().map(entry_to_dto).collect(),
     };
-    (StatusCode::OK, Json(body)).into_response()
+    Ok((StatusCode::OK, Json(body)).into_response())
 }
 
 /// `GET /assets/status-logs.js` — external script for live log polling on the

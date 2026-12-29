@@ -79,7 +79,8 @@ pub(super) struct LinkTemplate<'a> {
     pub(super) paired_device_count: usize,
 }
 
-pub(super) struct DeviceAccountOption {
+/// An account checkbox on the pairing and device pages.
+pub(super) struct AccountOption {
     pub(super) id: i64,
     pub(super) email: String,
     pub(super) provider: &'static str,
@@ -93,13 +94,7 @@ pub(super) struct DeviceAccountsTemplate<'a> {
     pub(super) error: Option<&'a str>,
     pub(super) device_id: i64,
     pub(super) device_name: String,
-    pub(super) accounts: Vec<DeviceAccountOption>,
-}
-
-pub(super) struct PairAccountOption {
-    pub(super) id: i64,
-    pub(super) email: String,
-    pub(super) provider: &'static str,
+    pub(super) accounts: Vec<AccountOption>,
 }
 
 #[derive(Template)]
@@ -109,7 +104,7 @@ pub(super) struct PairTemplate<'a> {
     pub(super) error: Option<&'a str>,
     pub(super) prefill_code: String,
     pub(super) device_name: String,
-    pub(super) accounts: Vec<PairAccountOption>,
+    pub(super) accounts: Vec<AccountOption>,
 }
 
 pub(super) struct ResyncIntervalOptionView {

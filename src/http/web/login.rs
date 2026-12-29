@@ -1,6 +1,5 @@
 //! Login and logout handlers.
 
-use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::header::{RETRY_AFTER, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -8,14 +7,11 @@ use axum::response::Response;
 
 use crate::http::{AppState, PeerIp};
 
-use super::forms::{FormFields, check_authenticated_post_request, check_login_post_request};
-use super::response::{
-    FlashKind, csrf_forbidden, flash_message, plain_error, redirect_see_other, render_disabled,
-    render_html,
-};
+use super::error::{InternalContext, WebError};
+use super::forms::{LoginForm, LogoutForm};
+use super::response::{FlashKind, flash_message, redirect_see_other, render_disabled, render_html};
 use super::session::{
-    SessionStatus, extract_session_cookies, inspect_session_cookies, now_secs, sanitize_next_path,
-    session_set_cookie_header,
+    extract_session_cookies, now_secs, sanitize_next_path, session_set_cookie_header,
 };
 use super::templates::{LoginQuery, LoginTemplate};
 
@@ -51,18 +47,12 @@ pub(super) async fn get_login(
 pub(super) async fn post_login(
     State(state): State<AppState>,
     PeerIp(peer_ip): PeerIp,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, Response> {
+    LoginForm { password, next }: LoginForm,
+) -> Result<Response, WebError> {
     let Some(admin_auth) = &state.admin_auth else {
         return Ok(render_disabled());
     };
-    check_login_post_request(&headers)?;
-    let mut form = FormFields::parse(&body)?;
-    let password = form.take_secret("password")?;
-    let next_raw = form.take_unique("next")?;
-    form.finish()?;
-    let next_path = sanitize_next_path(next_raw.as_deref());
+    let next_path = sanitize_next_path(next.as_deref());
 
     let now_ms = state.clock.now_ms();
     let attempt = match state.admin_login_limiter.try_acquire(peer_ip, now_ms) {
@@ -101,16 +91,9 @@ pub(super) async fn post_login(
     }
 
     attempt.record_success();
-    let issued = match admin_auth.issue_session(now_ms / 1000) {
-        Ok(s) => s,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to issue admin session");
-            return Ok(plain_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error",
-            ));
-        }
-    };
+    let issued = admin_auth
+        .issue_session(now_ms / 1000)
+        .internal("failed to issue admin session")?;
 
     let mut resp = redirect_see_other(next_path.unwrap_or("/"));
     if let Some(val) = session_set_cookie_header(issued.cookie_value.expose(), issued.max_age_secs)
@@ -130,53 +113,16 @@ fn logout_redirect_clearing_cookie() -> Response {
 
 pub(super) async fn post_logout(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, Response> {
-    let Some(admin_auth) = &state.admin_auth else {
-        return Ok(render_disabled());
-    };
-    check_authenticated_post_request(&headers)?;
-    let now = now_secs(&state);
-    let Some(session_status) = inspect_session_cookies(admin_auth, &headers, now) else {
-        return Ok(plain_error(
-            StatusCode::UNAUTHORIZED,
-            "Admin session required; please sign in.",
-        ));
-    };
-    if matches!(session_status, SessionStatus::Invalid) {
-        return Ok(plain_error(
-            StatusCode::UNAUTHORIZED,
-            "Admin session required; please sign in.",
-        ));
+    form: LogoutForm,
+) -> Result<Response, WebError> {
+    // A stale session is already inactive; only its cookie needs clearing.
+    if let LogoutForm::Live(session) = form {
+        let Some(admin_auth) = &state.admin_auth else {
+            return Ok(render_disabled());
+        };
+        admin_auth
+            .revoke_session(&session, now_secs(&state))
+            .internal("failed to revoke admin session on logout")?;
     }
-
-    let mut form = FormFields::parse(&body)?;
-    let csrf = form.take_secret("csrf_token")?;
-    form.finish()?;
-
-    Ok(match session_status {
-        SessionStatus::Valid(session) => {
-            if !session.verify_csrf(csrf.as_ref()) {
-                return Ok(csrf_forbidden());
-            }
-            if let Err(err) = admin_auth.revoke_session(&session, now) {
-                tracing::error!(error = %err, "failed to revoke admin session on logout");
-                return Ok(plain_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal error",
-                ));
-            }
-            logout_redirect_clearing_cookie()
-        }
-        SessionStatus::Expired | SessionStatus::Revoked => {
-            // Session is already inactive; clear the stale browser cookie and
-            // redirect cleanly instead of returning a raw 401.
-            logout_redirect_clearing_cookie()
-        }
-        SessionStatus::Invalid => plain_error(
-            StatusCode::UNAUTHORIZED,
-            "Admin session required; please sign in.",
-        ),
-    })
+    Ok(logout_redirect_clearing_cookie())
 }

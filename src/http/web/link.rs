@@ -1,8 +1,7 @@
 //! Account linking page and submission handlers (Google Photos and Amazon Photos).
 
-use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 
 use crate::crypto::SecretText;
@@ -13,32 +12,18 @@ use crate::providers::ProviderKind;
 use crate::providers::amazon::auth::AmazonRegion;
 use crate::sync_worker::TriggerOutcome;
 
-use super::forms::{FormFields, check_authenticated_post_request};
-use super::response::{csrf_forbidden, plain_error, redirect_see_other, render_html};
+use super::error::{InternalContext, WebError};
+use super::forms::{FormFields, VerifiedForm};
+use super::response::{redirect_see_other, render_html};
 use super::session::{AccountLinker, AdminSession};
 use super::templates::LinkTemplate;
 
-fn parse_link_all_devices(raw: Option<&str>) -> Result<bool, Response> {
+fn parse_link_all_devices(raw: Option<&str>) -> Result<bool, WebError> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(false),
         Some("1" | "on" | "true") => Ok(true),
-        Some(_) => Err(plain_error(
-            StatusCode::BAD_REQUEST,
-            "invalid link_all_devices value",
-        )),
+        Some(_) => Err(WebError::bad_request("invalid link_all_devices value")),
     }
-}
-
-async fn load_paired_device_count(state: &AppState) -> Result<usize, Response> {
-    state
-        .db
-        .list_devices()
-        .await
-        .map(|d| d.len())
-        .map_err(|err| {
-            tracing::error!(error = %err, "failed loading devices for link page");
-            plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-        })
 }
 
 async fn finish_link_redirect(
@@ -109,11 +94,16 @@ struct LinkPage<'a> {
 }
 
 impl<'a> LinkPage<'a> {
-    async fn load(state: &AppState, session: &'a AdminSession) -> Result<Self, Response> {
+    async fn load(state: &AppState, session: &'a AdminSession) -> Result<Self, WebError> {
+        let devices = state
+            .db
+            .list_devices()
+            .await
+            .internal("failed loading devices for link page")?;
         Ok(Self {
             csrf_token: session.csrf_token(),
             linker_available: state.account_linker.is_some(),
-            paired_device_count: load_paired_device_count(state).await?,
+            paired_device_count: devices.len(),
         })
     }
 
@@ -171,7 +161,7 @@ fn non_blank(value: &Option<SecretText>) -> Option<&str> {
 }
 
 impl LinkForm {
-    fn take(provider: ProviderKind, form: &mut FormFields) -> Result<Self, Response> {
+    fn take(provider: ProviderKind, form: &mut FormFields) -> Result<Self, WebError> {
         Ok(match provider {
             ProviderKind::Google => Self::Google {
                 oauth_token: form.take_secret("oauth_token")?,
@@ -310,26 +300,21 @@ fn link_failure(provider: ProviderKind, err: &AppError) -> (StatusCode, &'static
     }
 }
 
-/// Request checks, linking and rendering shared by both provider forms.
+/// Linking and rendering shared by both provider forms.
 async fn submit_link(
     provider: ProviderKind,
     state: &AppState,
-    session: &AdminSession,
-    headers: &HeaderMap,
-    body: &Bytes,
-) -> Result<Response, Response> {
-    check_authenticated_post_request(headers)?;
-    let mut form = FormFields::parse(body)?;
-    let csrf = form.take_secret("csrf_token")?;
-    let fields = LinkForm::take(provider, &mut form)?;
-    let link_all_devices_raw = form.take_unique("link_all_devices")?;
-    form.finish()?;
-    if !session.verify_csrf(csrf.as_ref()) {
-        return Ok(csrf_forbidden());
-    }
+    VerifiedForm {
+        session,
+        mut fields,
+    }: VerifiedForm,
+) -> Result<Response, WebError> {
+    let link_form = LinkForm::take(provider, &mut fields)?;
+    let link_all_devices_raw = fields.take_unique("link_all_devices")?;
+    fields.finish()?;
 
     let grant_all_devices = parse_link_all_devices(link_all_devices_raw.as_deref())?;
-    let page = LinkPage::load(state, session).await?;
+    let page = LinkPage::load(state, &session).await?;
 
     let Some(linker) = &state.account_linker else {
         return Ok(page.render(
@@ -340,7 +325,7 @@ async fn submit_link(
             )),
         ));
     };
-    let credentials = match fields.validate() {
+    let credentials = match link_form.validate() {
         Ok(credentials) => credentials,
         Err(msg) => return Ok(page.render(StatusCode::BAD_REQUEST, Some((provider, msg)))),
     };
@@ -366,27 +351,24 @@ async fn submit_link(
     })
 }
 
-pub(super) async fn get_link(State(state): State<AppState>, session: AdminSession) -> Response {
-    match LinkPage::load(&state, &session).await {
-        Ok(page) => page.render(StatusCode::OK, None),
-        Err(resp) => resp,
-    }
+pub(super) async fn get_link(
+    State(state): State<AppState>,
+    session: AdminSession,
+) -> Result<Response, WebError> {
+    let page = LinkPage::load(&state, &session).await?;
+    Ok(page.render(StatusCode::OK, None))
 }
 
 pub(super) async fn post_link(
     State(state): State<AppState>,
-    session: AdminSession,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, Response> {
-    submit_link(ProviderKind::Google, &state, &session, &headers, &body).await
+    form: VerifiedForm,
+) -> Result<Response, WebError> {
+    submit_link(ProviderKind::Google, &state, form).await
 }
 
 pub(super) async fn post_link_amazon(
     State(state): State<AppState>,
-    session: AdminSession,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, Response> {
-    submit_link(ProviderKind::Amazon, &state, &session, &headers, &body).await
+    form: VerifiedForm,
+) -> Result<Response, WebError> {
+    submit_link(ProviderKind::Amazon, &state, form).await
 }

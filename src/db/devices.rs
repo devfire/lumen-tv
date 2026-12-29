@@ -38,7 +38,7 @@ pub const PAIRING_MAX_ACTIVE: i64 = 64;
 /// Throttle `devices.last_seen` writes to once per minute.
 const LAST_SEEN_THROTTLE_MS: i64 = 60_000;
 /// Default device display name when none is supplied at approval time.
-const DEFAULT_DEVICE_NAME: &str = "Lumen TV";
+pub const DEFAULT_DEVICE_NAME: &str = "Lumen TV";
 /// Maximum UTF-8 scalar length for a device name.
 const MAX_DEVICE_NAME_CHARS: usize = 80;
 /// Sentinel prefix for `devices.token_hash` on approved-but-unclaimed pairings.

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use lumen_tv::crypto::SecretText;
+use lumen_tv::db::devices::DEFAULT_DEVICE_NAME;
 
 #[derive(Parser)]
 #[command(name = "lumen", about = "Lumen TV photo slideshow backend")]
@@ -56,7 +57,7 @@ pub(super) enum PairCommand {
         /// The 8-character user code displayed on the TV (e.g. ABCD-EFGH).
         user_code: String,
         /// Friendly name for the TV device.
-        #[arg(long, default_value = "Lumen TV")]
+        #[arg(long, default_value = DEFAULT_DEVICE_NAME)]
         name: String,
         /// Account id(s) to link (default: all linked accounts).
         #[arg(long = "account-id")]

@@ -1,14 +1,10 @@
-//! Unit tests for admin session auth, login rate limiting, and form/display
+//! Unit tests for admin session auth, login rate limiting, and display
 //! helpers.
 
 use std::net::IpAddr;
 
-use axum::body::Bytes;
-use axum::http::StatusCode;
-
 use crate::crypto::{MasterKey, SecretText};
 
-use super::forms::{FormFields, MAX_FORM_FIELDS};
 use super::response::{
     FlashKind, flash_message, format_age, format_bytes, format_duration_us, format_speed_bps,
     format_utc_hms,
@@ -247,52 +243,6 @@ fn post_link_flash_codes_map_to_expected_kinds() {
         let (_, msg) = flash_message(Some(code)).expect(code);
         assert!(!msg.contains("Google"), "code={code}: {msg}");
     }
-}
-
-#[test]
-fn form_fields_extracts_unique_secret_multi_and_rejects_duplicates_unknown_and_cap() {
-    let mut form = FormFields::parse(&Bytes::from_static(
-        b"csrf_token=tok1&user_code=ABCD-EFGH&account_id=1&account_id=2",
-    ))
-    .expect("parse valid form");
-    assert_eq!(
-        form.take_secret("csrf_token")
-            .expect("csrf")
-            .expect("some")
-            .expose(),
-        "tok1"
-    );
-    assert_eq!(
-        form.take_unique("user_code").expect("code").as_deref(),
-        Some("ABCD-EFGH")
-    );
-    assert_eq!(form.take_all("account_id"), vec!["1", "2"]);
-    form.finish().expect("no leftover fields");
-
-    // Duplicate unique/secret fields -> 400 Bad Request.
-    let mut dup =
-        FormFields::parse(&Bytes::from_static(b"password=a&password=b")).expect("parse dup");
-    let dup_resp = dup
-        .take_secret("password")
-        .expect_err("duplicate password must fail");
-    assert_eq!(dup_resp.status(), StatusCode::BAD_REQUEST);
-
-    // Unknown leftover field -> 400 Bad Request from finish().
-    let mut extra =
-        FormFields::parse(&Bytes::from_static(b"csrf_token=tok&smuggled=1")).expect("parse");
-    let _ = extra.take_secret("csrf_token").expect("csrf");
-    let extra_resp = extra.finish().expect_err("unknown field must fail");
-    assert_eq!(extra_resp.status(), StatusCode::BAD_REQUEST);
-
-    // Field count above MAX_FORM_FIELDS -> 400 Bad Request.
-    let too_many = (0..=MAX_FORM_FIELDS)
-        .map(|i| format!("k{i}=v"))
-        .collect::<Vec<_>>()
-        .join("&");
-    let cap_resp = FormFields::parse(&Bytes::from(too_many))
-        .err()
-        .expect("over field cap must fail");
-    assert_eq!(cap_resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[test]

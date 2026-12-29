@@ -1,135 +1,79 @@
 //! Device pairing approval page and handler.
 
-use std::collections::HashSet;
-
-use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 
-use crate::db::Db;
-use crate::error::{AppError, AppResult};
+use crate::db::devices::DEFAULT_DEVICE_NAME;
+use crate::error::AppError;
 use crate::http::AppState;
 
-use super::forms::{FormFields, check_authenticated_post_request};
-use super::response::{csrf_forbidden, plain_error, redirect_see_other, render_html};
+use super::accounts::{load_account_options, parse_account_selection};
+use super::error::{InternalContext, WebError};
+use super::forms::VerifiedForm;
+use super::response::{redirect_see_other, render_html};
 use super::session::AdminSession;
-use super::templates::{PairAccountOption, PairQuery, PairTemplate};
+use super::templates::{PairQuery, PairTemplate};
 
 pub(super) async fn get_pair(
     State(state): State<AppState>,
     session: AdminSession,
     Query(query): Query<PairQuery>,
-) -> Response {
-    let accounts = match load_pair_account_options(&state.db).await {
-        Ok(a) => a,
-        Err(err) => {
-            tracing::error!(error = %err, "failed loading accounts for pair page");
-            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-        }
-    };
-    let prefill_code = sanitize_prefill_code(query.code.as_deref());
-    render_html(
+) -> Result<Response, WebError> {
+    let accounts = load_account_options(&state.db, None)
+        .await
+        .internal("failed loading accounts for pair page")?;
+    Ok(render_html(
         StatusCode::OK,
         &PairTemplate {
             csrf_token: session.csrf_token(),
             error: None,
-            prefill_code,
-            device_name: "Lumen TV".to_string(),
+            prefill_code: sanitize_prefill_code(query.code.as_deref()),
+            device_name: DEFAULT_DEVICE_NAME.to_owned(),
             accounts,
         },
-    )
+    ))
 }
 
 pub(super) async fn post_pair(
     State(state): State<AppState>,
-    session: AdminSession,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, Response> {
-    check_authenticated_post_request(&headers)?;
-    let mut form = FormFields::parse(&body)?;
-    let csrf = form.take_secret("csrf_token")?;
-    let user_code = form.take_unique("user_code")?;
-    let device_name = form.take_unique("device_name")?;
-    let raw_account_ids = form.take_all("account_id");
-    form.finish()?;
-    if !session.verify_csrf(csrf.as_ref()) {
-        return Ok(csrf_forbidden());
-    }
+    VerifiedForm {
+        session,
+        mut fields,
+    }: VerifiedForm,
+) -> Result<Response, WebError> {
+    let user_code = fields.take_unique("user_code")?;
+    let device_name = fields.take_unique("device_name")?;
+    let raw_account_ids = fields.take_all("account_id");
+    fields.finish()?;
 
-    let accounts = match load_pair_account_options(&state.db).await {
-        Ok(a) => a,
-        Err(err) => {
-            tracing::error!(error = %err, "failed loading accounts for pair approval");
-            return Ok(plain_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error",
-            ));
-        }
-    };
-    let valid_ids: HashSet<i64> = accounts.iter().map(|a| a.id).collect();
-
-    let mut selected_account_ids = Vec::with_capacity(raw_account_ids.len());
-    for raw_id in &raw_account_ids {
-        let Ok(id) = raw_id.trim().parse::<i64>() else {
-            return Ok(render_html(
-                StatusCode::BAD_REQUEST,
-                &PairTemplate {
-                    csrf_token: session.csrf_token(),
-                    error: Some("Invalid account selection."),
-                    prefill_code: sanitize_prefill_code(user_code.as_deref()),
-                    device_name: device_name.unwrap_or_else(|| "Lumen TV".to_string()),
-                    accounts,
-                },
-            ));
-        };
-        if !valid_ids.contains(&id) {
-            return Ok(render_html(
-                StatusCode::BAD_REQUEST,
-                &PairTemplate {
-                    csrf_token: session.csrf_token(),
-                    error: Some("Selected account does not exist."),
-                    prefill_code: sanitize_prefill_code(user_code.as_deref()),
-                    device_name: device_name.unwrap_or_else(|| "Lumen TV".to_string()),
-                    accounts,
-                },
-            ));
-        }
-        selected_account_ids.push(id);
-    }
-
+    let accounts = load_account_options(&state.db, None)
+        .await
+        .internal("failed loading accounts for pair approval")?;
     let code_str = user_code.unwrap_or_default();
-    let name_str = device_name.unwrap_or_else(|| "Lumen TV".to_string());
-    if code_str.trim().is_empty() {
-        return Ok(render_html(
-            StatusCode::BAD_REQUEST,
-            &PairTemplate {
-                csrf_token: session.csrf_token(),
-                error: Some("Enter the 8-character code displayed on your TV."),
-                prefill_code: String::new(),
-                device_name: name_str,
-                accounts,
-            },
-        ));
-    }
+    let name_str = device_name.unwrap_or_else(|| DEFAULT_DEVICE_NAME.to_owned());
 
-    let now_ms = state.clock.now_ms();
-    Ok(
-        match state
-            .db
-            .approve_pairing(&code_str, &name_str, &selected_account_ids, now_ms)
-            .await
-        {
-            Ok(device) => {
-                tracing::info!(
-                    device_id = device.id,
-                    "approved TV pairing via admin web UI"
-                );
-                redirect_see_other("/?msg=device_approved")
-            }
-            Err(err) => {
-                let (status, msg) = match err {
+    let (status, msg) = match parse_account_selection(&raw_account_ids, &accounts) {
+        Err(msg) => (StatusCode::BAD_REQUEST, msg),
+        Ok(_) if code_str.trim().is_empty() => (
+            StatusCode::BAD_REQUEST,
+            "Enter the 8-character code displayed on your TV.",
+        ),
+        Ok(account_ids) => {
+            let now_ms = state.clock.now_ms();
+            match state
+                .db
+                .approve_pairing(&code_str, &name_str, &account_ids, now_ms)
+                .await
+            {
+                Ok(device) => {
+                    tracing::info!(
+                        device_id = device.id,
+                        "approved TV pairing via admin web UI"
+                    );
+                    return Ok(redirect_see_other("/?msg=device_approved"));
+                }
+                Err(err) => match err {
                     AppError::NotFound => (
                         StatusCode::NOT_FOUND,
                         "Pairing code not found. Double-check the code on your TV and try again.",
@@ -173,32 +117,20 @@ pub(super) async fn post_pair(
                             "Internal error while approving TV.",
                         )
                     }
-                };
-                render_html(
-                    status,
-                    &PairTemplate {
-                        csrf_token: session.csrf_token(),
-                        error: Some(msg),
-                        prefill_code: sanitize_prefill_code(Some(&code_str)),
-                        device_name: name_str,
-                        accounts,
-                    },
-                )
+                },
             }
+        }
+    };
+    Ok(render_html(
+        status,
+        &PairTemplate {
+            csrf_token: session.csrf_token(),
+            error: Some(msg),
+            prefill_code: sanitize_prefill_code(Some(&code_str)),
+            device_name: name_str,
+            accounts,
         },
-    )
-}
-
-async fn load_pair_account_options(db: &Db) -> AppResult<Vec<PairAccountOption>> {
-    let accounts = db.list_accounts().await?;
-    Ok(accounts
-        .into_iter()
-        .map(|a| PairAccountOption {
-            id: a.id,
-            email: a.email.unwrap_or_else(|| format!("account #{}", a.id)),
-            provider: a.provider.as_str(),
-        })
-        .collect())
+    ))
 }
 
 fn sanitize_prefill_code(raw: Option<&str>) -> String {

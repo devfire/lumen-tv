@@ -138,13 +138,6 @@ pub(super) fn plain_error(status: StatusCode, msg: impl Into<Cow<'static, str>>)
     resp
 }
 
-pub(super) fn csrf_forbidden() -> Response {
-    plain_error(
-        StatusCode::FORBIDDEN,
-        "Invalid or missing CSRF token. Reload the page and try again.",
-    )
-}
-
 pub(super) fn format_bytes(bytes: i64) -> String {
     let b = u64::try_from(bytes.max(0)).unwrap_or(0);
     format_bytes_u64(b)

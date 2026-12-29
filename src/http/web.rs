@@ -12,9 +12,10 @@
 //!   so LAN browsers send it over `http://`), HMAC-SHA256 signed with a subkey
 //!   derived from `MasterKey` + `sha256(admin_password)` (rotating the admin
 //!   password immediately invalidates all sessions).
-//! - Every mutating `POST` (`/logout`, `/link`, `/pair`, `/sync`) requires a
-//!   valid `AdminSession` AND a constant-time-verified `csrf_token` bound to
-//!   that session. That token (unreadable cross-origin, and withheld with the
+//! - Every mutating `POST` other than `/login` requires a valid `AdminSession`
+//!   AND a constant-time-verified `csrf_token` bound to that session. Handlers
+//!   get form fields only through the `VerifiedForm` extractor, which checks
+//!   both. That token (unreadable cross-origin, and withheld with the
 //!   `SameSite=Lax` cookie on cross-site POSTs) is the CSRF defence for
 //!   authenticated POSTs: the `Origin`/`Host` fetch-metadata heuristic is
 //!   *not* applied to them, because it false-positives on legitimate LAN
@@ -30,7 +31,9 @@
 //!   `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
 //!   `Cache-Control: no-store`.
 
+mod accounts;
 mod devices;
+mod error;
 mod forms;
 mod link;
 mod login;
@@ -60,6 +63,7 @@ use axum::extract::{DefaultBodyLimit, Request};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
+use tracing::Instrument;
 
 use crate::http::AppState;
 
@@ -94,11 +98,17 @@ pub fn web_router() -> Router<AppState> {
         .route("/accounts/{id}/unlink", post(sync::post_account_unlink))
         .route("/sync", post(sync::post_sync))
         .layer(DefaultBodyLimit::max(MAX_WEB_FORM_BYTES))
-        .layer(middleware::from_fn(web_security_headers_middleware))
+        .layer(middleware::from_fn(web_request_middleware))
 }
 
-async fn web_security_headers_middleware(request: Request, next: Next) -> Response {
-    let mut resp = next.run(request).await;
+async fn web_request_middleware(request: Request, next: Next) -> Response {
+    // Names the device or account on every line logged while handling it.
+    let span = tracing::error_span!(
+        "admin_request",
+        method = %request.method(),
+        path = request.uri().path()
+    );
+    let mut resp = next.run(request).instrument(span).await;
     apply_security_headers(&mut resp);
     resp
 }
