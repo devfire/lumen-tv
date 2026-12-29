@@ -165,7 +165,7 @@ Lumen verifies the cookies against Amazon's `/drive/v1/account/usage` endpoint b
   # or inside Docker Compose:
   docker compose exec lumen lumen amazon sync
   ```
-  Pages commit transactionally to SQLite (resuming from the last offset on interruption) and sweep deleted photos on completion.
+  Pages commit transactionally to SQLite, resuming from the last offset on interruption. Deleted photos are removed by a sync that pages the whole library without interruption while it stays unchanged; otherwise removal waits for a later sync.
 - **Expired cookies (`needs_relink`)**: Amazon browser cookies expire periodically. When an account enters `needs_relink`, grab fresh cookies from Amazon Photos in your browser and re-run `lumen amazon link --email <same-email>` to update the stored credentials in place.
 - **Unlink**: Permanently remove an Amazon account, its synced metadata, and its cached images:
   ```sh

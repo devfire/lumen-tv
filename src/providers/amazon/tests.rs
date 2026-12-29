@@ -163,6 +163,8 @@ fn parse_iso8601_and_search_payload_skips_malicious_node_ids() {
         ]
     }"#;
 
+    assert!(parse_search_response(br#"{"message":"temporarily unavailable"}"#).is_err());
+
     let page = parse_search_response(json).expect("parse");
     assert_eq!(page.total_count, 3);
     assert_eq!(page.raw_count, 3);
@@ -441,7 +443,8 @@ async fn sync_resumes_after_failure_writes_amazon_provider_and_sweeps_deleted() 
             items_skipped: 0,
         }),
     );
-    map1.insert(200, Err(AppError::Upstream("blip".to_string())));
+    // The second page starts on the first one's last item.
+    map1.insert(199, Err(AppError::Upstream("blip".to_string())));
     let src1 = ScriptedAmazonSource {
         pages: Mutex::new(map1),
     };
@@ -510,6 +513,81 @@ async fn sync_resumes_after_failure_writes_amazon_provider_and_sweeps_deleted() 
         .expect("sweep");
     assert_eq!(rep3.items, 1);
     assert_eq!(db.counts().await.expect("counts").media_items, 1);
+}
+
+fn listing_page(total_count: u64, keys: &[&str]) -> AppResult<AmazonSearchPage> {
+    Ok(AmazonSearchPage {
+        total_count,
+        raw_count: keys.len(),
+        items: keys.iter().map(|key| dummy_item(key)).collect(),
+        items_skipped: 0,
+    })
+}
+
+#[tokio::test]
+async fn sync_sweeps_only_after_a_whole_unshifted_listing() {
+    let (db, key) = test_db().await;
+    let id = db
+        .upsert_amazon_account(&key, "sweep@example.com", &SecretText::new("s"))
+        .await
+        .expect("upsert")
+        .id;
+    let cancel = CancellationToken::new();
+    let run = |pages: Vec<(u64, AppResult<AmazonSearchPage>)>| {
+        let source = ScriptedAmazonSource {
+            pages: Mutex::new(pages.into_iter().collect()),
+        };
+        let (db, cancel) = (&db, &cancel);
+        async move { sync_amazon_account(db, &source, id, cancel, None).await }
+    };
+    let stored = || async { db.counts().await.expect("counts").media_items };
+
+    // A short page short of `total_count` is not the last one.
+    let report = run(vec![
+        (0, listing_page(4, &["A", "B"])),
+        (1, listing_page(4, &["B", "C", "D"])),
+    ])
+    .await
+    .expect("short page");
+    assert_eq!((report.items, stored().await), (4, 4));
+
+    // A deleted and E added mid-run: same count, but C moved across the boundary.
+    let report = run(vec![
+        (0, listing_page(4, &["A", "B"])),
+        (1, listing_page(4, &["C", "D", "E"])),
+    ])
+    .await
+    .expect("shifted listing");
+    assert_eq!((report.deletions, stored().await), (0, 5));
+
+    // An empty page short of `total_count` fails and restarts from offset 0.
+    let err = run(vec![
+        (0, listing_page(4, &["A", "B"])),
+        (1, listing_page(4, &[])),
+    ])
+    .await
+    .expect_err("stalled listing");
+    assert!(matches!(err, AppError::Upstream(_)));
+    assert_eq!(stored().await, 5);
+    let state = db.load_sync_state(id).await.expect("state");
+    assert_eq!(state, SyncState::NeedsResync);
+
+    // A resumed run has not seen the whole listing itself.
+    run(vec![
+        (0, listing_page(3, &["A", "B"])),
+        (1, Err(AppError::Upstream("blip".to_string()))),
+    ])
+    .await
+    .expect_err("interrupted");
+    let report = run(vec![(2, listing_page(3, &["C"]))])
+        .await
+        .expect("resumed");
+    assert_eq!((report.deletions, stored().await), (0, 5));
+
+    let report = run(vec![(0, listing_page(1, &["A"]))])
+        .await
+        .expect("complete");
+    assert_eq!((report.deletions, stored().await), (4, 1));
 }
 
 #[tokio::test]

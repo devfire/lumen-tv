@@ -37,11 +37,12 @@ pub fn validate_node_id(node_id: &str) -> bool {
 
 // Intentionally omits `deny_unknown_fields`: third-party Amazon Photos API
 // evolves independently and adds metadata fields without notice.
+//
+// `count` and `data` are required: a 200 that lacks them is not an empty
+// library, and reading it as one would sweep every synced row (#40).
 #[derive(Deserialize)]
 struct SearchResponseWire {
-    #[serde(default)]
     count: u64,
-    #[serde(default)]
     data: Vec<NodeWire>,
 }
 
