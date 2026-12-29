@@ -42,8 +42,8 @@ const MAX_CLOCK_SKEW_SECS: i64 = 60;
 pub const MAX_REVOKED_SESSIONS: usize = 1024;
 const SESSION_VERSION: &str = "v1";
 
-/// Consumer-owned port for linking photo accounts (`rust-advanced-patterns` #15).
-/// Allows HTTP tests to inject a fake.
+/// Consumer-owned port for linking photo accounts, so HTTP tests can inject a
+/// fake.
 #[async_trait]
 pub trait AccountLinker: Send + Sync {
     async fn link_google(&self, oauth_token: &SecretText) -> AppResult<Account>;

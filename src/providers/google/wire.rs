@@ -1,9 +1,9 @@
 //! Generic protobuf wire codec (subset: wire types 0, 1, 2, 5).
 //!
 //! Responses are decoded generically because gpmc has no complete response
-//! typedef (see PLAN.md "Proto strategy"); requests are static templates
-//! whose token fields (1.4 resume / 1.6 sync) we patch. Ported from the
-//! verified spike.
+//! typedef, so a `prost` schema would encode guesses. Requests are static
+//! templates (`templates/`) whose token fields (1.4 resume / 1.6 sync) we
+//! patch.
 //!
 //! Invariants: parsing never panics on malformed or truncated input, and
 //! nesting is depth-capped by callers via [`sub_fields`].
@@ -287,9 +287,9 @@ pub fn nested_varint(fields: &Fields, path: &[u32], depth: usize) -> WireResult<
 mod tests {
     use super::*;
 
-    const STATE: &[u8] = include_bytes!("../../../tests/fixtures/get_library_state.bin");
-    const PAGE_INIT: &[u8] = include_bytes!("../../../tests/fixtures/get_library_page_init.bin");
-    const PAGE: &[u8] = include_bytes!("../../../tests/fixtures/get_library_page.bin");
+    const STATE: &[u8] = include_bytes!("templates/get_library_state.bin");
+    const PAGE_INIT: &[u8] = include_bytes!("templates/get_library_page_init.bin");
+    const PAGE: &[u8] = include_bytes!("templates/get_library_page.bin");
 
     #[test]
     fn empty_token_patch_reproduces_fixture_byte_for_byte() {

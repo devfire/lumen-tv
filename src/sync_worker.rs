@@ -1,6 +1,6 @@
 //! Periodic and on-demand background sync worker (+ periodic cache janitor).
 //!
-//! Design (PLAN.md §Architecture & §Implementation order Step 6):
+//! Design:
 //! - Per-account async lock (`tokio::sync::Mutex`) is acquired *before*
 //!   spawning, preventing overlapping syncs for the same account and strictly
 //!   bounding spawned sync tasks to at most one per linked account.
@@ -19,7 +19,7 @@
 //! - All background tasks (scheduler, per-account sync runs, optional cache
 //!   janitor) live in a tracked [`JoinSet`] so panics are surfaced via
 //!   [`JoinError`] and shutdown drains cleanly under a shared deadline before
-//!   aborting as a last resort (`rust-resilient-services` #8).
+//!   aborting as a last resort.
 
 mod inner;
 mod syncer;
@@ -52,7 +52,7 @@ use types::{PermitAcquisition, WorkerTaskKind};
 
 /// Maximum simultaneous account sync tasks.
 const MAX_CONCURRENT_SYNCS: usize = 4;
-/// Upper bound on periodic sync jitter (PLAN.md: interval + jitter).
+/// Upper bound on the jitter added to the periodic sync interval.
 const MAX_JITTER: Duration = Duration::from_secs(300);
 
 /// Background library sync coordinator with per-account locking, jittered
@@ -210,7 +210,7 @@ impl SyncWorker {
         }
     }
 
-    /// Start the periodic disk-cache janitor (PLAN.md §Image cache: every 10m).
+    /// Start the periodic disk-cache janitor (every `interval`).
     /// Idempotent and drained under the same shutdown token and deadline.
     pub fn start_cache_janitor(&self, cache: PassThroughCache, interval: Duration) {
         if self

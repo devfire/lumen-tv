@@ -1,7 +1,8 @@
 //! JSON response parser for Amazon Photos `/drive/v1/search`.
 //!
 //! Amazon's search payload is an evolving third-party wire format, so unknown
-//! fields are intentionally ignored (`rust-security-untrusted-input` #2).
+//! fields are intentionally ignored: rejecting them would break sync whenever
+//! Amazon adds one.
 //! Collection counts and node IDs are bounded and validated before mapping
 //! into domain [`MediaItem`] records.
 

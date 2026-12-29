@@ -1,4 +1,4 @@
-//! Shared helpers for integration tests (rust-testing #1): pulled in with
+//! Shared helpers for integration tests, pulled in with
 //! `mod common;` so this file is not built as its own test target.
 
 use std::path::Path;

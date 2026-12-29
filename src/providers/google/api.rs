@@ -2,7 +2,7 @@
 //! `get_library_page`) and the thumbnail/image fetch, over the generic wire
 //! codec with committed request templates.
 //!
-//! Resilience (PLAN.md + `rust-resilient-services`):
+//! Resilience:
 //! - Connect 5s, overall 60s (18s per attempt) for library pages (large
 //!   payloads) and overall 30s (9s per attempt) for image fetches; no
 //!   redirects; hard response byte caps (32 MiB library, configurable up to

@@ -1,6 +1,6 @@
 //! Read-through, download-then-serve disk image cache.
 //!
-//! Design (PLAN.md):
+//! Design:
 //! - Key = `sha256(account_id|provider|provider_key|content_version|bucket)`.
 //! - Committed files live at `<cache_dir>/ab/cd/<key>-<etag>.jpg`
 //!   (content-addressed by representation ETag so concurrent refreshes never
@@ -56,9 +56,10 @@ use paths::{ms_to_age_secs, resolve_entry_path, secs_to_ms};
 use types::SharedFetchError;
 
 /// Throttle `last_access` DB writes to at most once per hour per entry
-/// (PLAN.md: LRU is approximate by design).
+/// (LRU eviction only needs an approximate order, and cache hits should not
+/// each cost a write).
 const LAST_ACCESS_THROTTLE_MS: i64 = 3_600_000;
-/// Maximum concurrent fire-and-forget prefetch downloads (PLAN.md).
+/// Maximum concurrent fire-and-forget prefetch downloads.
 const PREFETCH_CONCURRENCY: usize = 2;
 /// Maximum concurrent outbound origin downloads and open `.tmp` files across
 /// all cache misses (on-demand + prefetch). Exceeding `PREFETCH_CONCURRENCY`

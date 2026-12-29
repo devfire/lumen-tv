@@ -19,17 +19,15 @@ RUN mkdir -p src && \
 # Copy application sources and compile-time embedded assets:
 # - migrations/ (sqlx::migrate!)
 # - templates/ (Askama HTML templates)
-# - tests/fixtures/ (protobuf request templates embedded via include_bytes!)
 COPY src ./src
 COPY migrations ./migrations
 COPY templates ./templates
-COPY tests/fixtures ./tests/fixtures
 
 # COPY preserves source mtimes, which predate the dummy-binary build above.
 # Without this, Cargo's mtime fingerprint judges the dummy `fn main() {}`
 # binary fresh and ships it (exits 0 instantly, no output). Touching every
 # real input forces the local crates — and only they — to rebuild.
-RUN find src migrations templates tests/fixtures -type f -exec touch {} + && \
+RUN find src migrations templates -type f -exec touch {} + && \
     cargo build --release --locked --bin lumen && \
     strip /build/target/release/lumen && \
     /build/target/release/lumen --help | grep -q 'serve'

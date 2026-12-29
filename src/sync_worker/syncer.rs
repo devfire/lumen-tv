@@ -21,7 +21,8 @@ use crate::providers::google::sync::{
 };
 use crate::providers::sync::{CachePurgeTarget, SyncReport};
 
-/// Consumer-owned port for executing one account's sync (`rust-advanced-patterns` #15).
+/// Consumer-owned port for executing one account's sync, so tests can inject
+/// a fake.
 #[async_trait]
 pub trait AccountSyncer: Send + Sync {
     async fn sync_account(

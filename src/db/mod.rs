@@ -33,7 +33,7 @@ pub mod devices;
 pub(crate) mod media;
 pub mod sync;
 
-/// Typed row IDs (defensive #15): prevents swapping adjacent `device_id` /
+/// Typed row IDs: prevents swapping adjacent `device_id` /
 /// `account_id` / `album_id` arguments at call sites.
 macro_rules! id_newtype {
     ($name:ident) => {

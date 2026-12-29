@@ -2,7 +2,7 @@
 //! constant-time password verification, CSRF protection, and login rate
 //! limiting).
 //!
-//! Security model (PLAN.md §Auth model #5):
+//! Security model:
 //! - Fail-closed when `LUMEN_ADMIN_PASSWORD` is unset: every admin route
 //!   returns `503 Service Unavailable` and no session can be created or verified.
 //! - Password comparison uses keyed fixed-length HMAC-SHA256 verification so

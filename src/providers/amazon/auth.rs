@@ -1,7 +1,7 @@
 //! Amazon Photos cookie credentials, regional domain allowlist, and
 //! secret-safe serialization for encrypted storage in `accounts.secret_enc`.
 //!
-//! Security model (`rust-security-untrusted-input` #1, #5, #9):
+//! Security model (cookies and TLD are user-pasted, untrusted input):
 //! - Only a closed allowlist of official Amazon Photos TLDs ([`AmazonRegion`])
 //!   is accepted so user-supplied cookie/TLD input can never steer outbound
 //!   requests to arbitrary hosts (SSRF).

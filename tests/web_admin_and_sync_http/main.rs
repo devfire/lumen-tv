@@ -1,4 +1,4 @@
-//! End-to-end HTTP integration, security, and resilience tests for Step 6:
+//! End-to-end HTTP integration, security, and resilience tests:
 //! - Web admin fail-closed behavior when `LUMEN_ADMIN_PASSWORD` is unset
 //! - Admin login, constant-time password check, signed expiring `HttpOnly; SameSite=Lax`
 //!   session cookies, open-redirect blocking, and logout

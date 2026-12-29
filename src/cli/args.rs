@@ -92,7 +92,7 @@ pub(super) enum CacheCommand {
 #[derive(Subcommand)]
 pub(super) enum GoogleCommand {
     /// Link a Google account from a single-use EmbeddedSetup oauth_token
-    /// cookie (see README/PLAN.md for how to obtain it). The token is
+    /// cookie (see the README for how to obtain it). The token is
     /// exchanged exactly once; prefer LUMEN_OAUTH_TOKEN over the flag so
     /// the secret does not land in shell history.
     Link {

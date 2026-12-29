@@ -9,7 +9,8 @@ Third-Party Reference Attributions
 ----------------------------------
 
 The Google Photos mobile API integration in `src/providers/google/` and the
-empty-token protobuf request template fixtures in `tests/fixtures/` were
+empty-token protobuf request templates in
+`src/providers/google/templates/` were
 implemented using protocol details, constants, RPC shapes, and field mappings
 documented and reverse-engineered by the following MIT-licensed projects by
 xob0t:
@@ -47,7 +48,7 @@ xob0t:
    Referenced for: Google Photos mobile library sync RPCs, headers, pagination
    and delta sync state machine, thumbnail URL format, protobuf field paths
    (`gpmc/api.py`, `gpmc/client.py`, `gpmc/db_update_parser.py`), and the
-   empty-token request template fixtures in `tests/fixtures/`.
+   empty-token request templates in `src/providers/google/templates/`.
 
    MIT License
 

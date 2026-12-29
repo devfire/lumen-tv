@@ -1,4 +1,4 @@
-# Request template fixtures
+# Request templates
 
 `get_library_state.bin`, `get_library_page_init.bin`, `get_library_page.bin` are the
 exact protobuf request bodies produced by gpmc (`gpmc/api.py`) for those three RPCs
@@ -6,7 +6,8 @@ with empty `sync_token`/`resume_token`. They contain no credentials or user data
 (bearer goes in the `Authorization` header; tokens are the empty fields `1.6`/`1.4`).
 
 The Rust code patches fields `1.4` (resume_token) / `1.6` (sync_token) inside the
-top-level field `1` message at runtime (see PLAN.md §Proto strategy).
+top-level field `1` message at runtime (see the module docs in `../wire.rs`).
+The release binary embeds these files with `include_bytes!`.
 
 ## Regeneration (only if gpmc's request shape changes)
 
@@ -21,4 +22,4 @@ git clone https://github.com/xob0t/google_photos_mobile_client gpmc
 ```
 
 Verify after regeneration: `cargo test` wire tests assert empty-token patching
-reproduces each fixture byte-for-byte.
+reproduces each template byte-for-byte.

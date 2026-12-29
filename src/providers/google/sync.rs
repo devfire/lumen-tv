@@ -2,7 +2,8 @@
 //! Google library RPCs (init paging, then delta cycles), applying every
 //! page transactionally via `Db::apply_sync_page`.
 //!
-//! Guards (PLAN.md, from gpmc `client.py`): at most 10 delta cycles and
+//! Guards against a server that never stops paging (from gpmc `client.py`):
+//! at most 10 delta cycles and
 //! 1,000 pages per run; abort if a resume token repeats; abort if a delta
 //! cycle claims more data (`trigger_next`) but the sync token did not
 //! change.

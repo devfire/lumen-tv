@@ -151,8 +151,7 @@ impl AppStateBuilder {
 
 impl AppStateInner {
     /// Flip readiness to failing and signal background cache + sync workers to
-    /// stop accepting new work before draining in-flight tasks on shutdown
-    /// (`rust-resilient-services` #8).
+    /// stop accepting new work before draining in-flight tasks on shutdown.
     pub fn begin_drain(&self) {
         self.shutdown.cancel();
         self.cache.begin_shutdown();
@@ -462,9 +461,10 @@ impl ShutdownReport {
 }
 
 /// Run the HTTP server until `shutdown` resolves, then execute an ordered,
-/// deadline-bounded drain (`rust-resilient-services` #8):
+/// deadline-bounded drain:
 /// 1. Flip `/readyz` to 503 (`draining`) while keeping `/healthz` 200, and
-///    stop enqueueing new background cache prefetches.
+///    stop enqueueing new background cache prefetches. Liveness stays green
+///    so a supervisor does not kill the process mid-drain.
 /// 2. Stop accepting new TCP connections and drain active HTTP connections.
 /// 3. Drain tracked background cache fetches and prefetches under the same
 ///    overall `drain_timeout` deadline.

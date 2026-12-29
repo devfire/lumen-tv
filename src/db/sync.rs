@@ -24,7 +24,7 @@ pub struct DeltaCycle {
     pub trigger_next: bool,
 }
 
-/// Persisted sync state (mirrors PLAN.md's state machine). During init
+/// Persisted sync state. During init
 /// paging, `pending_sync_token` is the sync token delivered by the first
 /// `get_library_state` page, held until init completes. During delta paging,
 /// `cycle` holds the active resume token, the target sync token to commit when

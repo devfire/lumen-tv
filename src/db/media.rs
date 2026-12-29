@@ -4,13 +4,17 @@
 //! Every query returning a [`MediaRecord`] is scoped to a device and filtered
 //! by eligibility, so holding a record means that device may be served it.
 //!
-//! Slideshow eligibility (PLAN.md §Spike findings):
+//! Slideshow eligibility:
 //! - belongs to an account linked to the requesting device (`device_accounts`),
 //! - a photo, or a Google video,
 //! - not trashed, not archived, not locked,
 //! - one deterministic representative per `(account_id, dedup_key)` group:
 //!   highest `content_version`, then highest pixel area (`width * height`),
 //!   then lowest `id`.
+//!
+//! A Google library holds many visible copies of one photo, and `dedup_key`
+//! groups exactly those copies. Google's `is_canonical` flag does not (most of
+//! a library is non-canonical), so it is never used as a filter.
 
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteExecutor};
 

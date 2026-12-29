@@ -1,7 +1,7 @@
 //! Amazon Photos HTTP client for account verification, photo library search,
 //! and streaming image fetches.
 //!
-//! Resilience (`rust-resilient-services` #1-#3, #5):
+//! Resilience:
 //! - Connect timeout 5s, overall deadline 60s for search pages and 30s for
 //!   image fetches, redirects disabled (`Policy::none()`), hard body caps
 //!   (64 KiB info, 16 MiB search page, up to 64 MiB image).

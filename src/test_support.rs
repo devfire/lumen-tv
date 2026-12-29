@@ -1,4 +1,4 @@
-//! Shared test helpers (rust-testing #1): one `TestDir` / `ManualClock`
+//! Shared test helpers: one `TestDir` / `ManualClock`
 //! instead of per-module copies. Only compiled in test builds.
 
 use std::path::Path;

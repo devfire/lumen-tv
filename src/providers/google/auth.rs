@@ -2,8 +2,7 @@
 //! Photos bearer token.
 //!
 //! Transcribed from gotohp `core/googleauth.go` / `core/api.go` and gpmc
-//! `gpmc/api.py` (see PLAN.md "Reference sources") and verified live by the
-//! Step 0 spike.
+//! `gpmc/api.py` (attribution in `NOTICE`) and verified against a live account.
 //!
 //! Rules that are load-bearing:
 //! - The `oauth_token` cookie is **single-use**: the exchange is never
@@ -172,7 +171,7 @@ pub fn generate_android_id() -> Result<String, AppError> {
 }
 
 /// Build the HTTP client for auth calls: no redirects, 5s connect, 30s
-/// total (PLAN.md resilience defaults).
+/// total.
 pub fn http_client() -> Result<reqwest::Client, AppError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())

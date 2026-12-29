@@ -1,7 +1,7 @@
 //! Deterministic, stateless per-device slideshow ordering.
 //!
 //! Order is defined purely by `(shuffle_hash(device.slideshow_seed, media_id), media_id)`
-//! over the device's deduplicated eligible photos. There is no server-side
+//! over the device's deduplicated eligible media. There is no server-side
 //! mutable cursor: retries are idempotent, concurrent requests cannot race,
 //! deleted/trashed items vanish automatically, and `next`/`prev`/`peek` wrap
 //! cleanly around the library length.
@@ -15,7 +15,7 @@ use crate::db::media::MediaRecord;
 use crate::db::{Db, ReadTx};
 use crate::error::AppResult;
 
-/// Server-side upper bound on `GET /v1/slideshow/peek?n=...` (PLAN.md).
+/// Server-side upper bound on `GET /v1/slideshow/peek?n=...`.
 pub const MAX_PEEK: usize = 8;
 /// Default `n` for `peek` when omitted.
 pub const DEFAULT_PEEK: usize = 3;

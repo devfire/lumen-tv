@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-/// Default periodic cache janitor interval (PLAN.md §Image cache: every 10 min).
+/// Default periodic cache janitor interval (every 10 min).
 pub const DEFAULT_CACHE_GC_INTERVAL: Duration = Duration::from_secs(600);
 
 /// Result of requesting an on-demand sync for a single account.

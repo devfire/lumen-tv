@@ -1,6 +1,6 @@
 //! Device and device-code pairing persistence.
 //!
-//! Security model (PLAN.md §Auth model):
+//! Security model:
 //! - Pairing codes and device tokens are never persisted in plaintext: only
 //!   their SHA-256 hex digests live in SQLite.
 //! - The plaintext device token is minted **only** when the TV polls with its

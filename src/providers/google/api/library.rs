@@ -18,10 +18,9 @@ use super::{GoogleApi, PHOTOS_USER_AGENT};
 
 const MAX_LIBRARY_BODY: usize = 32 * 1024 * 1024;
 
-const STATE_TEMPLATE: &[u8] = include_bytes!("../../../../tests/fixtures/get_library_state.bin");
-const PAGE_INIT_TEMPLATE: &[u8] =
-    include_bytes!("../../../../tests/fixtures/get_library_page_init.bin");
-const PAGE_TEMPLATE: &[u8] = include_bytes!("../../../../tests/fixtures/get_library_page.bin");
+const STATE_TEMPLATE: &[u8] = include_bytes!("../templates/get_library_state.bin");
+const PAGE_INIT_TEMPLATE: &[u8] = include_bytes!("../templates/get_library_page_init.bin");
+const PAGE_TEMPLATE: &[u8] = include_bytes!("../templates/get_library_page.bin");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TokenPresence {

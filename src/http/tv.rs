@@ -1,6 +1,6 @@
 //! TV API endpoints (all authenticated via [`DeviceAuth`]).
 //!
-//! - `GET /v1/me` — device identity, linked accounts + status, eligible photo count
+//! - `GET /v1/me` — device identity, linked accounts + status, eligible item count
 //! - `GET /v1/slideshow/next?position=N&size=1080p` — deterministic next slide + bounded background prefetch
 //! - `GET /v1/slideshow/prev?position=N&size=1080p` — deterministic previous slide
 //! - `GET /v1/slideshow/peek?position=N&n=3&size=1080p` — look ahead up to 8 slides
@@ -102,11 +102,11 @@ pub struct AlbumDto {
     pub account_id: i64,
     /// Album title; `null` when the provider sent none.
     pub title: Option<String>,
-    /// Slideshow-visible photos (eligible, deduplicated).
+    /// Slideshow-visible photos and videos (eligible, deduplicated).
     pub item_count: u64,
     /// Provider-reported item count (includes videos and extra copies).
     pub provider_item_count: i64,
-    /// Image URL for the album cover, when it has eligible photos.
+    /// Image URL for the album cover, when it has eligible items.
     pub cover_image_url: Option<String>,
     /// Ms since epoch when the album was first seen by this server
     /// (providers send no album creation date).
@@ -166,7 +166,7 @@ fn slide_entry_to_peek(entry: &SlideEntry, bucket: SizeBucket) -> PeekEntryDto {
     }
 }
 
-/// `GET /v1/me` — authenticated device info, linked accounts, and photo count.
+/// `GET /v1/me` — authenticated device info, linked accounts, and item count.
 pub async fn get_me(
     State(state): State<AppState>,
     DeviceAuth(device): DeviceAuth,

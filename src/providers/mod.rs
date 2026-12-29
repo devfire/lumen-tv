@@ -93,7 +93,7 @@ impl FromStr for MediaKind {
     }
 }
 
-/// Fixed image size buckets (PLAN.md TV API): fixed buckets maximise cache
+/// Fixed image size buckets, which maximise cache
 /// hits; the TV never invents arbitrary pixel sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SizeBucket {
